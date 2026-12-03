@@ -24,19 +24,19 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
   - Verify with `npm run typecheck`, `npm run lint`, `npm run test` (existing `tests/unit/fixtures.test.ts` still passes)
   - _Requirements: 1.3, 1.4, 1.9, 1.10, 1.11, 1.12_
 
-- [ ] 2. Implement boundary helpers
-  - [ ] 2.1 Implement `src/core/scalar.ts`
+- [x] 2. Implement boundary helpers
+  - [x] 2.1 Implement `src/core/scalar.ts`
     - `normalizeScalar` for ExcelJS values: dates to 1900-system serials, ExcelJS error values to `CellError`, rich text concatenated to plain text, `-0` to `0`
     - `withinTolerance(a, b)` implementing `|a - b| <= 1e-9 * max(1, |a|, |b|)`
     - `scalarEqual(a, b)` implementing Scalar_Equality (numbers by tolerance, `CellError` by `code`, strings and booleans strict, `null` only with `null`, different kinds unequal)
     - _Requirements: 3.7, 6.4, 6.5, 6.6, 1.2_
 
-  - [ ] 2.2 Implement `src/core/sha256.ts` and `src/core/clock.ts`
+  - [x] 2.2 Implement `src/core/sha256.ts` and `src/core/clock.ts`
     - `sha256Hex(bytes: Uint8Array | ArrayBuffer): Promise<string>` using `crypto.subtle.digest`, with no Node-only import
     - `export type Clock = () => string` and a `systemClock` default; the core never calls `Date.now()` outside `systemClock`
     - _Requirements: 1.1, 1.8, 3.1, 3.12_
 
-  - [ ] 2.3 Implement `src/core/hf-parity.ts`
+  - [x] 2.3 Implement `src/core/hf-parity.ts`
     - Export `PARITY_CONFIG` with exactly the Parity_Config fields from the glossary
     - Export `buildParityInstance(model)`: `HyperFormula.buildEmpty(PARITY_CONFIG)`, then named expressions `TRUE` (`=TRUE()`) and `FALSE` (`=FALSE()`), one HF sheet per `WorkbookSheet` with the same name, every `NamedRange` registered as an HF named expression, cell contents loaded via `setCellContents` inside `hf.batch()` in sheet order
     - Accept a per-cell override so cells with an Unsupported_Construct load their `cached` value, or an empty cell when `cached` is `undefined`, with no `WorkerErrorCode`
@@ -44,7 +44,7 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - **Assumption (open decision 2, not yet confirmed by the user):** map `CYCLE`, `ERROR`, and `LIC` to `#CALC!`. Keep the mapping in one table so it is a one-line change if the user picks a different target
     - _Requirements: 4.1, 4.2, 4.3, 4.4, 4.5, 4.7, 4.8_
 
-  - [ ]* 2.4 Write unit tests for `scalar.ts` and `sha256.ts` in `tests/unit/scalar.test.ts`
+  - [x]* 2.4 Write unit tests for `scalar.ts` and `sha256.ts` in `tests/unit/scalar.test.ts`
     - Tolerance boundary cases, `-0` normalization, error equality by code, cross-kind inequality, a known SHA-256 test vector
     - _Requirements: 3.7, 6.4, 6.5_
 

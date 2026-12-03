@@ -4,9 +4,38 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-03, spec `01-engine-core` task 1 (contracts 1.1.0).
+2026-12-03, spec `01-engine-core` task 2 (boundary helpers).
 
 ## Spec 01-engine-core progress
+
+- Task 2 done (2.1-2.4): new core modules, no new dependencies, contracts unchanged.
+  - `src/core/scalar.ts`: `normalizeScalar(unknown)` (numbers with -0 -> 0, Date -> 1900
+    serial using ExcelJS's own `dateToExcel` epoch 25569 so stored serials round-trip,
+    `{error}` -> `CellError`, rich text / hyperlink -> plain text, `{formula,result}` ->
+    normalized result). Never throws; returns `undefined` for NaN/Infinity, invalid dates,
+    unknown error codes, unknown shapes. `withinTolerance`, `scalarEqual`.
+  - `src/core/sha256.ts`: `sha256Hex` via `globalThis.crypto.subtle`, hashes a private copy.
+  - `src/core/clock.ts`: `Clock = () => string`, `systemClock` (only time read in core).
+  - `src/core/hf-parity.ts`: frozen `PARITY_CONFIG` (exactly 11 glossary fields),
+    `HfInstance` type, `cellKey(cell)`, `buildParityInstance(model, { cachedOnly })`
+    (TRUE/FALSE names -> sheets in order -> defined names -> one `hf.batch()` of
+    `setCellContents`). Cells in `cachedOnly` or with `readError` load `cached` (or empty),
+    never their formula. Literal strings load with a leading `'` so HF keeps them as text.
+    `toCellError` uses one `Record<ErrorType, ExcelErrorCode>` table.
+  - `tests/unit/scalar.test.ts`: 36 cases (tolerance boundaries, -0, dates, errors,
+    rich text, cross-kind inequality, SHA-256 FIPS vectors, input unchanged).
+  - Verified: `npm run typecheck`, `npm test` (53/53), `npm run lint`, core-boundary scan,
+    `npm run test:hooks` (34/34), all exit 0. Probed `buildParityInstance` with tsx:
+    cachedOnly cells load cached/empty, named range across a quoted sheet name works,
+    `DATE(1900,2,29)=60`, `IF(A1>0,TRUE,FALSE)=TRUE`, CYCLE/ERROR -> `#CALC!`.
+  - Findings for the user:
+    - HyperFormula 3.5.0 `ErrorType` has no `NULL` member (design.md research summary
+      says it does). `#NULL!` can never come from `toCellError`. Unknown future
+      ErrorTypes fall back to `#CALC!`.
+    - HF cannot represent literal `#NULL!` / `#CALC!` cell values; they load as text.
+    - Open decision 2 (`CYCLE`/`ERROR`/`LIC` -> `#CALC!`) is still unconfirmed.
+  - Not covered yet (by plan): `buildParityInstance` / `toCellError` unit tests are task 3.6.
+- Next: task 3 (workbook adapter, preflight scanner, trust ledger).
 
 - Task 1 done: `src/core/contracts.ts` now has `CONTRACTS_VERSION = "1.1.0"` and two
   additive `EarsPredicate` variants, `monotonic { subject, input }` and
@@ -15,7 +44,6 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
   Verified: `npm run typecheck`, `npm test` (17/17), `npm run lint`, all exit 0.
 - Note: `.kiro/steering/structure.md` "Current Verified State" still says 1.0.0
   (foundation checkpoint); refresh it at the next steering update.
-- Next: task 2 (boundary helpers `scalar.ts`, `sha256.ts`, `clock.ts`, `hf-parity.ts`).
 
 ## Foundation session (earlier)
 
