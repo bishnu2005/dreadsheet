@@ -48,8 +48,8 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - Tolerance boundary cases, `-0` normalization, error equality by code, cross-kind inequality, a known SHA-256 test vector
     - _Requirements: 3.7, 6.4, 6.5_
 
-- [ ] 3. Implement the Workbook_Adapter and its collaborators
-  - [ ] 3.1 Implement upload limits and defensive parsing in `src/core/workbook-adapter.ts`
+- [x] 3. Implement the Workbook_Adapter and its collaborators
+  - [x] 3.1 Implement upload limits and defensive parsing in `src/core/workbook-adapter.ts`
     - `loadWorkbook(bytes, fileName)` returns `LoadResult | LoadError` and never throws for input errors
     - Check byte length against `UPLOAD_LIMITS.maxBytes` before invoking ExcelJS (`FILE_TOO_LARGE`); return `PARSE_FAILED` with the ExcelJS message when the package fails to open
     - Count worksheets, then Non_Empty_Cells (value not `null`/`undefined`, including formulas and whitespace strings); a value exactly at a limit is within
@@ -62,14 +62,14 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - Never mutate the input `ArrayBuffer` (copy before handing bytes to ExcelJS or jszip if either may mutate)
     - _Requirements: 1.2, 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 3.1, 3.2, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8, 3.9, 3.10, 3.11, 3.12_
 
-  - [ ] 3.2 Implement `src/core/preflight-scanner.ts`
+  - [x] 3.2 Implement `src/core/preflight-scanner.ts`
     - `scanFormula(formula)` returns `PreflightFinding | null`
     - Mask string literals before scanning; match `UNSUPPORTED_FUNCTIONS` names case-insensitively only as call tokens followed by `(`, never inside longer identifiers such as `OFFSET_RATE`
     - Flag every `OFFSET(` call, including all-constant arguments, through the `OFFSET` entry
     - Detect 3D references, structured table references (`Table1[Column]`, `[@Column]`, `Table1[#All]`), and external references (`[1]Sheet1!A1`, `'[Book.xlsx]Sheet1'!A1`), capturing the exact matched text in `UnsupportedConstruct.text`
     - _Requirements: 5.1, 5.2, 5.3, 5.4, 5.5, 5.8, 5.9_
 
-  - [ ] 3.3 Implement `src/core/trust-ledger.ts`
+  - [x] 3.3 Implement `src/core/trust-ledger.ts`
     - `buildLedger(model, hf, findings)` returns one `CellTrustEntry` per formula cell without `readError`
     - Labels: flagged -> `Unsupported` with `engineValue` `undefined`; `cached === undefined` -> `No oracle` with `excelValue` `undefined`; Scalar_Equal -> `Verified`; otherwise `Divergent`
     - `absDelta = |excelValue - engineValue|` when both are numbers
@@ -77,18 +77,18 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - `reason` is one sentence naming the cause; for non-function constructs it states "3D reference", "structured table reference", or "external workbook reference" and quotes the exact reference text; when a transitive precedent is `Unsupported` it names that precedent
     - _Requirements: 5.1, 6.1, 6.2, 6.3, 6.4, 6.5, 6.6, 6.7, 6.8, 6.10, 6.11, 6.12, 6.13, 6.14_
 
-  - [ ] 3.4 Wire the parity engine, preflight scanner, and trust ledger into `loadWorkbook`
+  - [x] 3.4 Wire the parity engine, preflight scanner, and trust ledger into `loadWorkbook`
     - Run `scanFormula` over every formula cell; add `UNSUPPORTED_FUNCTION` warnings naming the cell and construct, and `EXTERNAL_LINK` warnings for external references
     - Build the HF_Instance with `buildParityInstance`, passing the Unsupported override so no `INDIRECT` or other flagged formula is ever given to HyperFormula
     - Call `buildLedger` after the batch returns and return `{ model, ledger, hf }`
     - _Requirements: 4.1, 4.3, 4.4, 4.5, 4.6, 4.7, 4.8, 5.6, 5.7, 6.9_
 
-  - [ ]* 3.5 Write unit tests for limits and parsing in `tests/unit/workbook-adapter.test.ts`
+  - [x]* 3.5 Write unit tests for limits and parsing in `tests/unit/workbook-adapter.test.ts`
     - Each limit just over, exactly at, and one dimension over with the others at their limits; sheets-before-cells precedence (tagged as an unconfirmed assumption in the test name)
     - `PARSE_FAILED` on non-xlsx bytes; `CELL_READ_FAILED` continuing past a bad cell; shared master/child formulas; input bytes unchanged
     - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 3.3, 3.4, 3.5, 3.12_
 
-  - [ ]* 3.6 Write unit tests for preflight, ledger, and parity in `tests/unit/preflight-ledger.test.ts`
+  - [x]* 3.6 Write unit tests for preflight, ledger, and parity in `tests/unit/preflight-ledger.test.ts`
     - `"INDIRECT"` in a string literal and `OFFSET_RATE` stay unflagged; constant-argument `OFFSET` is flagged; reason text for 3D/table/external references
     - Every fixture's ledger labels match `expectedLabel` in `tools/fixtures-spec.ts`, including `Verified` for `0.1+0.2` and `No oracle` for `Edge!D10`
     - `ugly-edge-cases.xlsx` evaluations: `DATE(1900,2,29)=60`, `"abc"="ABC"` is `TRUE`, `COUNTIF(A10:A12,"inv*")=2`, `B20+1=1`, `IF(B3>0,TRUE,FALSE)` is `TRUE`

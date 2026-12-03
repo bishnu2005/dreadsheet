@@ -6,8 +6,9 @@
  * adapter, the fuzz engine, and the patch verifier.
  */
 import {
+  type CellValue,
   type ConfigParams,
-  type DetailedCellError,
+  DetailedCellError,
   ErrorType,
   HyperFormula,
   type RawCellContent,
@@ -152,4 +153,15 @@ const UNKNOWN_HF_ERROR: ExcelErrorCode = "#CALC!";
 export function toCellError(error: DetailedCellError): CellError {
   const mapped: ExcelErrorCode | undefined = HF_ERROR_TO_EXCEL[error.type];
   return { kind: "error", code: mapped ?? UNKNOWN_HF_ERROR };
+}
+
+/**
+ * Converts a HyperFormula cell value to a CellScalar: errors through
+ * `toCellError`, `-0` to `0`, everything else unchanged. Call only after
+ * every `hf.batch()` has returned.
+ */
+export function toScalar(value: CellValue): CellScalar {
+  if (value instanceof DetailedCellError) return toCellError(value);
+  if (typeof value === "number") return value === 0 ? 0 : value;
+  return value;
 }

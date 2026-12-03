@@ -4,9 +4,48 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-03, spec `01-engine-core` task 2 (boundary helpers).
+2026-12-03, spec `01-engine-core` task 3 (workbook adapter, preflight scanner, trust ledger).
 
 ## Spec 01-engine-core progress
+
+- Task 3 done (3.1-3.6): no new dependencies, `contracts.ts` unchanged, nothing under `tests/properties/` touched.
+  - `src/core/workbook-adapter.ts`: `loadWorkbook(bytes, fileName)` -> `LoadResult | LoadError`
+    (+ `isLoadError`). Order: bytes (before ExcelJS) -> ExcelJS load (`PARSE_FAILED` with its
+    message) -> sheets -> non-empty cells (early exit) -> model -> jszip part scan -> preflight
+    -> `buildParityInstance` (HF throw -> `ENGINE_FAILED`) -> `buildLedger`. ExcelJS and jszip get
+    private copies of the bytes. `readCell(cell, sheet)` is the per-cell failure boundary (exported,
+    takes a structural `ExcelCellLike`). A formula-typed cell with no formula text (unresolved
+    shared formula) is treated as a read failure.
+  - `src/core/preflight-scanner.ts`: `scanFormula(formula)` -> `PreflightFinding | null`, plus
+    `describeConstruct`/`describeFinding`. Masks `"..."` and `'...'` spans; function calls are
+    whole tokens followed by `(` (optional whitespace), `_xlfn.`/`_xlws.` prefixes stripped.
+  - `src/core/trust-ledger.ts`: `buildLedger(model, hf, findings)`. Transitive Unsupported
+    precedents via `hf.getCellPrecedents` plus `getNamedExpressionsFromFormula` -> `namedRanges`
+    (HF reports name precedents as `sheet: -1`). Memoized DFS; flagged cells are leaves.
+  - `src/core/hf-parity.ts`: added `toScalar(CellValue)` (errors via `toCellError`, -0 -> 0).
+  - Tests: `tests/unit/workbook-adapter.test.ts` (14) and `tests/unit/preflight-ledger.test.ts` (40).
+    Limit tests pad packages to exactly 5,242,880 bytes with a STORE'd jszip part, so every
+    "one over, others at limit" case is real.
+  - Verified: `npm run typecheck`, `npm test` (107/107), `npm run lint`, `npm run test:hooks`
+    (34/34), core-boundary `--scan`, all exit 0. All four fixtures match every `expectedLabel`.
+  - Decisions / deviations (internal shapes only, no contract change):
+    - `PreflightFinding` has no `ref` field: `scanFormula` only sees formula text, and the
+      findings map is keyed by `CellKey`.
+    - Merged-range slave cells are not stored and not counted as non-empty (ExcelJS echoes the
+      master's value there; the file stores none). `tests/unit/fixtures.test.ts` counts them
+      via `eachCell`, so ugly-edge-cases is 29 there vs `nonEmptyCellCount` 28.
+    - Multi-area defined names are stored with ranges joined by `,`; HyperFormula rejects
+      those, so such a workbook returns `ENGINE_FAILED` today.
+    - Unsupported reason wording keeps the construct phrase lowercase:
+      `DreadSheet does not evaluate this cell because 3D reference "S1:S3!A1" is not supported.`
+  - Findings for the user:
+    - `jszip` is imported by `src/core/workbook-adapter.ts` but listed in `devDependencies`
+      (it is also a runtime dependency of exceljs). Consider moving it to `dependencies`.
+    - HyperFormula output is rounded to ~11 significant digits, so PMT/NPV cells are
+      `Verified` with nonzero `absDelta` (up to 4.4e-7 on 19665.3), well inside tolerance.
+    - Open decision 1 (sheets before cells) is implemented and tagged in the test name;
+      still unconfirmed. Open decision 2 (`#CALC!`) still unconfirmed.
+- Next: task 4 (checkpoint), then task 5 (EARS compiler).
 
 - Task 2 done (2.1-2.4): new core modules, no new dependencies, contracts unchanged.
   - `src/core/scalar.ts`: `normalizeScalar(unknown)` (numbers with -0 -> 0, Date -> 1900
@@ -35,7 +74,6 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
     - HF cannot represent literal `#NULL!` / `#CALC!` cell values; they load as text.
     - Open decision 2 (`CYCLE`/`ERROR`/`LIC` -> `#CALC!`) is still unconfirmed.
   - Not covered yet (by plan): `buildParityInstance` / `toCellError` unit tests are task 3.6.
-- Next: task 3 (workbook adapter, preflight scanner, trust ledger).
 
 - Task 1 done: `src/core/contracts.ts` now has `CONTRACTS_VERSION = "1.1.0"` and two
   additive `EarsPredicate` variants, `monotonic { subject, input }` and
