@@ -44,7 +44,7 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - **Assumption (open decision 2, not yet confirmed by the user):** map `CYCLE`, `ERROR`, and `LIC` to `#CALC!`. Keep the mapping in one table so it is a one-line change if the user picks a different target
     - _Requirements: 4.1, 4.2, 4.3, 4.4, 4.5, 4.7, 4.8_
 
-  - [x]* 2.4 Write unit tests for `scalar.ts` and `sha256.ts` in `tests/unit/scalar.test.ts`
+  - [x] 2.4 Write unit tests for `scalar.ts` and `sha256.ts` in `tests/unit/scalar.test.ts`
     - Tolerance boundary cases, `-0` normalization, error equality by code, cross-kind inequality, a known SHA-256 test vector
     - _Requirements: 3.7, 6.4, 6.5_
 
@@ -83,23 +83,23 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - Call `buildLedger` after the batch returns and return `{ model, ledger, hf }`
     - _Requirements: 4.1, 4.3, 4.4, 4.5, 4.6, 4.7, 4.8, 5.6, 5.7, 6.9_
 
-  - [x]* 3.5 Write unit tests for limits and parsing in `tests/unit/workbook-adapter.test.ts`
+  - [x] 3.5 Write unit tests for limits and parsing in `tests/unit/workbook-adapter.test.ts`
     - Each limit just over, exactly at, and one dimension over with the others at their limits; sheets-before-cells precedence (tagged as an unconfirmed assumption in the test name)
     - `PARSE_FAILED` on non-xlsx bytes; `CELL_READ_FAILED` continuing past a bad cell; shared master/child formulas; input bytes unchanged
     - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 3.3, 3.4, 3.5, 3.12_
 
-  - [x]* 3.6 Write unit tests for preflight, ledger, and parity in `tests/unit/preflight-ledger.test.ts`
+  - [x] 3.6 Write unit tests for preflight, ledger, and parity in `tests/unit/preflight-ledger.test.ts`
     - `"INDIRECT"` in a string literal and `OFFSET_RATE` stay unflagged; constant-argument `OFFSET` is flagged; reason text for 3D/table/external references
     - Every fixture's ledger labels match `expectedLabel` in `tools/fixtures-spec.ts`, including `Verified` for `0.1+0.2` and `No oracle` for `Edge!D10`
     - `ugly-edge-cases.xlsx` evaluations: `DATE(1900,2,29)=60`, `"abc"="ABC"` is `TRUE`, `COUNTIF(A10:A12,"inv*")=2`, `B20+1=1`, `IF(B3>0,TRUE,FALSE)` is `TRUE`
     - `toCellError` mapping, including the `#CALC!` assumption for `CYCLE`/`ERROR`/`LIC`
     - _Requirements: 4.6, 5.2, 5.8, 5.9, 6.9, 6.10, 6.11, 6.12, 6.13, 6.14_
 
-- [ ] 4. Checkpoint - Ensure all tests pass
+- [x] 4. Checkpoint - Ensure all tests pass
   - Run `npm run typecheck`, `npm run lint`, `npm run test`. Ensure all tests pass, ask the user if questions arise.
 
-- [ ] 5. Implement the EARS_Compiler in `src/core/ears-compiler.ts`
-  - [ ] 5.1 Implement the parser and operand resolution
+- [x] 5. Implement the EARS_Compiler in `src/core/ears-compiler.ts`
+  - [x] 5.1 Implement the parser and operand resolution
     - `compileRules(texts, model, ledger)` returns `{ asts }` or `{ error: EarsParseError }`
     - Recursive-descent parser over the five `EarsPattern` prefixes and the four Rule_Kinds (No_Errors, Bound, Monotonic, Conservation)
     - Ids `R1, R2, ...` in input order; `source` equals the input text; deterministic output for identical input
@@ -108,23 +108,23 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - Errors: grammar mismatch with 0-based `offset` of the first unexpected token and the expected token; unknown operand with `offset` at the operand; `Unsupported` subject with a "cannot be fuzzed" message
     - _Requirements: 7.1, 7.2, 7.3, 7.4, 7.5, 7.6, 7.7, 7.8, 7.9, 7.10, 7.12, 7.14, 7.15, 7.16_
 
-  - [ ] 5.2 Implement the EARS_Printer `printRule(ast)`
+  - [x] 5.2 Implement the EARS_Printer `printRule(ast)`
     - Canonical text for every pattern and Rule_Kind that `compileRules` accepts; printing a compiled printer output returns identical text
     - _Requirements: 8.1, 8.2, 8.3_
 
-  - [ ] 5.3 Implement the Arbitrary_Builder `buildArbitrary(domain)`
+  - [x] 5.3 Implement the Arbitrary_Builder `buildArbitrary(domain)`
     - `cents` -> `fc.integer({ min: minCents, max: maxCents })` divided by 100; `integer` -> `fc.integer`; `double`/`rate` -> `fc.double({ min, max, noNaN: true, noDefaultInfinity: true })`
     - Map every `-0` to `0`
     - Return a `DomainError` naming the field for `min > max`, a non-finite bound, or a non-integer `cents`/`integer` bound
     - Confirm the bias toward `min`, `max`, and `0` so 1,000 samples with seed `4242` include them; add explicit `fc.constantFrom` mixing only if sampling shows fast-check's default bias does not cover them
     - _Requirements: 10.1, 10.2, 10.3, 10.4, 10.5, 10.6_
 
-  - [ ] 5.4 Implement the Rule_Translator_Port and Stub_Translator
+  - [x] 5.4 Implement the Rule_Translator_Port and Stub_Translator
     - `RuleTranslatorPort` interface and `stubTranslator` default: EARS-valid text returned unchanged; a Fixture_Set file name returns its fixed rule set; deterministic; zero network requests
     - Define the fixture rule sets inside the core (do not import from `tools/`); cover the planted failures for `RunwayMonths`, `MarginPerNetUnit`, and `Payment`
     - _Requirements: 9.1, 9.2, 9.3, 9.4, 9.5, 9.6_
 
-  - [ ]* 5.5 Write unit tests for the compiler in `tests/unit/ears-compiler.test.ts`
+  - [x] 5.5 Write unit tests for the compiler in `tests/unit/ears-compiler.test.ts`
     - Parse-error offsets and messages, unknown-operand offsets, `Unsupported` subject error, case-insensitive resolution yielding deep-equal ASTs, `DomainError` cases, stub translator outputs per fixture
     - _Requirements: 7.5, 7.6, 7.7, 7.14, 7.15, 7.16, 9.3, 9.4, 10.5, 10.6_
 
@@ -149,7 +149,7 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - Export a replay entry point that reruns one rule with `{ seed, path }` and returns the counterexample
     - _Requirements: 12.1, 12.2, 12.3, 12.4, 12.5, 12.6, 12.7, 12.8, 12.9, 12.10, 12.11_
 
-  - [ ]* 6.3 Write unit tests for the fuzz engine in `tests/unit/fuzz-engine.test.ts`
+  - [ ] 6.3 Write unit tests for the fuzz engine in `tests/unit/fuzz-engine.test.ts`
     - Pre-run rejections, demo-seed forcing, planted failures on the three fixtures (Revenue = OpEx, Returns = UnitsSold, TermMonths = 0), interruption bookkeeping with a tiny time limit, input restoration, default `errorMessage`
     - _Requirements: 11.2, 11.7, 11.8, 11.10, 11.14, 11.17, 12.10, 16.4, 16.5, 16.6_
 
@@ -172,7 +172,7 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - `passed` derives only from the two properties
     - _Requirements: 14.1, 14.2, 14.3, 14.4, 14.5, 14.6, 14.7, 14.8_
 
-  - [ ]* 8.3 Write unit tests for synthesis and verification in `tests/unit/patch-verifier.test.ts`
+  - [ ] 8.3 Write unit tests for synthesis and verification in `tests/unit/patch-verifier.test.ts`
     - Each template on its fixture (`saas-runway`, `unit-margin`, `loan-irr`), custom Guard_Fallback, no Blanket_Error_Wrappers in output, no-template reason, positive-denominator values unchanged, a deliberately bad patch yielding `passed: false`
     - _Requirements: 13.1, 13.2, 13.3, 13.4, 13.5, 13.8, 13.9, 13.13, 14.5, 14.6_
 
@@ -183,7 +183,7 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - Set `workbook.calcProperties.fullCalcOnLoad = true`, write `.xlsx` only, return a `Uint8Array`, and set `patchedSha256` on each receipt to the SHA-256 of the returned bytes
     - _Requirements: 1.2, 15.1, 15.2, 15.3, 15.4, 15.5, 15.8, 15.9_
 
-  - [ ]* 9.2 Write unit tests for the exporter in `tests/unit/xlsx-exporter.test.ts`
+  - [ ] 9.2 Write unit tests for the exporter in `tests/unit/xlsx-exporter.test.ts`
     - `PATCH_NOT_VERIFIED`; reload with `loadWorkbook` shows patched `formula === afterFormula` with Scalar_Equal `cached`, and non-patched cells, named ranges, and sheet names unchanged; shared-group cell patched
     - _Requirements: 15.2, 15.4, 15.6, 15.7_
 
