@@ -156,15 +156,15 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
 - [x] 7. Checkpoint - Ensure all tests pass
   - Run `npm run typecheck`, `npm run lint`, `npm run test`. Ensure all tests pass, ask the user if questions arise.
 
-- [ ] 8. Implement patch synthesis and verification in `src/core/patch-verifier.ts`
-  - [ ] 8.1 Implement the Patch_Synthesizer `synthesizePatch(model, ledger, failures, guardFallback?)`
+- [x] 8. Implement patch synthesis and verification in `src/core/patch-verifier.ts`
+  - [x] 8.1 Implement the Patch_Synthesizer `synthesizePatch(model, ledger, failures, guardFallback?)`
     - Templates: `IF(<denominator>=0,<fallback>,<expr>)` for `#DIV/0!` on a non-division subject; `IF(<argument><=0,<fallback>,<expr>)` for `#NUM!` from an argument `<= 0`; `IF(<denominator><=0,<fallback>,<expr>)` for No_Errors or `>= 0` Bound on a Non_Negative_Division_Subject, one guard covering both rules; `MAX(<lower>,<expr>)` / `MIN(<upper>,<expr>)` for bound crossings, nested inside any `IF` guard on the same cell
     - `<fallback>` is the supplied Guard_Fallback or `0`; zero Blanket_Error_Wrappers; no leading `=`; comma separators; operands as written in `beforeFormula`
     - Check `afterFormula` with `validateFormula`/`calculateFormula` (no parse error, no `#NAME?`)
     - `rationale` is one sentence naming the guarded condition and the rule id; return `{ reason }` naming the rule when no template matches
     - _Requirements: 13.1, 13.2, 13.3, 13.4, 13.5, 13.6, 13.7, 13.8, 13.9, 13.10, 13.11, 13.12, 13.13_
 
-  - [ ] 8.2 Implement the Patch_Verifier `verifyPatch(model, patch, config, now)`
+  - [x] 8.2 Implement the Patch_Verifier `verifyPatch(model, patch, config, now)`
     - Build a separate HF_Instance from the same `WorkbookModel` and apply `afterFormula`; leave the original untouched
     - Fix_Property: rule passes on the shrunk counterexample and on 200 fresh `fc.check` runs with the job seed for every rule in `config.rules`
     - Preservation_Property: for every generated assignment where all rules pass on the original, every formula cell of the patched workbook is Scalar_Equal to the original
@@ -172,7 +172,7 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - `passed` derives only from the two properties
     - _Requirements: 14.1, 14.2, 14.3, 14.4, 14.5, 14.6, 14.7, 14.8_
 
-  - [ ] 8.3 Write unit tests for synthesis and verification in `tests/unit/patch-verifier.test.ts`
+  - [x] 8.3 Write unit tests for synthesis and verification in `tests/unit/patch-verifier.test.ts`
     - Each template on its fixture (`saas-runway`, `unit-margin`, `loan-irr`), custom Guard_Fallback, no Blanket_Error_Wrappers in output, no-template reason, positive-denominator values unchanged, a deliberately bad patch yielding `passed: false`
     - _Requirements: 13.1, 13.2, 13.3, 13.4, 13.5, 13.8, 13.9, 13.13, 14.5, 14.6_
 

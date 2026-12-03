@@ -780,6 +780,12 @@ function runCase(hf: HfInstance, inputs: readonly PreparedInput[], rule: Prepare
   );
 }
 
+/** Whether `rule` passes on the values the HF_Instance holds now. A `monotonic` rule compares two assignments, so it passes on one. */
+function passesAt(hf: HfInstance, rule: PreparedRule): boolean {
+  if (rule.trigger !== undefined && !holds(hf, rule.trigger)) return true;
+  return rule.assertion.kind !== "check" || holds(hf, rule.assertion.check);
+}
+
 function toAssignment(inputs: readonly PreparedInput[], values: readonly number[]): FuzzAssignment {
   const assignment: Record<CellKey, number> = {};
   inputs.forEach((input, i) => {
@@ -788,8 +794,12 @@ function toAssignment(inputs: readonly PreparedInput[], values: readonly number[
   return assignment;
 }
 
+function assignmentArbitrary(inputs: readonly PreparedInput[]): fc.Arbitrary<FuzzAssignment> {
+  return fc.tuple(...inputs.map((input) => input.arbitrary)).map((values) => toAssignment(inputs, values));
+}
+
 function caseArbitrary(inputs: readonly PreparedInput[], rule: PreparedRule): fc.Arbitrary<RunCase> {
-  const assignments = fc.tuple(...inputs.map((input) => input.arbitrary)).map((values) => toAssignment(inputs, values));
+  const assignments = assignmentArbitrary(inputs);
   const assertion = rule.assertion;
   if (assertion.kind !== "monotonic") return assignments.map((first): RunCase => ({ first }));
   const key = assertion.input.cell.key;
@@ -980,4 +990,47 @@ export function replayRule(
   } finally {
     restoreInputs(hf, job.inputs);
   }
+}
+
+/**
+ * Checks the rules of one fuzz job one assignment at a time, so the
+ * Patch_Verifier can compare two workbooks on the same generated inputs
+ * (Requirement 14.3). Built with the same pre-run checks as `runFuzzJob`.
+ */
+export interface AssignmentChecker {
+  /** The job seed after `"demo"` / missing-seed resolution (Requirement 11.2, 11.3). */
+  readonly seed: number;
+  readonly numRuns: number;
+  readonly timeLimitMs: number;
+  /** Assignments over the job inputs, drawn as `runFuzzJob` draws them for a rule that is not `monotonic`. */
+  readonly assignments: fc.Arbitrary<FuzzAssignment>;
+  /** Writes `assignment` to the HF_Instance in one batch. */
+  write(assignment: FuzzAssignment): void;
+  /**
+   * Whether every rule passes on the assignment last written. A rule whose
+   * trigger does not hold passes; a `monotonic` rule compares two
+   * assignments, so it passes on any single one. Call after `write` returns.
+   */
+  allRulesPass(): boolean;
+  /** Writes every input cell's pre-job content back in one batch. */
+  restore(): void;
+}
+
+export function assignmentChecker(
+  model: WorkbookModel,
+  hf: HfInstance,
+  ledger: readonly CellTrustEntry[],
+  config: FuzzJobConfig,
+): AssignmentChecker | FuzzPreError {
+  const job = prepare(model, hf, ledger, config);
+  if (isFuzzPreError(job)) return job;
+  return {
+    seed: job.seed,
+    numRuns: job.numRuns,
+    timeLimitMs: job.timeLimitMs,
+    assignments: assignmentArbitrary(job.inputs),
+    write: (assignment) => writeAssignment(hf, job.inputs, assignment),
+    allRulesPass: () => job.rules.every((rule) => passesAt(hf, rule)),
+    restore: () => restoreInputs(hf, job.inputs),
+  };
 }

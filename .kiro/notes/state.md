@@ -4,9 +4,72 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-04, spec `01-engine-core` task 7 (checkpoint after the fuzz engine).
+2026-12-04, spec `01-engine-core` task 8 (patch synthesizer and verifier).
 
 ## Spec 01-engine-core progress
+
+- Task 8 done (8.1-8.3): new `src/core/patch-verifier.ts` and `tests/unit/patch-verifier.test.ts`
+  (44 tests). One additive export in `src/core/fuzz-engine.ts`. No new dependencies,
+  `contracts.ts` unchanged (still 1.1.0), nothing under `tests/properties/` touched.
+  - Scope: Req 13.1-13.13, 14.1-14.8. Property P8 (non-mutation across patch verifications,
+    Req 14.1/17.11) and Req 17.13-17.14 (verifier time limit, interruption fails the property)
+    apply to this code but are written in task 11; unit tests cover the same behavior meanwhile.
+  - API:
+    - `synthesizePatch(model, ledger, failures, rules, guardFallback?)` -> `{ patch } | { reason }`.
+    - `verifyPatch(model, patch, config, now)` -> `Promise<VerificationReceipt | PatchVerifyError>`.
+    - `PatchVerifyError = { code, message, patchId, ruleId?, cell? }`, codes `INVALID_PATCH`,
+      `ENGINE_FAILED`, `INTERRUPTED`, plus every `FuzzPreErrorCode`; guard `isPatchVerifyError`.
+    - Constants `VERIFY_NUM_RUNS = 200`, `EXCELJS_VERSION = "4.4.0"`, `ENGINE_VERSIONS`.
+    - fuzz-engine: new `assignmentChecker(model, hf, ledger, config)` (same pre-run checks as
+      `runFuzzJob`; exposes the seeded assignment arbitrary, `write`, `allRulesPass`, `restore`).
+      Existing functions unchanged; fuzz-engine tests still 30/30.
+  - Verified, all exit 0: `npm run typecheck`, `npm test` (301/301 in 7 files; patch-verifier 44),
+    `npm run lint`, `npm run test:hooks` (34/34), core-boundary `--scan`.
+  - Fixture results (seed 4242): saas-runway `IF(MonthlyBurn<=0,0,Cash/MonthlyBurn)` for R1+R2;
+    unit-margin `IF((UnitsSold-Returns)=0,0,GrossProfit/(UnitsSold-Returns))`;
+    loan-irr `IF(TermMonths<=0,0,PMT(AnnualRate/12,TermMonths,-Principal))`. All three verify
+    `passed: true` with empty `ledgerChanges`.
+  - Deviations from the design.md signatures (decide whether to fold them into design.md):
+    - `synthesizePatch` takes `rules` (the job's `config.rules`) before `guardFallback`.
+      `FuzzFailureReport` has no rule kind or subject, and Non_Negative_Division_Subject depends
+      on whether a `>= 0` Bound rule exists in the rule set, not only on failing rules.
+    - `verifyPatch` can return `PatchVerifyError` instead of a receipt: bad patch (stale
+      `beforeFormula`, leading `=`, Unsupported construct, unparsable, non-formula or
+      Unsupported target), rejected config, or interruption. `VerificationReceipt` has no
+      `interrupted` field, so an interrupted verification issues no receipt (code
+      `INTERRUPTED`); task 11 can fail a property on that code (Req 17.14).
+  - Decisions (not dictated by the spec):
+    - Counterexamples: the worker protocol's `verifyPatch` request carries no failure report,
+      so the verifier reruns the job on a fresh original instance to recover each shrunk
+      counterexample, then replays every one on the patched workbook with its Replay_Token.
+    - Fix_Property covers every rule in `config.rules`, as Req 14.2 says. A caller verifying
+      one cell's patch must pass only that cell's rules (task 12 / worker).
+    - Preservation: same seeded assignment stream as the fuzz engine, 200 runs, `endOnFailure`
+      (first changed assignment, no shrinking). A `monotonic` rule counts as passing on a single
+      assignment. The report has `ruleId = patch.ruleId`, `numShrinks 0`, `precedents []`,
+      `observed` = patched values of the changed cells.
+    - Synthesizer guard operands are slices of `beforeFormula` (small span-keeping parser in the
+      module). A #DIV/0! or #NUM! raised in a precedent cell gets a reason, not a guard (13.10).
+    - #NUM! argument choice: an argument that is `<= 0` under the counterexample, `> 0` as
+      loaded, and clears the error when given its loaded value. Without the last check the
+      loan-irr counterexample (AnnualRate 0, TermMonths 0) would guard `AnnualRate/12`.
+    - A Bound failure whose subject is an error gets that error's guard (spec names only
+      No_Errors for those templates). Strict bounds (`>`, `<`) and `=`/`<>` get a reason, since
+      a MAX/MIN clamp cannot satisfy them. Clamps also apply to non-`>= 0` bounds on a division.
+    - One proposal per cell: `ruleId` = first failure's rule; `rationale` names all rule ids;
+      `patchId = patch:<jobId>:<Sheet!A1>:<R1+R2>`.
+    - `EXCELJS_VERSION` is a constant (ExcelJS has no runtime version); a unit test compares it
+      with `node_modules/exceljs/package.json`.
+  - Finding for the user: HyperFormula 3.5 `PMT(AnnualRate/12,60,-1000)` returns `#NUM!` for tiny
+    positive AnnualRate (probe: 1e-300, 1e-20, 1e-17, 1e-16, 1e-15 fail; 1e-12 works; 5e-324 works
+    because /12 underflows to 0). With a `rate` domain for
+    AnnualRate, fast-check draws such tiny doubles, so the TermMonths guard does not verify
+    (pinned by a "finding" test). Task 12 should give AnnualRate a whole-percent domain such as
+    `cents(0, 25)` (used in the unit tests), or a `rate` domain with a min like 0.0001.
+  - Commit: tagged `[01-engine-core 8]`. The user's prompt said `[01-engine-core 1]`; the task
+    ID was used per tech.md, as for tasks 5-7. The 3.5/3.6 test edits and `tasks.meta.json`
+    remain uncommitted.
+- Next: task 9.1 (`exportPatched` in `src/core/xlsx-exporter.ts`).
 
 - Task 7 done (checkpoint). No code changed; only this file and the tasks.md checkbox.
   - Task 7 has no `_Requirements_` line. It gates tasks 1-6 (Req 1-12 clauses those tasks
