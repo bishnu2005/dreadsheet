@@ -13,7 +13,7 @@
  * - Workbook bytes cross the worker boundary as ArrayBuffer (transferable).
  */
 
-export const CONTRACTS_VERSION = "1.0.0" as const;
+export const CONTRACTS_VERSION = "1.1.0" as const;
 
 // ---------------------------------------------------------------------------
 // Limits and fixed settings
@@ -199,7 +199,23 @@ export type EarsPredicate =
   | { readonly kind: "isError"; readonly operand: EarsOperand }
   | { readonly kind: "and"; readonly clauses: readonly EarsPredicate[] }
   | { readonly kind: "or"; readonly clauses: readonly EarsPredicate[] }
-  | { readonly kind: "not"; readonly clause: EarsPredicate };
+  | { readonly kind: "not"; readonly clause: EarsPredicate }
+  // Added in 1.1.0. Every 1.0.0 variant above keeps its shape.
+  /**
+   * The subject does not decrease when `input` increases and every other
+   * input is held fixed.
+   */
+  | {
+      readonly kind: "monotonic";
+      readonly subject: EarsOperand;
+      readonly input: EarsOperand;
+    }
+  /** The subject equals the sum of `operands` within numeric tolerance. */
+  | {
+      readonly kind: "conservation_sum";
+      readonly subject: EarsOperand;
+      readonly operands: readonly EarsOperand[];
+    };
 
 export interface EarsRuleAst {
   /** Stable id, e.g. "R1". */

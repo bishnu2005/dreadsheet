@@ -4,7 +4,20 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-03, foundation session (scaffold, control plane, contracts, fixtures).
+2026-12-03, spec `01-engine-core` task 1 (contracts 1.1.0).
+
+## Spec 01-engine-core progress
+
+- Task 1 done: `src/core/contracts.ts` now has `CONTRACTS_VERSION = "1.1.0"` and two
+  additive `EarsPredicate` variants, `monotonic { subject, input }` and
+  `conservation_sum { subject, operands }`. All 1.0.0 variants and other types
+  unchanged. No existing code consumes `EarsPredicate`, so no other file changed.
+  Verified: `npm run typecheck`, `npm test` (17/17), `npm run lint`, all exit 0.
+- Note: `.kiro/steering/structure.md` "Current Verified State" still says 1.0.0
+  (foundation checkpoint); refresh it at the next steering update.
+- Next: task 2 (boundary helpers `scalar.ts`, `sha256.ts`, `clock.ts`, `hf-parity.ts`).
+
+## Foundation session (earlier)
 
 ## Verified (commands run, all exit 0)
 

@@ -15,7 +15,7 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
 
 ## Tasks
 
-- [ ] 1. Apply the contracts 1.1.0 change in `src/core/contracts.ts`
+- [x] 1. Apply the contracts 1.1.0 change in `src/core/contracts.ts`
   - Add the `{ kind: "monotonic"; subject: EarsOperand; input: EarsOperand }` variant to `EarsPredicate`
   - Add the `{ kind: "conservation_sum"; subject: EarsOperand; operands: readonly EarsOperand[] }` variant to `EarsPredicate`
   - Change `CONTRACTS_VERSION` from `"1.0.0"` to `"1.1.0"` in the same change
