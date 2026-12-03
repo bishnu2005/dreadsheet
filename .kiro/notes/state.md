@@ -4,9 +4,69 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-03, spec `01-engine-core` task 5 (EARS compiler, printer, arbitrary builder, stub translator).
+2026-12-04, spec `01-engine-core` task 6 (fuzz engine: job execution, failure reports, replay).
 
 ## Spec 01-engine-core progress
+
+- Task 6 done (6.1-6.3): new `src/core/fuzz-engine.ts` and `tests/unit/fuzz-engine.test.ts`
+  (30 tests). No new dependencies, `contracts.ts` unchanged (still 1.1.0), nothing under
+  `tests/properties/` touched, no other `src/core/` module changed.
+  - API: `INTERACTIVE_TIME_LIMIT_MS = 2500`, `DETERMINISTIC_TIME_LIMIT_MS = 10000`,
+    `runFuzzJob(model, hf, ledger, config, now)` -> `FuzzJobSummary | FuzzPreError`,
+    `replayRule(model, hf, ledger, config, ruleId, { seed, path })` ->
+    `FuzzFailureReport | FuzzPreError | ReplayMiss`, guards `isFuzzPreError`, `isReplayMiss`.
+    `FuzzPreError = { code, message, ruleId?, cell? }`, codes `INVALID_CONFIG`, `INPUT_NOT_FOUND`,
+    `INPUT_IS_FORMULA`, `INPUT_UNREADABLE`, `INVALID_DOMAIN`, `INVALID_RULE`,
+    `UNSUPPORTED_PRECEDENT`, `RULE_NOT_FOUND`.
+  - Verified: `npm run typecheck`, `npm test` (257/257 in 6 files), `npm run lint` (no warnings),
+    `npm run test:hooks` (34/34), core-boundary `--scan`, all exit 0.
+  - Tests observe fast-check through a pass-through `vi.mock("fast-check")` (records `fc.check`
+    params and `interruptAfterTimeLimit` budgets; one test shortens the first rule's budget to 0)
+    and observe HF through spies using `hf.isEvaluationSuspended()` to tell inside/outside a batch.
+  - Decisions (not dictated by the spec):
+    - errorMessage: fast-check 4.11 sets `errorInstance` to `Error("Property failed by returning
+      false")` when a predicate returns false, so it is never absent for a plain violation
+      (resolved decision 12 assumed it would be). The property throws a `RuleViolation` whose
+      message is the default text `Rule R1 failed: "<printRule text>".`, so `errorMessage` comes
+      from `errorInstance` (Req 12.6) and reads as Req 12.10 intends. The same text is the
+      fallback for an absent/empty `errorInstance`. If `printRule` throws, `source` is quoted.
+    - Monotonic: each run draws the base assignment plus a second value for the varied input;
+      the lower value is evaluated first; equal draws pass. `counterexample` and the spine use the
+      lower assignment; the violation message appends both subject values and both input values.
+      The trigger must hold under both assignments. The varied operand must be a fuzz input.
+    - Comparisons use Numeric_Tolerance (`<`/`>` need a difference beyond it, `<=`/`>=` accept
+      equal-within-tolerance); an empty value counts as 0; any comparison with an error is false;
+      non-numbers compare only with `=`/`<>` via Scalar_Equality. Conservation needs numbers.
+    - `precedents` = the subject's transitive precedents that are fuzz inputs or depend on one,
+      inputs first, then by distance from the inputs, ties in workbook order. The subject and
+      non-input branches (e.g. `Cash`) are excluded; `observed` = precedents + subject.
+    - Precedents through names: HF reports `sheet: -1`; resolved via
+      `getNamedExpressionsFromFormula` -> `namedRanges`, like the trust ledger. Cells HF holds as
+      values (including Unsupported cells) are leaves.
+    - A counterexample found before the time limit cut shrinking short is still a failure; such a
+      rule also sets `interrupted: true`. Interrupted-before-counterexample rules are in neither list.
+    - `runsCompleted` = sum of `runDetails.numRuns` over rules; `numShrinks` = spine length - 1.
+    - `now` is unused (`FuzzJobSummary` has no time field); kept for the design signature with a
+      scoped `eslint-disable-next-line` that states the reason.
+    - Replay validates the path (`^\d+(:\d+)*$`) and requires the first index < `numRuns`. Before
+      that check, a probe with path `"1e9"` hung (fast-check generates every run up to the first
+      index) and `"-1"` was accepted. A stale shrink path (fast-check throws "Unable to replay")
+      returns `ReplayMiss`.
+  - Findings for the user:
+    - HyperFormula 3.5 `Exporter.cellValueRounding` returns NaN for any |x| < 1e-295
+      (`10^(precisionRounding - floor(log10|x|))` overflows to Infinity). `fc.double` over
+      [-1000, 1000] with seed 4242 draws such values often (146 subnormals in 1,000 samples), so with
+      double domains the ugly-edge-cases Conservation rule fails at `Edge!B4 = -5e-324` (HF reads
+      back NaN for B4 and D1). `toScalar` passes NaN through as a number. Not fixed here (task 2 and
+      task 5 code); options: flush |x| < 1e-295 to 0 in `buildArbitrary`, or map NaN to an error in
+      `toScalar`. Unit tests use cents domains for ugly-edge-cases. Matters for task 12 domains and P4/P6.
+    - Equality-planted failures depend on domain width: unit-margin with integer [0, 5000] first
+      draws Returns = UnitsSold at run ~211 (seed 4242); [0, 1000] finds it at run 16. Equal pairs do
+      not shrink (tuple shrinking moves one value at a time), e.g. `{997, 997}` has 0 shrinks.
+      saas-runway (cents [0, 1e8]) and loan-irr (TermMonths integer [0, 360]) find theirs quickly.
+  - Commit: tagged `[01-engine-core 6]`. The user's prompt said `[01-engine-core 1]`; task 6 was
+    used per tech.md, as for task 5. The 3.5/3.6 test edits and `tasks.meta.json` remain uncommitted.
+- Next: task 7 (checkpoint), then task 8.1 (patch synthesizer).
 
 - Task 5 done (5.1-5.5): new `src/core/ears-compiler.ts` and `tests/unit/ears-compiler.test.ts`
   (83 tests). No new dependencies, `contracts.ts` unchanged (still 1.1.0), nothing under

@@ -1,0 +1,983 @@
+/**
+ * Fuzz_Engine (Requirements 11 and 12): runs fast-check against the reused
+ * HF_Instance, one `fc.check` per rule, and turns each failure into a
+ * `FuzzFailureReport` with its Shrink_Spine, precedent chain, and Replay_Token.
+ *
+ * Per run, the assignment is written in one `hf.batch()` and every value is
+ * read after the batch has returned. After the job, every input cell gets its
+ * pre-job content back in one batch, so the HF_Instance ends where it started.
+ * The WorkbookModel is never mutated.
+ *
+ * Rule semantics:
+ * - A trigger that does not hold makes the run pass without checking the assertion.
+ * - Comparisons: numbers (an empty value counts as 0) use Numeric_Tolerance,
+ *   so `=` means "within tolerance", `<`/`>` need a difference beyond it, and
+ *   `<=`/`>=` accept either. Any comparison with an error is false. Other
+ *   kinds compare with Scalar_Equality for `=`/`<>`; ordering is false.
+ * - `conservation_sum` needs the subject and every operand to be numbers.
+ * - `monotonic` draws a second value for the varied input from its domain,
+ *   evaluates the lower value first, and passes when the subject at the higher
+ *   value is `>=` the first (within tolerance). Equal draws pass. The trigger
+ *   must hold under both assignments. `counterexample` is the lower assignment.
+ *
+ * Randomness comes only from the seeded arbitraries. The core reads no clock
+ * here; fast-check's time-limit plugin does, and it only decides interruption.
+ */
+import * as fc from "fast-check";
+import type { RawCellContent, SimpleCellAddress, SimpleCellRange } from "hyperformula";
+import type { Clock } from "./clock";
+import {
+  type CellError,
+  type CellKey,
+  type CellScalar,
+  type CellTrustEntry,
+  type ComparisonOp,
+  DEMO_SEED,
+  type EarsOperand,
+  type EarsPredicate,
+  type EarsRuleAst,
+  type FuzzAssignment,
+  type FuzzFailureReport,
+  type FuzzInput,
+  type FuzzJobConfig,
+  type FuzzJobSummary,
+  type ShrinkStep,
+  type TrustLabel,
+  type WorkbookCell,
+  type WorkbookModel,
+} from "./contracts";
+import { buildArbitrary, isDomainError, printRule } from "./ears-compiler";
+import { type HfInstance, toScalar } from "./hf-parity";
+import { scalarEqual, withinTolerance } from "./scalar";
+
+/** `timeLimitMs` for fuzz runs started from the browser UI (Requirement 11.12). */
+export const INTERACTIVE_TIME_LIMIT_MS = 2500;
+
+/** `timeLimitMs` for Deterministic_Mode: `npm run test:props` and `--mode stub` (Requirement 11.13). */
+export const DETERMINISTIC_TIME_LIMIT_MS = 10_000;
+
+// ---------------------------------------------------------------------------
+// Public result shapes (internal to the core, not boundary contracts)
+// ---------------------------------------------------------------------------
+
+export type FuzzPreErrorCode =
+  | "INVALID_CONFIG"
+  | "INPUT_NOT_FOUND"
+  | "INPUT_IS_FORMULA"
+  | "INPUT_UNREADABLE"
+  | "INVALID_DOMAIN"
+  | "INVALID_RULE"
+  | "UNSUPPORTED_PRECEDENT"
+  | "RULE_NOT_FOUND";
+
+/** A job rejected before any run started. `message` names the cell and, for rule problems, the rule. */
+export interface FuzzPreError {
+  readonly code: FuzzPreErrorCode;
+  readonly message: string;
+  readonly ruleId?: string;
+  readonly cell?: CellKey;
+}
+
+export function isFuzzPreError(value: object): value is FuzzPreError {
+  return "code" in value;
+}
+
+/** Replay_Token: `runDetails.seed` and `runDetails.counterexamplePath` of a failure. */
+export interface ReplayToken {
+  readonly seed: number;
+  readonly path: string;
+}
+
+/** fast-check `counterexamplePath`: colon-separated non-negative run and shrink indexes. */
+const REPLAY_PATH = /^\d+(?::\d+)*$/;
+
+/** The replayed path did not fail, e.g. because the workbook or config changed. */
+export interface ReplayMiss {
+  readonly reproduced: false;
+  readonly ruleId: string;
+  readonly message: string;
+}
+
+export function isReplayMiss(value: object): value is ReplayMiss {
+  return "reproduced" in value && value.reproduced === false;
+}
+
+// ---------------------------------------------------------------------------
+// Workbook index: cell lookup and direct precedents
+// ---------------------------------------------------------------------------
+
+/** A resolved cell: model key, HF address, and workbook-order sort key. */
+interface CellAt {
+  readonly key: CellKey;
+  readonly address: SimpleCellAddress;
+  /** Sheet position, 0-based row, 0-based column. */
+  readonly order: readonly [number, number, number];
+}
+
+const A1_ADDRESS = /^\$?([A-Za-z]{1,3})\$?(\d+)$/;
+
+function columnIndex(letters: string): number {
+  let index = 0;
+  for (const ch of letters.toUpperCase()) index = index * 26 + (ch.charCodeAt(0) - 64);
+  return index - 1;
+}
+
+function columnLetters(index: number): string {
+  let letters = "";
+  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) {
+    letters = String.fromCharCode(65 + ((n - 1) % 26)) + letters;
+  }
+  return letters;
+}
+
+function byWorkbookOrder(a: CellAt, b: CellAt): number {
+  return a.order[0] - b.order[0] || a.order[1] - b.order[1] || a.order[2] - b.order[2];
+}
+
+function isRange(target: SimpleCellAddress | SimpleCellRange): target is SimpleCellRange {
+  return "start" in target && "end" in target;
+}
+
+class WorkbookIndex {
+  private readonly cells = new Map<CellKey, WorkbookCell>();
+  private readonly cellsBySheetId = new Map<number, CellAt[]>();
+  private readonly sheetByLowerName = new Map<string, string>();
+  private readonly sheetIdByName = new Map<string, number>();
+  private readonly sheetById = new Map<number, { readonly name: string; readonly position: number }>();
+  private readonly rangeByLowerName = new Map<string, string>();
+  private readonly labels = new Map<CellKey, TrustLabel>();
+  private readonly directCache = new Map<CellKey, readonly CellAt[]>();
+
+  constructor(
+    model: WorkbookModel,
+    private readonly hf: HfInstance,
+    ledger: readonly CellTrustEntry[],
+  ) {
+    model.sheets.forEach((sheet, position) => {
+      const id = hf.getSheetId(sheet.name);
+      if (id === undefined) return;
+      const lower = sheet.name.toLowerCase();
+      if (!this.sheetByLowerName.has(lower)) this.sheetByLowerName.set(lower, sheet.name);
+      this.sheetIdByName.set(sheet.name, id);
+      this.sheetById.set(id, { name: sheet.name, position });
+      const located: CellAt[] = [];
+      for (const cell of sheet.cells) {
+        const at = this.make(sheet.name, cell.ref.row - 1, cell.ref.col - 1);
+        if (at === undefined) continue;
+        this.cells.set(at.key, cell);
+        located.push(at);
+      }
+      this.cellsBySheetId.set(id, located);
+    });
+    for (const named of model.namedRanges) {
+      const lower = named.name.toLowerCase();
+      if (!this.rangeByLowerName.has(lower)) this.rangeByLowerName.set(lower, named.range);
+    }
+    for (const entry of ledger) this.labels.set(`${entry.ref.sheet}!${entry.ref.address}`, entry.label);
+  }
+
+  /** The model cell stored at `key`, or `undefined` for an empty cell. */
+  cell(key: CellKey): WorkbookCell | undefined {
+    return this.cells.get(key);
+  }
+
+  label(key: CellKey): TrustLabel | undefined {
+    return this.labels.get(key);
+  }
+
+  /** Resolves `sheet` (any case) and an A1 address (any case, `$` allowed) to a cell of a model sheet. */
+  at(sheet: unknown, address: unknown): CellAt | undefined {
+    if (typeof sheet !== "string" || typeof address !== "string") return undefined;
+    const name = this.sheetByLowerName.get(sheet.toLowerCase());
+    const match = A1_ADDRESS.exec(address);
+    if (name === undefined || match === null) return undefined;
+    return this.make(name, Number(match[2]) - 1, columnIndex(match[1]));
+  }
+
+  /** A defined name that refers to one cell resolves to it; `"range"` for anything else it names. */
+  named(name: string): CellAt | "range" | undefined {
+    const range = this.rangeByLowerName.get(name.toLowerCase());
+    if (range === undefined) return undefined;
+    const address = this.parseAddress(range, 0);
+    return address === undefined ? "range" : (this.fromHf(address) ?? "range");
+  }
+
+  /**
+   * Model cells the formula in `cell` reads directly, in workbook order.
+   * HyperFormula reports precedents reached through a named expression with
+   * `sheet: -1`, so names are resolved through `WorkbookModel.namedRanges`.
+   * Cells loaded as values (including Unsupported cells) have none.
+   */
+  direct(cell: CellAt): readonly CellAt[] {
+    const cached = this.directCache.get(cell.key);
+    if (cached !== undefined) return cached;
+    let result: CellAt[] = [];
+    if (this.hf.doesCellHaveFormula(cell.address)) {
+      const targets = this.hf.getCellPrecedents(cell.address).filter((t) => (isRange(t) ? t.start : t).sheet >= 0);
+      targets.push(...this.namedTargets(cell.address));
+      const found = new Map<CellKey, CellAt>();
+      for (const target of targets) {
+        for (const at of this.cellsIn(target)) if (at.key !== cell.key) found.set(at.key, at);
+      }
+      result = [...found.values()].sort(byWorkbookOrder);
+    }
+    this.directCache.set(cell.key, result);
+    return result;
+  }
+
+  private namedTargets(address: SimpleCellAddress): (SimpleCellAddress | SimpleCellRange)[] {
+    const formula = this.hf.getCellFormula(address);
+    if (formula === undefined) return [];
+    let names: string[];
+    try {
+      names = this.hf.getNamedExpressionsFromFormula(formula);
+    } catch {
+      return [];
+    }
+    const targets: (SimpleCellAddress | SimpleCellRange)[] = [];
+    for (const name of names) {
+      const range = this.rangeByLowerName.get(name.toLowerCase());
+      if (range === undefined) continue; // TRUE/FALSE and other HF-only names
+      const parsed = this.parseRange(range, address.sheet) ?? this.parseAddress(range, address.sheet);
+      if (parsed !== undefined) targets.push(parsed);
+    }
+    return targets;
+  }
+
+  /** Model cells (values and formulas) inside an HF address or range. */
+  private cellsIn(target: SimpleCellAddress | SimpleCellRange): CellAt[] {
+    if (!isRange(target)) {
+      const at = this.fromHf(target);
+      return at !== undefined && this.cells.has(at.key) ? [at] : [];
+    }
+    const { start, end } = target;
+    return (this.cellsBySheetId.get(start.sheet) ?? []).filter(
+      (at) =>
+        at.address.row >= start.row &&
+        at.address.row <= end.row &&
+        at.address.col >= start.col &&
+        at.address.col <= end.col,
+    );
+  }
+
+  private fromHf(address: SimpleCellAddress): CellAt | undefined {
+    const sheet = this.sheetById.get(address.sheet);
+    return sheet === undefined ? undefined : this.make(sheet.name, address.row, address.col);
+  }
+
+  private make(sheetName: string, row: number, col: number): CellAt | undefined {
+    const id = this.sheetIdByName.get(sheetName);
+    const position = id === undefined ? undefined : this.sheetById.get(id)?.position;
+    if (id === undefined || position === undefined || !(row >= 0) || !(col >= 0)) return undefined;
+    return {
+      key: `${sheetName}!${columnLetters(col)}${row + 1}`,
+      address: { sheet: id, row, col },
+      order: [position, row, col],
+    };
+  }
+
+  private parseAddress(text: string, contextSheet: number): SimpleCellAddress | undefined {
+    try {
+      return this.hf.simpleCellAddressFromString(text, contextSheet);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private parseRange(text: string, contextSheet: number): SimpleCellRange | undefined {
+    try {
+      return this.hf.simpleCellRangeFromString(text, contextSheet);
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Job preparation: validation and pre-run rejections (Requirement 11.7, 11.8)
+// ---------------------------------------------------------------------------
+
+class PreRunRejection extends Error {
+  constructor(readonly error: FuzzPreError) {
+    super(error.message);
+  }
+}
+
+function reject(code: FuzzPreErrorCode, message: string, extra: { ruleId?: string; cell?: CellKey } = {}): never {
+  throw new PreRunRejection({ code, message, ...extra });
+}
+
+type Operand =
+  | { readonly kind: "cell"; readonly cell: CellAt }
+  | { readonly kind: "literal"; readonly value: CellScalar };
+
+/** `EarsPredicate` with operands resolved to cells. `monotonic` only appears as a whole assertion. */
+type Check =
+  | { readonly kind: "compare"; readonly op: ComparisonOp; readonly left: Operand; readonly right: Operand }
+  | { readonly kind: "isNumber"; readonly operand: Operand }
+  | { readonly kind: "isError"; readonly operand: Operand }
+  | { readonly kind: "and"; readonly clauses: readonly Check[] }
+  | { readonly kind: "or"; readonly clauses: readonly Check[] }
+  | { readonly kind: "not"; readonly clause: Check }
+  | { readonly kind: "sum"; readonly subject: Operand; readonly operands: readonly Operand[] };
+
+type Assertion =
+  | { readonly kind: "check"; readonly check: Check }
+  | { readonly kind: "monotonic"; readonly subject: Operand; readonly input: PreparedInput };
+
+interface PreparedInput {
+  readonly cell: CellAt;
+  readonly arbitrary: fc.Arbitrary<number>;
+  /** Pre-job HF content, written back after the job. */
+  readonly original: RawCellContent;
+}
+
+interface PreparedRule {
+  readonly ast: EarsRuleAst;
+  readonly subject: CellAt;
+  readonly trigger: Check | undefined;
+  readonly assertion: Assertion;
+  /** Transitive precedents of the subject that lie on a path from a fuzz input, inputs first. */
+  readonly precedents: readonly CellAt[];
+  /** Names the rule id and quotes its canonical EARS_Printer text (Requirement 12.10). */
+  readonly description: string;
+}
+
+interface PreparedJob {
+  readonly seed: number;
+  readonly numRuns: number;
+  readonly timeLimitMs: number;
+  readonly inputs: readonly PreparedInput[];
+  readonly rules: readonly PreparedRule[];
+}
+
+const COMPARISON_OPS: ReadonlySet<string> = new Set<ComparisonOp>(["=", "<>", "<", "<=", ">", ">="]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function kindOf(value: unknown): string {
+  return isRecord(value) && typeof value.kind === "string" ? JSON.stringify(value.kind) : typeof value;
+}
+
+/** Requirement 11.2, 11.3: `"demo"` and a missing seed both use DEMO_SEED. */
+function resolveSeed(config: FuzzJobConfig): number {
+  if (config.mode === "demo") return DEMO_SEED;
+  const seed: unknown = config.seed;
+  if (seed === undefined || seed === null) return DEMO_SEED;
+  if (typeof seed !== "number" || !Number.isSafeInteger(seed)) {
+    reject("INVALID_CONFIG", `The fuzz seed must be an integer, got ${String(seed)}.`);
+  }
+  return seed;
+}
+
+function validateLimits(config: FuzzJobConfig): { numRuns: number; timeLimitMs: number } {
+  const numRuns: unknown = config.numRuns;
+  if (typeof numRuns !== "number" || !Number.isSafeInteger(numRuns) || numRuns < 1) {
+    reject("INVALID_CONFIG", `numRuns must be a positive integer, got ${String(numRuns)}.`);
+  }
+  const timeLimitMs: unknown = config.timeLimitMs;
+  if (typeof timeLimitMs !== "number" || !Number.isFinite(timeLimitMs) || timeLimitMs < 0) {
+    reject("INVALID_CONFIG", `timeLimitMs must be a finite number >= 0, got ${String(timeLimitMs)}.`);
+  }
+  return { numRuns, timeLimitMs };
+}
+
+function describeRef(ref: unknown): string {
+  if (!isRecord(ref)) return String(ref);
+  return `${String(ref.sheet)}!${String(ref.address)}`;
+}
+
+function prepareInput(index: WorkbookIndex, hf: HfInstance, input: FuzzInput, seen: Set<CellKey>): PreparedInput {
+  const ref: unknown = isRecord(input) ? input.ref : undefined;
+  const at = isRecord(ref) ? index.at(ref.sheet, ref.address) : undefined;
+  const name = at?.key ?? describeRef(ref);
+  const cell = at === undefined ? undefined : index.cell(at.key);
+  if (at === undefined || cell === undefined) {
+    reject("INPUT_NOT_FOUND", `Fuzz input ${name} is not a cell with a value in the workbook.`, {
+      ...(at === undefined ? {} : { cell: at.key }),
+    });
+  }
+  if (cell.formula !== undefined) {
+    const message = `Fuzz input ${at.key} holds the formula ${cell.formula}; only value cells can be fuzzed.`;
+    reject("INPUT_IS_FORMULA", message, { cell: at.key });
+  }
+  if (cell.readError !== undefined) {
+    reject("INPUT_UNREADABLE", `Fuzz input ${at.key} could not be read from the file: ${cell.readError}`, {
+      cell: at.key,
+    });
+  }
+  if (seen.has(at.key)) reject("INVALID_CONFIG", `Fuzz input ${at.key} is listed more than once.`, { cell: at.key });
+  seen.add(at.key);
+  const arbitrary = buildArbitrary(input.domain);
+  if (isDomainError(arbitrary)) {
+    reject("INVALID_DOMAIN", `Fuzz input ${at.key}: ${arbitrary.message}`, { cell: at.key });
+  }
+  return { cell: at, arbitrary, original: hf.getCellSerialized(at.address) };
+}
+
+function canonicalText(ast: EarsRuleAst): string {
+  try {
+    return printRule(ast);
+  } catch {
+    return String(ast.source); // an AST compileRules never produces has no canonical text
+  }
+}
+
+class RulePreparer {
+  constructor(
+    private readonly index: WorkbookIndex,
+    private readonly inputs: readonly PreparedInput[],
+    private readonly ruleId: string,
+  ) {}
+
+  operand(operand: EarsOperand): Operand {
+    const raw: unknown = operand;
+    if (!isRecord(raw)) return this.fail(`has an operand of kind ${kindOf(raw)}`);
+    switch (operand.kind) {
+      case "cell": {
+        const ref: unknown = operand.ref;
+        const at = isRecord(ref) ? this.index.at(ref.sheet, ref.address) : undefined;
+        if (at === undefined) return this.fail(`refers to ${describeRef(ref)}, which is not a cell of the workbook`);
+        return { kind: "cell", cell: at };
+      }
+      case "name": {
+        const at = this.index.named(String(operand.name));
+        if (at === undefined) return this.fail(`refers to the unknown defined name ${String(operand.name)}`);
+        if (at === "range") return this.fail(`uses the defined name ${operand.name}, which does not refer to one cell`);
+        return { kind: "cell", cell: at };
+      }
+      case "number":
+        if (typeof operand.value !== "number" || !Number.isFinite(operand.value)) {
+          return this.fail(`has a number operand that is not finite (${String(operand.value)})`);
+        }
+        return { kind: "literal", value: operand.value === 0 ? 0 : operand.value };
+      case "string":
+      case "boolean":
+        return { kind: "literal", value: operand.value };
+      default:
+        return this.fail(`has an operand of kind ${kindOf(raw)}`);
+    }
+  }
+
+  check(predicate: EarsPredicate): Check {
+    const raw: unknown = predicate;
+    if (!isRecord(raw)) return this.fail(`has a predicate of kind ${kindOf(raw)}`);
+    switch (predicate.kind) {
+      case "compare":
+        if (!COMPARISON_OPS.has(predicate.op)) return this.fail(`uses the unknown operator ${String(predicate.op)}`);
+        return {
+          kind: "compare",
+          op: predicate.op,
+          left: this.operand(predicate.left),
+          right: this.operand(predicate.right),
+        };
+      case "isNumber":
+      case "isError":
+        return { kind: predicate.kind, operand: this.operand(predicate.operand) };
+      case "and":
+      case "or":
+        if (!Array.isArray(predicate.clauses)) return this.fail(`has an "${predicate.kind}" predicate without clauses`);
+        return { kind: predicate.kind, clauses: predicate.clauses.map((clause) => this.check(clause)) };
+      case "not":
+        return { kind: "not", clause: this.check(predicate.clause) };
+      case "conservation_sum":
+        if (!Array.isArray(predicate.operands)) return this.fail("has a conservation_sum predicate without operands");
+        return {
+          kind: "sum",
+          subject: this.operand(predicate.subject),
+          operands: predicate.operands.map((operand) => this.operand(operand)),
+        };
+      case "monotonic":
+        return this.fail("uses monotonic inside another predicate; it is only supported as the whole assertion");
+      default:
+        return this.fail(`has a predicate of kind ${kindOf(raw)}`);
+    }
+  }
+
+  assertion(predicate: EarsPredicate): Assertion {
+    if (!isRecord(predicate) || predicate.kind !== "monotonic") return { kind: "check", check: this.check(predicate) };
+    const varied = this.operand(predicate.input);
+    const input =
+      varied.kind === "cell" ? this.inputs.find((candidate) => candidate.cell.key === varied.cell.key) : undefined;
+    if (varied.kind !== "cell" || input === undefined) {
+      const name = varied.kind === "cell" ? varied.cell.key : "a literal";
+      return this.fail(`varies ${name}, which is not one of the fuzz inputs`);
+    }
+    return { kind: "monotonic", subject: this.operand(predicate.subject), input };
+  }
+
+  fail(problem: string): never {
+    return reject("INVALID_RULE", `Rule ${this.ruleId} ${problem}.`, { ruleId: this.ruleId });
+  }
+}
+
+type PrecedentGraph = Map<CellKey, { readonly cell: CellAt; readonly direct: readonly CellAt[] }>;
+
+/** Every cell the subject reads, transitively, with its direct precedents. */
+function precedentGraph(index: WorkbookIndex, subject: CellAt): PrecedentGraph {
+  const nodes: PrecedentGraph = new Map();
+  const pending: CellAt[] = [subject];
+  for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+    if (nodes.has(next.key)) continue;
+    const direct = index.direct(next);
+    nodes.set(next.key, { cell: next, direct });
+    for (const precedent of direct) if (!nodes.has(precedent.key)) pending.push(precedent);
+  }
+  return nodes;
+}
+
+/**
+ * Requirement 12.7: the subject's transitive precedents that are fuzz inputs
+ * or depend on one, ordered inputs first, then by distance from the inputs,
+ * ties in workbook order. The subject itself is not included.
+ */
+function inputChain(graph: PrecedentGraph, subject: CellAt, inputKeys: ReadonlySet<CellKey>): CellAt[] {
+  const reaches = new Map<CellKey, boolean>();
+  const reachesInput = (key: CellKey): boolean => {
+    const known = reaches.get(key);
+    if (known !== undefined) return known;
+    reaches.set(key, false); // cycle guard
+    const direct = graph.get(key)?.direct ?? [];
+    let result = inputKeys.has(key);
+    for (const precedent of direct) if (reachesInput(precedent.key)) result = true;
+    reaches.set(key, result);
+    return result;
+  };
+  const members = new Map<CellKey, CellAt>();
+  for (const [key, node] of graph) if (key !== subject.key && reachesInput(key)) members.set(key, node.cell);
+
+  const depths = new Map<CellKey, number>();
+  const depthOf = (key: CellKey): number => {
+    const known = depths.get(key);
+    if (known !== undefined) return known;
+    depths.set(key, 0); // cycle guard
+    let depth = 0;
+    if (!inputKeys.has(key)) {
+      for (const precedent of graph.get(key)?.direct ?? []) {
+        if (members.has(precedent.key)) depth = Math.max(depth, depthOf(precedent.key) + 1);
+      }
+    }
+    depths.set(key, depth);
+    return depth;
+  };
+  return [...members.values()].sort((a, b) => depthOf(a.key) - depthOf(b.key) || byWorkbookOrder(a, b));
+}
+
+function prepareRule(index: WorkbookIndex, inputs: readonly PreparedInput[], ast: EarsRuleAst): PreparedRule {
+  const raw: unknown = ast;
+  const ruleId = isRecord(raw) && typeof raw.id === "string" ? raw.id : "(no id)";
+  // Explicit type so `preparer.fail(...)` (returns never) narrows control flow.
+  const preparer: RulePreparer = new RulePreparer(index, inputs, ruleId);
+  if (!isRecord(raw) || typeof raw.id !== "string") preparer.fail("is not a rule AST with an id");
+
+  const subjectOperand = preparer.operand(ast.subject);
+  if (subjectOperand.kind !== "cell") preparer.fail("has a literal subject instead of a cell or defined name");
+  const subject = subjectOperand.cell;
+
+  // Requirement 11.8: reject before any run if the subject depends on an Unsupported cell.
+  const graph = precedentGraph(index, subject);
+  const unsupported = [...graph.values()]
+    .map((node) => node.cell)
+    .filter((cell) => index.label(cell.key) === "Unsupported")
+    .sort(byWorkbookOrder);
+  if (unsupported.length > 0) {
+    const cell = unsupported.find((candidate) => candidate.key === subject.key) ?? unsupported[0];
+    const why =
+      cell.key === subject.key
+        ? `its subject ${subject.key} is labeled Unsupported`
+        : `its subject ${subject.key} depends on the Unsupported cell ${cell.key}`;
+    reject("UNSUPPORTED_PRECEDENT", `Rule ${ruleId} cannot be fuzzed because ${why}.`, { ruleId, cell: cell.key });
+  }
+
+  const trigger = ast.trigger === undefined ? undefined : preparer.check(ast.trigger);
+  const assertion = preparer.assertion(ast.assertion);
+  const inputKeys = new Set(inputs.map((input) => input.cell.key));
+  return {
+    ast,
+    subject,
+    trigger,
+    assertion,
+    precedents: inputChain(graph, subject, inputKeys),
+    description: `Rule ${ruleId} failed: "${canonicalText(ast)}".`,
+  };
+}
+
+function prepareJob(
+  model: WorkbookModel,
+  hf: HfInstance,
+  ledger: readonly CellTrustEntry[],
+  config: FuzzJobConfig,
+): PreparedJob {
+  const raw: unknown = config;
+  if (!isRecord(raw) || !Array.isArray(raw.inputs) || !Array.isArray(raw.rules)) {
+    reject("INVALID_CONFIG", "The fuzz job config must list inputs and rules.");
+  }
+  const seed = resolveSeed(config);
+  const { numRuns, timeLimitMs } = validateLimits(config);
+  const index = new WorkbookIndex(model, hf, ledger);
+  const seen = new Set<CellKey>();
+  const inputs = config.inputs.map((input) => prepareInput(index, hf, input, seen));
+  const rules = config.rules.map((ast) => prepareRule(index, inputs, ast));
+  return { seed, numRuns, timeLimitMs, inputs, rules };
+}
+
+function prepare(
+  model: WorkbookModel,
+  hf: HfInstance,
+  ledger: readonly CellTrustEntry[],
+  config: FuzzJobConfig,
+): PreparedJob | FuzzPreError {
+  try {
+    return prepareJob(model, hf, ledger, config);
+  } catch (error) {
+    if (error instanceof PreRunRejection) return error.error;
+    throw error;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation
+// ---------------------------------------------------------------------------
+
+/** What one fast-check run evaluates: one assignment, or two for `monotonic`. */
+interface RunCase {
+  readonly first: FuzzAssignment;
+  /** The higher-input assignment of a monotonic pair; absent when both draws were equal. */
+  readonly second?: FuzzAssignment;
+}
+
+/** Thrown inside the property so `errorInstance` carries the rule's description. */
+class RuleViolation extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RuleViolation";
+  }
+}
+
+function writeAssignment(hf: HfInstance, inputs: readonly PreparedInput[], assignment: FuzzAssignment): void {
+  hf.batch(() => {
+    for (const input of inputs) hf.setCellContents(input.cell.address, assignment[input.cell.key]);
+  });
+}
+
+function restoreInputs(hf: HfInstance, inputs: readonly PreparedInput[]): void {
+  if (inputs.length === 0) return;
+  hf.batch(() => {
+    for (const input of inputs) hf.setCellContents(input.cell.address, input.original);
+  });
+}
+
+function readCell(hf: HfInstance, cell: CellAt): CellScalar {
+  return toScalar(hf.getCellValue(cell.address));
+}
+
+function valueOf(hf: HfInstance, operand: Operand): CellScalar {
+  return operand.kind === "cell" ? readCell(hf, operand.cell) : operand.value;
+}
+
+function isCellError(value: CellScalar): value is CellError {
+  return typeof value === "object" && value !== null;
+}
+
+/** Numbers as-is, an empty value as 0, anything else `undefined`. */
+function numeric(value: CellScalar): number | undefined {
+  if (typeof value === "number") return value;
+  return value === null ? 0 : undefined;
+}
+
+function compare(op: ComparisonOp, left: CellScalar, right: CellScalar): boolean {
+  if (isCellError(left) || isCellError(right)) return false;
+  const a = numeric(left);
+  const b = numeric(right);
+  if (a !== undefined && b !== undefined) {
+    const equal = withinTolerance(a, b);
+    switch (op) {
+      case "=":
+        return equal;
+      case "<>":
+        return !equal;
+      case "<":
+        return a < b && !equal;
+      case "<=":
+        return a < b || equal;
+      case ">":
+        return a > b && !equal;
+      case ">=":
+        return a > b || equal;
+    }
+  }
+  if (op === "=") return scalarEqual(left, right);
+  if (op === "<>") return !scalarEqual(left, right);
+  return false;
+}
+
+function holds(hf: HfInstance, check: Check): boolean {
+  switch (check.kind) {
+    case "compare":
+      return compare(check.op, valueOf(hf, check.left), valueOf(hf, check.right));
+    case "isNumber":
+      return typeof valueOf(hf, check.operand) === "number";
+    case "isError":
+      return isCellError(valueOf(hf, check.operand));
+    case "and":
+      return check.clauses.every((clause) => holds(hf, clause));
+    case "or":
+      return check.clauses.some((clause) => holds(hf, clause));
+    case "not":
+      return !holds(hf, check.clause);
+    case "sum": {
+      const total = numeric(valueOf(hf, check.subject));
+      if (total === undefined) return false;
+      let sum = 0;
+      for (const operand of check.operands) {
+        const value = numeric(valueOf(hf, operand));
+        if (value === undefined) return false;
+        sum += value;
+      }
+      return withinTolerance(total, sum);
+    }
+  }
+}
+
+function formatScalar(value: CellScalar): string {
+  if (value === null) return "empty";
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
+  if (typeof value === "number") return String(value);
+  return value.code;
+}
+
+function nonDecreasing(before: CellScalar, after: CellScalar): boolean {
+  const a = numeric(before);
+  const b = numeric(after);
+  return a !== undefined && b !== undefined && (b > a || withinTolerance(a, b));
+}
+
+/** One fast-check run. Returns on pass, throws `RuleViolation` on a violation. */
+function runCase(hf: HfInstance, inputs: readonly PreparedInput[], rule: PreparedRule, sample: RunCase): void {
+  writeAssignment(hf, inputs, sample.first);
+  if (rule.trigger !== undefined && !holds(hf, rule.trigger)) return;
+  const assertion = rule.assertion;
+  if (assertion.kind === "check") {
+    if (!holds(hf, assertion.check)) throw new RuleViolation(rule.description);
+    return;
+  }
+
+  // Requirement 7.11: two assignments differing only in the varied input, the second greater.
+  if (sample.second === undefined) return;
+  const before = valueOf(hf, assertion.subject);
+  writeAssignment(hf, inputs, sample.second);
+  if (rule.trigger !== undefined && !holds(hf, rule.trigger)) return;
+  const after = valueOf(hf, assertion.subject);
+  if (nonDecreasing(before, after)) return;
+  const key = assertion.input.cell.key;
+  const subject = assertion.subject.kind === "cell" ? assertion.subject.cell.key : "The subject";
+  throw new RuleViolation(
+    `${rule.description} ${subject} went from ${formatScalar(before)} to ${formatScalar(after)} ` +
+      `when ${key} went from ${sample.first[key]} to ${sample.second[key]}.`,
+  );
+}
+
+function toAssignment(inputs: readonly PreparedInput[], values: readonly number[]): FuzzAssignment {
+  const assignment: Record<CellKey, number> = {};
+  inputs.forEach((input, i) => {
+    assignment[input.cell.key] = values[i];
+  });
+  return assignment;
+}
+
+function caseArbitrary(inputs: readonly PreparedInput[], rule: PreparedRule): fc.Arbitrary<RunCase> {
+  const assignments = fc.tuple(...inputs.map((input) => input.arbitrary)).map((values) => toAssignment(inputs, values));
+  const assertion = rule.assertion;
+  if (assertion.kind !== "monotonic") return assignments.map((first): RunCase => ({ first }));
+  const key = assertion.input.cell.key;
+  return fc.tuple(assignments, assertion.input.arbitrary).map(([base, other]): RunCase => {
+    const current = base[key];
+    if (other === current) return { first: base };
+    return {
+      first: { ...base, [key]: Math.min(current, other) },
+      second: { ...base, [key]: Math.max(current, other) },
+    };
+  });
+}
+
+/** Requirement 11.1: one `fc.check` per rule, v4 plugin form of the time limit (`failOnInterrupt` stays `false`). */
+function checkRule(
+  hf: HfInstance,
+  job: PreparedJob,
+  rule: PreparedRule,
+  replay?: ReplayToken,
+): fc.RunDetails<[RunCase]> {
+  const property = fc.property(caseArbitrary(job.inputs, rule), (sample) => runCase(hf, job.inputs, rule, sample));
+  return fc.check<[RunCase]>(property, {
+    seed: replay?.seed ?? job.seed,
+    numRuns: job.numRuns,
+    verbose: fc.VerbosityLevel.VeryVerbose,
+    plugins: [fc.interruptAfterTimeLimit(job.timeLimitMs)],
+    ...(replay === undefined ? {} : { path: replay.path }),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Failure reports (Requirement 12)
+// ---------------------------------------------------------------------------
+
+/** Shrink_Spine: depth-first along the first failing node at each level of `executionSummary`. */
+function shrinkSpine(summary: readonly fc.ExecutionTree<[RunCase]>[]): ShrinkStep[] {
+  const steps: ShrinkStep[] = [];
+  let level = summary;
+  for (;;) {
+    const failing = level.find((node) => node.status === fc.ExecutionStatus.Failure);
+    if (failing === undefined) return steps;
+    steps.push({ depth: steps.length, assignment: failing.value[0].first, failed: true });
+    level = failing.children;
+  }
+}
+
+function messageOf(errorInstance: unknown, fallback: string): string {
+  if (errorInstance instanceof Error && errorInstance.message !== "") return errorInstance.message;
+  if (typeof errorInstance === "string" && errorInstance !== "") return errorInstance;
+  return fallback;
+}
+
+function failureReport(
+  hf: HfInstance,
+  job: PreparedJob,
+  rule: PreparedRule,
+  jobId: string,
+  details: fc.RunDetailsFailureProperty<[RunCase]>,
+): FuzzFailureReport {
+  const counterexample = details.counterexample[0].first;
+  const spine = shrinkSpine(details.executionSummary);
+  const shrinkTrace = spine.length > 0 ? spine : [{ depth: 0, assignment: counterexample, failed: true }];
+
+  // Requirement 12.8: values under the counterexample; the caller restores the inputs afterward.
+  writeAssignment(hf, job.inputs, counterexample);
+  const observed: Record<CellKey, CellScalar> = {};
+  for (const cell of [...rule.precedents, rule.subject]) observed[cell.key] = readCell(hf, cell);
+
+  return {
+    jobId,
+    ruleId: rule.ast.id,
+    seed: details.seed,
+    path: details.counterexamplePath,
+    numRuns: details.numRuns,
+    numShrinks: shrinkTrace.length - 1,
+    counterexample,
+    observed,
+    shrinkTrace,
+    precedents: rule.precedents.map((cell) => cell.key),
+    errorMessage: messageOf(details.errorInstance, rule.description),
+  };
+}
+
+/** The run found a counterexample (possibly with shrinking cut short by the time limit). */
+function asFailure(details: fc.RunDetails<[RunCase]>): fc.RunDetailsFailureProperty<[RunCase]> | undefined {
+  return details.counterexample !== null ? details : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+/**
+ * Runs every rule of `config` against `hf` (Requirement 11). Returns a
+ * `FuzzPreError` before any run when an input or rule is rejected.
+ *
+ * - A rule with a counterexample becomes a `FuzzFailureReport`, also when the
+ *   time limit later cut its shrinking short.
+ * - A rule that completes without a counterexample or interruption joins
+ *   `passedRuleIds`.
+ * - A rule interrupted before a counterexample is in neither list; the
+ *   remaining rules still run, each with its own `timeLimitMs` budget.
+ * - `interrupted` is `true` iff fast-check reported an interruption for at least one rule.
+ *
+ * `now` is accepted for signature stability; `FuzzJobSummary` carries no timestamp in contracts 1.1.0.
+ */
+export function runFuzzJob(
+  model: WorkbookModel,
+  hf: HfInstance,
+  ledger: readonly CellTrustEntry[],
+  config: FuzzJobConfig,
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars -- reserved: no time field in FuzzJobSummary yet
+  now: Clock,
+): FuzzJobSummary | FuzzPreError {
+  const job = prepare(model, hf, ledger, config);
+  if (isFuzzPreError(job)) return job;
+
+  const passedRuleIds: string[] = [];
+  const failures: FuzzFailureReport[] = [];
+  let interrupted = false;
+  let runsCompleted = 0;
+  try {
+    for (const rule of job.rules) {
+      const details = checkRule(hf, job, rule);
+      runsCompleted += details.numRuns;
+      if (details.interrupted) interrupted = true;
+      const failure = asFailure(details);
+      if (failure !== undefined) failures.push(failureReport(hf, job, rule, config.jobId, failure));
+      else if (!details.failed && !details.interrupted) passedRuleIds.push(rule.ast.id);
+      // Otherwise interrupted before a counterexample: in neither list (Requirement 11.10, 11.16).
+    }
+  } finally {
+    restoreInputs(hf, job.inputs); // Requirement 11.6
+  }
+  return { jobId: config.jobId, seed: job.seed, runsCompleted, interrupted, passedRuleIds, failures };
+}
+
+/**
+ * Reruns rule `ruleId` of `config` with a Replay_Token (Requirement 12.9) and
+ * returns the reproduced failure, whose `counterexample` deep-equals the
+ * original. Applies the same pre-run checks as `runFuzzJob` and restores the
+ * input cells afterward.
+ */
+export function replayRule(
+  model: WorkbookModel,
+  hf: HfInstance,
+  ledger: readonly CellTrustEntry[],
+  config: FuzzJobConfig,
+  ruleId: string,
+  token: ReplayToken,
+): FuzzFailureReport | FuzzPreError | ReplayMiss {
+  const job = prepare(model, hf, ledger, config);
+  if (isFuzzPreError(job)) return job;
+  const rule = job.rules.find((candidate) => candidate.ast.id === ruleId);
+  if (rule === undefined) {
+    return { code: "RULE_NOT_FOUND", message: `Rule ${ruleId} is not in fuzz job ${config.jobId}.`, ruleId };
+  }
+  const seed: unknown = isRecord(token) ? token.seed : undefined;
+  const path: unknown = isRecord(token) ? token.path : undefined;
+  if (typeof seed !== "number" || !Number.isSafeInteger(seed) || typeof path !== "string" || !REPLAY_PATH.test(path)) {
+    const message = 'A replay token needs an integer seed and a path of run indexes such as "12:3:0".';
+    return { code: "INVALID_CONFIG", message, ruleId };
+  }
+  // fast-check generates every run before the first index, so a huge index would hang the worker.
+  const firstRun = Number(path.split(":")[0]);
+  if (firstRun >= job.numRuns) {
+    const message =
+      `Replay path ${path} starts at run ${firstRun}, ` +
+      `but fuzz job ${config.jobId} has numRuns ${job.numRuns}.`;
+    return { code: "INVALID_CONFIG", message, ruleId };
+  }
+  const miss = (detail: string): ReplayMiss => ({
+    reproduced: false,
+    ruleId,
+    message: `Replaying rule ${ruleId} with seed ${seed} and path ${path} ${detail}.`,
+  });
+  try {
+    let details: fc.RunDetails<[RunCase]>;
+    try {
+      details = checkRule(hf, job, rule, { seed, path });
+    } catch (error) {
+      // fast-check throws when a shrink step in the path does not exist (a stale token).
+      return miss(`failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const failure = asFailure(details);
+    if (failure === undefined) return miss("did not reproduce a failure");
+    return failureReport(hf, job, rule, config.jobId, failure);
+  } finally {
+    restoreInputs(hf, job.inputs);
+  }
+}

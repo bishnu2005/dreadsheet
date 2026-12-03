@@ -128,8 +128,8 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - Parse-error offsets and messages, unknown-operand offsets, `Unsupported` subject error, case-insensitive resolution yielding deep-equal ASTs, `DomainError` cases, stub translator outputs per fixture
     - _Requirements: 7.5, 7.6, 7.7, 7.14, 7.15, 7.16, 9.3, 9.4, 10.5, 10.6_
 
-- [ ] 6. Implement the Fuzz_Engine in `src/core/fuzz-engine.ts`
-  - [ ] 6.1 Implement job execution
+- [x] 6. Implement the Fuzz_Engine in `src/core/fuzz-engine.ts`
+  - [x] 6.1 Implement job execution
     - Export `INTERACTIVE_TIME_LIMIT_MS = 2500` and `DETERMINISTIC_TIME_LIMIT_MS = 10000`
     - `runFuzzJob(model, hf, ledger, config, now)` returns `FuzzJobSummary | FuzzPreError`
     - Pre-run rejections naming the cell: a `FuzzInput` on a formula cell or an absent cell; a rule whose subject has an `Unsupported` transitive precedent (name the rule and the cell)
@@ -141,7 +141,7 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - Restore every input cell to its pre-job content in one batch after the job
     - _Requirements: 1.7, 7.11, 7.13, 11.1, 11.2, 11.3, 11.4, 11.5, 11.6, 11.7, 11.8, 11.9, 11.10, 11.11, 11.12, 11.13, 11.14, 11.15, 11.16, 11.17, 11.18_
 
-  - [ ] 6.2 Implement failure reports and replay
+  - [x] 6.2 Implement failure reports and replay
     - `counterexample` from `runDetails.counterexample`; Shrink_Spine walked depth-first along failing nodes of `executionSummary`, `depth` from 0, every step `failed: true`, last assignment equal to `counterexample`, `numShrinks` = spine length minus 1
     - `seed`/`path` from `runDetails.seed`/`runDetails.counterexamplePath`
     - `precedents` via `hf.getCellPrecedents`, mapping `sheet: -1` named-expression precedents back to cells through `namedRanges`, ordered inputs to subject; `observed` under the counterexample (restore cells afterward)
@@ -149,7 +149,7 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - Export a replay entry point that reruns one rule with `{ seed, path }` and returns the counterexample
     - _Requirements: 12.1, 12.2, 12.3, 12.4, 12.5, 12.6, 12.7, 12.8, 12.9, 12.10, 12.11_
 
-  - [ ] 6.3 Write unit tests for the fuzz engine in `tests/unit/fuzz-engine.test.ts`
+  - [x] 6.3 Write unit tests for the fuzz engine in `tests/unit/fuzz-engine.test.ts`
     - Pre-run rejections, demo-seed forcing, planted failures on the three fixtures (Revenue = OpEx, Returns = UnitsSold, TermMonths = 0), interruption bookkeeping with a tiny time limit, input restoration, default `errorMessage`
     - _Requirements: 11.2, 11.7, 11.8, 11.10, 11.14, 11.17, 12.10, 16.4, 16.5, 16.6_
 
