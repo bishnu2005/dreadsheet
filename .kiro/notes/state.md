@@ -4,9 +4,26 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-04, spec `01-engine-core` task 6 (fuzz engine: job execution, failure reports, replay).
+2026-12-04, spec `01-engine-core` task 7 (checkpoint after the fuzz engine).
 
 ## Spec 01-engine-core progress
+
+- Task 7 done (checkpoint). No code changed; only this file and the tasks.md checkbox.
+  - Task 7 has no `_Requirements_` line. It gates tasks 1-6 (Req 1-12 clauses those tasks
+    list). P1-P9 are not run: `tests/properties/` still holds only `.gitkeep` (task 11 writes it).
+  - Verified, all exit 0: `npm run typecheck`, `npm run lint` (no output), `npm test`
+    (257/257 in 6 files: scalar 48, fixtures 17, preflight-ledger 59, ears-compiler 83,
+    fuzz-engine 30, workbook-adapter 20), `npm run test:hooks` (34/34), core-boundary `--scan`
+    (no forbidden imports or DOM globals in `src/core/`). `CONTRACTS_VERSION` still `"1.1.0"`;
+    no diff under `src/core/` or `tests/properties/`.
+  - The 257 count includes the uncommitted 3.5/3.6 edits in `tests/unit/workbook-adapter.test.ts`
+    and `tests/unit/preflight-ledger.test.ts`. They are still uncommitted, as is `tasks.meta.json`.
+  - Still open for the user: open decisions 1 (sheets before cells) and 2 (`#CALC!` mapping);
+    the HF subnormal-NaN and `OFFSET_RATE` lexer findings (task 6 and 3.6 entries); `jszip` in
+    `devDependencies` while imported by core.
+  - Commit: tagged `[01-engine-core 7]`. The user's prompt said `[01-engine-core 1]`; the task
+    ID was used per tech.md, as for tasks 5 and 6.
+- Next: task 8.1 (patch synthesizer in `src/core/patch-verifier.ts`).
 
 - Task 6 done (6.1-6.3): new `src/core/fuzz-engine.ts` and `tests/unit/fuzz-engine.test.ts`
   (30 tests). No new dependencies, `contracts.ts` unchanged (still 1.1.0), nothing under

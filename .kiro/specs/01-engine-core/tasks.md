@@ -153,7 +153,7 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - Pre-run rejections, demo-seed forcing, planted failures on the three fixtures (Revenue = OpEx, Returns = UnitsSold, TermMonths = 0), interruption bookkeeping with a tiny time limit, input restoration, default `errorMessage`
     - _Requirements: 11.2, 11.7, 11.8, 11.10, 11.14, 11.17, 12.10, 16.4, 16.5, 16.6_
 
-- [ ] 7. Checkpoint - Ensure all tests pass
+- [x] 7. Checkpoint - Ensure all tests pass
   - Run `npm run typecheck`, `npm run lint`, `npm run test`. Ensure all tests pass, ask the user if questions arise.
 
 - [ ] 8. Implement patch synthesis and verification in `src/core/patch-verifier.ts`
