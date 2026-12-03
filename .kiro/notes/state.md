@@ -4,9 +4,28 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-03, spec `01-engine-core` task 3 (workbook adapter, preflight scanner, trust ledger).
+2026-12-03, spec `01-engine-core` task 2.4 re-verification (scalar and sha256 unit tests).
 
 ## Spec 01-engine-core progress
+
+- Task 2.4 re-verified and completed: the tracker still showed it queued, but the existing
+  `tests/unit/scalar.test.ts` (36 tests, from the task 2 commit) already covered most of it.
+  Added 12 tests (now 48) and changed no `src/core/` code:
+  - Tolerance: difference exactly at the 1e-9 floor passes while the next double above it
+    fails (`nextUp` helper over a DataView, no BigInt because tsconfig targets ES2017); the
+    `max(1, ...)` floor below magnitude 1 (`0.25` vs `0.25 + 2^-30` passes, which a purely
+    relative tolerance would reject); 1e12 with tolerance 1000 at the boundary and one ULP
+    (2^-13) over, for positive and negative values.
+  - `scalarEqual`: `-0` vs `0`, `false` vs `false`, `"a"` vs `"a "`, `null` vs `false`,
+    `1` vs `true`, `true` vs `"TRUE"`, error vs number; errors compare by `code` alone even
+    when a runtime object carries an extra field.
+  - `sha256Hex`: FIPS `"abc"` digest from an `ArrayBuffer` and empty digest from a
+    `Uint8Array` (the other two combinations were already covered).
+  - Verified: `npm run typecheck`, `npm run lint`, `npm test` (119/119), all exit 0.
+  - No bugs found. Nothing under `tests/properties/` touched.
+- Next: task 3.5 is still marked queued in `tasks.md`, though state below records it done
+  (14 tests in `tests/unit/workbook-adapter.test.ts`); it likely needs the same
+  verify-and-complete pass. Then task 5 (EARS compiler).
 
 - Task 3 done (3.1-3.6): no new dependencies, `contracts.ts` unchanged, nothing under `tests/properties/` touched.
   - `src/core/workbook-adapter.ts`: `loadWorkbook(bytes, fileName)` -> `LoadResult | LoadError`

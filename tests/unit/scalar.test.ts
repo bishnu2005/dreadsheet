@@ -8,6 +8,20 @@ const err = (code: "#DIV/0!" | "#N/A" | "#NUM!"): CellScalar => ({ kind: "error"
 /** Same conversion ExcelJS uses in `utils.excelToDate` for 1900-system serials. */
 const excelJsDate = (serial: number): Date => new Date(Math.round((serial - 25569) * 86_400_000));
 
+/** Smallest double greater than a positive finite `x` (big-endian view, no BigInt for ES2017). */
+function nextUp(x: number): number {
+  const view = new DataView(new ArrayBuffer(8));
+  view.setFloat64(0, x);
+  const low = view.getUint32(4);
+  if (low === 0xffffffff) {
+    view.setUint32(4, 0);
+    view.setUint32(0, view.getUint32(0) + 1);
+  } else {
+    view.setUint32(4, low + 1);
+  }
+  return view.getFloat64(0);
+}
+
 describe("withinTolerance (Numeric_Tolerance, Req 6.4)", () => {
   it.each([
     [0, 1e-9, true],
@@ -21,6 +35,29 @@ describe("withinTolerance (Numeric_Tolerance, Req 6.4)", () => {
   ])("withinTolerance(%d, %d) is %s", (a, b, expected) => {
     expect(withinTolerance(a, b)).toBe(expected);
     expect(withinTolerance(b, a)).toBe(expected);
+  });
+
+  it("accepts a difference exactly at the 1e-9 floor and rejects the next double above it", () => {
+    const justOver = nextUp(1e-9);
+    expect(justOver).toBeGreaterThan(1e-9);
+    expect(withinTolerance(0, 1e-9)).toBe(true);
+    expect(withinTolerance(0, justOver)).toBe(false);
+    expect(withinTolerance(justOver, 0)).toBe(false);
+  });
+
+  it("uses the absolute floor max(1, ...) = 1 when both magnitudes are below 1", () => {
+    // 2^-30 ~ 9.31e-10: inside 1e-9 * 1, but outside a purely relative 1e-9 * 0.25.
+    expect(withinTolerance(0.25, 0.25 + 2 ** -30)).toBe(true);
+    expect(withinTolerance(0.25, 0.25 + 2 ** -29)).toBe(false);
+    expect(withinTolerance(1e-12, 5e-10)).toBe(true);
+  });
+
+  it("scales with the larger magnitude for large numbers, positive and negative", () => {
+    // Tolerance at 1e12 is 1e-9 * 1e12 = 1000; 2^-13 is one ULP at that magnitude.
+    expect(withinTolerance(1e12 - 1000, 1e12)).toBe(true);
+    expect(withinTolerance(1e12 - 1000 - 2 ** -13, 1e12)).toBe(false);
+    expect(withinTolerance(-1e12, -(1e12 - 1000))).toBe(true);
+    expect(withinTolerance(-1e12, -(1e12 - 1000 - 2 ** -13))).toBe(false);
   });
 });
 
@@ -98,9 +135,23 @@ describe("scalarEqual (Scalar_Equality, Req 6.4, 6.5)", () => {
     [1, "1", false],
     ["#DIV/0!", err("#DIV/0!"), false],
     [err("#N/A"), null, false],
+    [-0, 0, true],
+    [false, false, true],
+    ["a", "a ", false],
+    [null, false, false],
+    [1, true, false],
+    [true, "TRUE", false],
+    [err("#NUM!"), 0, false],
   ])("scalarEqual(%j, %j) is %s", (a, b, expected) => {
     expect(scalarEqual(a, b)).toBe(expected);
     expect(scalarEqual(b, a)).toBe(expected);
+  });
+
+  it("compares errors by code alone, ignoring object identity and extra runtime fields", () => {
+    const untrusted = { kind: "error", code: "#DIV/0!", message: "from another reader" } as const;
+    const withExtra: CellScalar = untrusted;
+    expect(scalarEqual(withExtra, err("#DIV/0!"))).toBe(true);
+    expect(scalarEqual(withExtra, err("#N/A"))).toBe(false);
   });
 });
 
@@ -112,6 +163,14 @@ describe("sha256Hex (Req 3.1, 3.12)", () => {
     expect(await sha256Hex(new ArrayBuffer(0))).toBe(
       "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     );
+  });
+
+  it("gives the same FIPS digests for Uint8Array and ArrayBuffer inputs", async () => {
+    const abc = Uint8Array.from([0x61, 0x62, 0x63]);
+    const abcDigest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    const emptyDigest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    expect(await sha256Hex(abc.buffer)).toBe(abcDigest);
+    expect(await sha256Hex(new Uint8Array(0))).toBe(emptyDigest);
   });
 
   it("hashes only the bytes of a Uint8Array view", async () => {
