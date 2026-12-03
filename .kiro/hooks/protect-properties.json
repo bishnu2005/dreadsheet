@@ -1,0 +1,21 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Protect property tests (write tools)",
+      "description": "Blocks write-tool edits under tests/properties/ unless .kiro/notes/UNLOCK_PROPERTIES exists. Exit 2 blocks; reason goes to .kiro/hook-audit.log.",
+      "trigger": "PreToolUse",
+      "matcher": "write",
+      "action": { "type": "command", "command": "node scripts/hooks/protect-properties.mjs" },
+      "timeout": 15
+    },
+    {
+      "name": "Protect property tests (shell)",
+      "description": "Blocks shell commands that would modify tests/properties/ unless unlocked.",
+      "trigger": "PreToolUse",
+      "matcher": "shell",
+      "action": { "type": "command", "command": "node scripts/hooks/protect-properties.mjs" },
+      "timeout": 15
+    }
+  ]
+}

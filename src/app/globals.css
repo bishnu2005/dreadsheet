@@ -1,0 +1,19 @@
+@import "tailwindcss";
+
+/* "In the red" accountant ledger tokens. See .kiro/steering/design-system.md. */
+@theme inline {
+  --color-paper: #eef1e8;
+  --color-rule: #b9cbb4;
+  --color-ink: #1c1f1a;
+  --color-pencil: #5e655a;
+  --color-red-ink: #b0141e;
+  --color-amber: #a8730f;
+  --font-sans: var(--font-archivo);
+}
+
+body {
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-archivo), sans-serif;
+  font-variant-numeric: tabular-nums;
+}

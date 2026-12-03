@@ -1,0 +1,13 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Guard destructive shell commands",
+      "description": "Blocks recursive rm of /, ~, $HOME, . or *, git push --force (and -f, +refspec), and git reset --hard.",
+      "trigger": "PreToolUse",
+      "matcher": "shell",
+      "action": { "type": "command", "command": "node scripts/hooks/guard-shell.mjs" },
+      "timeout": 15
+    }
+  ]
+}

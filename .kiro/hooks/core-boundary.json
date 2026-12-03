@@ -1,0 +1,29 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Core boundary (write tools)",
+      "description": "Blocks writes that would add react, next/*, fs imports or window/document/File references inside src/core/.",
+      "trigger": "PreToolUse",
+      "matcher": "write",
+      "action": { "type": "command", "command": "node scripts/hooks/check-core-boundary.mjs" },
+      "timeout": 15
+    },
+    {
+      "name": "Core boundary (shell)",
+      "description": "Blocks shell redirects, tee, sed -i, cp, and mv into src/core/. Use Kiro write tools instead.",
+      "trigger": "PreToolUse",
+      "matcher": "shell",
+      "action": { "type": "command", "command": "node scripts/hooks/check-core-boundary.mjs" },
+      "timeout": 15
+    },
+    {
+      "name": "Core boundary rescan after shell",
+      "description": "Rescans every file under src/core/ after a shell command and reports violations.",
+      "trigger": "PostToolUse",
+      "matcher": "shell",
+      "action": { "type": "command", "command": "node scripts/hooks/check-core-boundary.mjs --scan" },
+      "timeout": 30
+    }
+  ]
+}

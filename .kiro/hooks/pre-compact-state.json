@@ -1,0 +1,12 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Preserve session state before compaction",
+      "description": "Feeds .kiro/notes/state.md to the summarizer so the checkpoint survives compaction.",
+      "trigger": "PreCompact",
+      "action": { "type": "command", "command": "cat .kiro/notes/state.md" },
+      "timeout": 10
+    }
+  ]
+}

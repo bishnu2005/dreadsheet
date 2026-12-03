@@ -1,0 +1,12 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Verify after spec task",
+      "description": "Runs the TypeScript check and the Vitest suite after each spec task completes.",
+      "trigger": "PostTaskExec",
+      "action": { "type": "command", "command": "npm run --silent typecheck && npm test --silent" },
+      "timeout": 300
+    }
+  ]
+}

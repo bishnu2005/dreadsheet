@@ -1,0 +1,21 @@
+# Deferred to v2 (not in the Kiroween 2026 build)
+
+Each item is out of scope on purpose. Do not build these without a new spec.
+
+| Item | Why deferred |
+| --- | --- |
+| Backend, server routes, database | Confidential workbooks must never leave the browser. The app is a static export. |
+| Authentication, accounts, sharing | Nothing is stored server-side, so there is nothing to protect with a login. |
+| Runtime LLM calls / API keys | Zero data egress and no secrets in a static bundle. Patch proposals are rule-based. |
+| Full spreadsheet editor | DreadSheet audits workbooks; edits happen only through verified patch proposals. |
+| CSV import/export | The ExcelJS CSV code path is affected by CVE-2026-78209. Only `.xlsx` is read and written. |
+| VBA / macros (`.xlsm`) | Cannot be evaluated safely or faithfully in the browser. Flagged, never run. |
+| Pivot tables, `GETPIVOTDATA`, data model, cube functions | No HyperFormula support; labeled `Unsupported`. |
+| `INDIRECT`, `OFFSET`, other volatile reference builders | Dependency graph cannot be known statically; labeled `Unsupported`. |
+| External workbook links | Referenced files are not available client-side. |
+| `.xls` (BIFF), `.ods`, `.numbers` | ExcelJS reads `.xlsx` only. |
+| 1904 date system | Fixed 1900 system for parity config; 1904 workbooks get a `DATE_1904` warning. |
+| Workbooks above 5 MB / 20 sheets / 10,000 non-empty cells | Worker must stay responsive on a laptop. |
+| Dynamic-array spill parity (`#SPILL!` geometry) | HyperFormula array arithmetic differs from Excel spill rules in edge cases. |
+| Multi-workbook sessions, saved projects | No persistence layer in v1. |
+| Localized function names and `;` separators | v1 assumes English function names and comma separators. |

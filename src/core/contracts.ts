@@ -1,0 +1,412 @@
+/**
+ * DreadSheet core contracts (frozen).
+ *
+ * These types are the boundary between the pure engine in `src/core/`, the
+ * Web Worker in `src/worker/`, and the UI in `src/app/` + `src/components/`.
+ * Changing a shape here is a breaking change: bump CONTRACTS_VERSION and update
+ * every producer and consumer in the same commit.
+ *
+ * Rules for this file:
+ * - Pure TypeScript types and constants only. No runtime imports.
+ * - No browser or Node APIs (core boundary, see .kiro/steering/structure.md).
+ * - Every field is readonly; producers build new objects instead of mutating.
+ * - Workbook bytes cross the worker boundary as ArrayBuffer (transferable).
+ */
+
+export const CONTRACTS_VERSION = "1.0.0" as const;
+
+// ---------------------------------------------------------------------------
+// Limits and fixed settings
+// ---------------------------------------------------------------------------
+
+export const UPLOAD_LIMITS = Object.freeze({
+  maxBytes: 5 * 1024 * 1024,
+  maxSheets: 20,
+  maxNonEmptyCells: 10_000,
+});
+
+/** Fixed fast-check seed used in Demo and CI mode. */
+export const DEMO_SEED = 4242 as const;
+
+/** Functions DreadSheet refuses to evaluate, regardless of engine support. */
+export const UNSUPPORTED_FUNCTIONS = Object.freeze([
+  "INDIRECT",
+  "OFFSET",
+  "GETPIVOTDATA",
+  "CUBEVALUE",
+  "WEBSERVICE",
+] as const);
+
+// ---------------------------------------------------------------------------
+// Cell primitives
+// ---------------------------------------------------------------------------
+
+export type ExcelErrorCode =
+  | "#NULL!"
+  | "#DIV/0!"
+  | "#VALUE!"
+  | "#REF!"
+  | "#NAME?"
+  | "#NUM!"
+  | "#N/A"
+  | "#SPILL!"
+  | "#CALC!";
+
+export interface CellError {
+  readonly kind: "error";
+  readonly code: ExcelErrorCode;
+}
+
+/**
+ * Normalized scalar value. Dates are Excel serial numbers (1900 system,
+ * including the 1900 leap-year bug). `-0` is normalized to `0`.
+ */
+export type CellScalar = number | string | boolean | null | CellError;
+
+/** Absolute reference to one cell. `row` and `col` are 1-based. */
+export interface CellRef {
+  readonly sheet: string;
+  /** A1-style address without sheet prefix or `$`, e.g. "B5". */
+  readonly address: string;
+  readonly row: number;
+  readonly col: number;
+}
+
+/** Stable key for maps and React keys: `${sheet}!${address}`. */
+export type CellKey = `${string}!${string}`;
+
+// ---------------------------------------------------------------------------
+// Workbook model (parsed from .xlsx by ExcelJS)
+// ---------------------------------------------------------------------------
+
+export type FormulaKind = "single" | "sharedMaster" | "sharedChild" | "array";
+
+export interface WorkbookCell {
+  readonly ref: CellRef;
+  /** Cached value stored in the file. `undefined` means no cached value. */
+  readonly cached: CellScalar | undefined;
+  /** Formula text WITHOUT a leading `=`, comma argument separators. */
+  readonly formula?: string;
+  readonly formulaKind?: FormulaKind;
+  /** For shared children: address of the master cell on the same sheet. */
+  readonly sharedMaster?: string;
+  readonly numFmt?: string;
+  /** Set when ExcelJS threw while reading `cell.value` or `cell.formula`. */
+  readonly readError?: string;
+}
+
+export interface WorkbookSheet {
+  readonly name: string;
+  /** 0-based position in the workbook. */
+  readonly index: number;
+  readonly rowCount: number;
+  readonly columnCount: number;
+  readonly cells: readonly WorkbookCell[];
+  readonly merges: readonly string[];
+}
+
+export interface NamedRange {
+  readonly name: string;
+  /** Range text as stored, e.g. "Runway!$B$1" or "Loan!$B$1:$B$3". */
+  readonly range: string;
+}
+
+export type WorkbookWarningCode =
+  | "CELL_READ_FAILED"
+  | "UNSUPPORTED_FUNCTION"
+  | "EXTERNAL_LINK"
+  | "VBA_PRESENT"
+  | "PIVOT_PRESENT"
+  | "DATE_1904";
+
+export interface WorkbookWarning {
+  readonly code: WorkbookWarningCode;
+  readonly message: string;
+  readonly cell?: CellRef;
+}
+
+export interface WorkbookModel {
+  readonly contractsVersion: typeof CONTRACTS_VERSION;
+  readonly fileName: string;
+  readonly byteLength: number;
+  /** Hex SHA-256 of the uploaded bytes. */
+  readonly sha256: string;
+  readonly sheets: readonly WorkbookSheet[];
+  readonly namedRanges: readonly NamedRange[];
+  readonly nonEmptyCellCount: number;
+  readonly formulaCount: number;
+  readonly warnings: readonly WorkbookWarning[];
+}
+
+// ---------------------------------------------------------------------------
+// Trust Ledger (Excel cached value vs HyperFormula recomputation)
+// ---------------------------------------------------------------------------
+
+export type TrustLabel = "Verified" | "Divergent" | "Unsupported" | "No oracle";
+
+export const TRUST_LABELS: readonly TrustLabel[] = Object.freeze([
+  "Verified",
+  "Divergent",
+  "Unsupported",
+  "No oracle",
+]);
+
+export interface CellTrustEntry {
+  readonly ref: CellRef;
+  readonly label: TrustLabel;
+  readonly formula: string;
+  /** Value Excel cached in the file. `undefined` when label is "No oracle". */
+  readonly excelValue: CellScalar | undefined;
+  /** HyperFormula result. `undefined` when label is "Unsupported". */
+  readonly engineValue: CellScalar | undefined;
+  /** Absolute difference for numeric comparisons, when both sides are numbers. */
+  readonly absDelta?: number;
+  /** Functions in this formula that DreadSheet or HyperFormula cannot evaluate. */
+  readonly unsupportedFunctions?: readonly string[];
+  /** One plain sentence explaining the label. */
+  readonly reason: string;
+}
+
+// ---------------------------------------------------------------------------
+// EARS rules (Easy Approach to Requirements Syntax) compiled to an AST
+// ---------------------------------------------------------------------------
+
+export type EarsPattern =
+  | "ubiquitous" // THE <cell> SHALL <assertion>
+  | "event" // WHEN <trigger> THE <cell> SHALL <assertion>
+  | "state" // WHILE <trigger> THE <cell> SHALL <assertion>
+  | "unwanted" // IF <trigger> THEN THE <cell> SHALL <assertion>
+  | "optional"; // WHERE <trigger> THE <cell> SHALL <assertion>
+
+/** A cell reference or a workbook-level defined name. */
+export type EarsOperand =
+  | { readonly kind: "cell"; readonly ref: CellRef }
+  | { readonly kind: "name"; readonly name: string }
+  | { readonly kind: "number"; readonly value: number }
+  | { readonly kind: "string"; readonly value: string }
+  | { readonly kind: "boolean"; readonly value: boolean };
+
+export type ComparisonOp = "=" | "<>" | "<" | "<=" | ">" | ">=";
+
+export type EarsPredicate =
+  | {
+      readonly kind: "compare";
+      readonly op: ComparisonOp;
+      readonly left: EarsOperand;
+      readonly right: EarsOperand;
+    }
+  | { readonly kind: "isNumber"; readonly operand: EarsOperand }
+  | { readonly kind: "isError"; readonly operand: EarsOperand }
+  | { readonly kind: "and"; readonly clauses: readonly EarsPredicate[] }
+  | { readonly kind: "or"; readonly clauses: readonly EarsPredicate[] }
+  | { readonly kind: "not"; readonly clause: EarsPredicate };
+
+export interface EarsRuleAst {
+  /** Stable id, e.g. "R1". */
+  readonly id: string;
+  /** Original rule text as the analyst typed it. */
+  readonly source: string;
+  readonly pattern: EarsPattern;
+  /** Precondition. Absent for "ubiquitous". */
+  readonly trigger?: EarsPredicate;
+  /** The output the rule constrains. */
+  readonly subject: EarsOperand;
+  readonly assertion: EarsPredicate;
+}
+
+export interface EarsParseError {
+  readonly source: string;
+  /** 0-based character offset of the problem. */
+  readonly offset: number;
+  readonly message: string;
+}
+
+// ---------------------------------------------------------------------------
+// Fuzzing (fast-check v4)
+// ---------------------------------------------------------------------------
+
+/**
+ * Input domain for one fuzzed cell. Financial inputs use scaled integers
+ * ("cents") or bounded doubles with NaN/Infinity excluded.
+ */
+export type FuzzDomain =
+  | { readonly kind: "cents"; readonly minCents: number; readonly maxCents: number }
+  | { readonly kind: "integer"; readonly min: number; readonly max: number }
+  | { readonly kind: "double"; readonly min: number; readonly max: number }
+  | { readonly kind: "rate"; readonly min: number; readonly max: number };
+
+export interface FuzzInput {
+  readonly ref: CellRef;
+  readonly domain: FuzzDomain;
+}
+
+export type FuzzMode = "demo" | "explore";
+
+export interface FuzzJobConfig {
+  readonly jobId: string;
+  /** "demo" forces `seed = DEMO_SEED` for reproducible runs. */
+  readonly mode: FuzzMode;
+  readonly seed: number;
+  readonly numRuns: number;
+  /** Passed to fast-check `interruptAfterTimeLimit`. */
+  readonly timeLimitMs: number;
+  readonly inputs: readonly FuzzInput[];
+  readonly rules: readonly EarsRuleAst[];
+}
+
+/** Assignment of fuzzed values to input cells, keyed by CellKey. */
+export type FuzzAssignment = Readonly<Record<CellKey, number>>;
+
+/** One node of the fast-check shrink path, flattened from executionSummary. */
+export interface ShrinkStep {
+  /** 0 = original counterexample, increasing as the value shrinks. */
+  readonly depth: number;
+  readonly assignment: FuzzAssignment;
+  /** Whether the rule still failed at this step. */
+  readonly failed: boolean;
+}
+
+export interface FuzzFailureReport {
+  readonly jobId: string;
+  readonly ruleId: string;
+  readonly seed: number;
+  /** fast-check replay path, e.g. "12:3:0". */
+  readonly path: string;
+  readonly numRuns: number;
+  readonly numShrinks: number;
+  /** Smallest failing assignment after shrinking. */
+  readonly counterexample: FuzzAssignment;
+  /** Values the subject and its precedents took for the counterexample. */
+  readonly observed: Readonly<Record<CellKey, CellScalar>>;
+  readonly shrinkTrace: readonly ShrinkStep[];
+  /** Precedent chain from inputs to the subject, for highlighting. */
+  readonly precedents: readonly CellKey[];
+  /** Message from fast-check `errorInstance`, if any. */
+  readonly errorMessage?: string;
+}
+
+export interface FuzzJobSummary {
+  readonly jobId: string;
+  readonly seed: number;
+  readonly runsCompleted: number;
+  readonly interrupted: boolean;
+  readonly passedRuleIds: readonly string[];
+  readonly failures: readonly FuzzFailureReport[];
+}
+
+// ---------------------------------------------------------------------------
+// Patches and verification
+// ---------------------------------------------------------------------------
+
+export interface PatchProposal {
+  readonly patchId: string;
+  /** Rule whose failure this patch addresses. */
+  readonly ruleId: string;
+  readonly target: CellRef;
+  /** Current formula, WITHOUT leading `=`. */
+  readonly beforeFormula: string;
+  /** Replacement formula, WITHOUT leading `=`, comma separators. */
+  readonly afterFormula: string;
+  readonly rationale: string;
+}
+
+export interface EngineVersions {
+  readonly hyperformula: string;
+  readonly exceljs: string;
+  readonly fastCheck: string;
+}
+
+export interface VerificationReceipt {
+  readonly patchId: string;
+  readonly sourceSha256: string;
+  /** SHA-256 of the exported patched .xlsx. Absent until export succeeds. */
+  readonly patchedSha256?: string;
+  readonly seed: number;
+  readonly numRuns: number;
+  readonly ruleIdsChecked: readonly string[];
+  readonly passed: boolean;
+  /** Present when the patched formula still fails a rule. */
+  readonly remainingFailure?: FuzzFailureReport;
+  /** Trust labels for cells whose label changed after the patch. */
+  readonly ledgerChanges: readonly CellTrustEntry[];
+  readonly engines: EngineVersions;
+  /** ISO-8601 timestamp. */
+  readonly createdAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// Worker protocol (main thread <-> src/worker)
+// ---------------------------------------------------------------------------
+
+export type WorkerRequest =
+  | {
+      readonly type: "load";
+      readonly requestId: string;
+      readonly fileName: string;
+      readonly bytes: ArrayBuffer;
+    }
+  | {
+      readonly type: "fuzz";
+      readonly requestId: string;
+      readonly config: FuzzJobConfig;
+    }
+  | {
+      readonly type: "verifyPatch";
+      readonly requestId: string;
+      readonly patch: PatchProposal;
+      readonly config: FuzzJobConfig;
+    }
+  | {
+      readonly type: "exportPatched";
+      readonly requestId: string;
+      readonly patchIds: readonly string[];
+    }
+  | { readonly type: "cancel"; readonly requestId: string };
+
+export type WorkerErrorCode =
+  | "FILE_TOO_LARGE"
+  | "TOO_MANY_SHEETS"
+  | "TOO_MANY_CELLS"
+  | "PARSE_FAILED"
+  | "NO_WORKBOOK"
+  | "ENGINE_FAILED"
+  | "PATCH_NOT_VERIFIED"
+  | "CANCELLED"
+  | "INTERNAL";
+
+export type WorkerResponse =
+  | {
+      readonly type: "loaded";
+      readonly requestId: string;
+      readonly model: WorkbookModel;
+      readonly ledger: readonly CellTrustEntry[];
+    }
+  | {
+      readonly type: "progress";
+      readonly requestId: string;
+      readonly runsCompleted: number;
+      readonly numRuns: number;
+    }
+  | {
+      readonly type: "fuzzDone";
+      readonly requestId: string;
+      readonly summary: FuzzJobSummary;
+    }
+  | {
+      readonly type: "verified";
+      readonly requestId: string;
+      readonly receipt: VerificationReceipt;
+    }
+  | {
+      readonly type: "exported";
+      readonly requestId: string;
+      readonly fileName: string;
+      readonly bytes: ArrayBuffer;
+      readonly receipts: readonly VerificationReceipt[];
+    }
+  | {
+      readonly type: "error";
+      readonly requestId: string;
+      readonly code: WorkerErrorCode;
+      readonly message: string;
+    };

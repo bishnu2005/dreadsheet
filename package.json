@@ -1,0 +1,41 @@
+{
+  "name": "dreadsheet",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --webpack",
+    "build": "next build --webpack",
+    "lint": "eslint",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:props": "vitest run tests/properties",
+    "stub": "tsx tools/run-dreadsheet.ts --mode stub",
+    "fixtures": "tsx tools/generate-fixtures.ts",
+    "test:hooks": "node scripts/hooks/selftest.mjs"
+  },
+  "dependencies": {
+    "exceljs": "4.4.0",
+    "fast-check": "^4.10.0",
+    "hyperformula": "^3.5.0",
+    "lucide-react": "^1.87.0",
+    "next": "16.5.0",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@fast-check/vitest": "^0.6.1",
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/node": "^24.19.4",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "eslint": "^10",
+    "eslint-config-next": "16.5.0",
+    "jszip": "^3.10.2",
+    "postcss": "^8.5.34",
+    "tailwindcss": "4.3.5",
+    "tsx": "^4.23.15",
+    "typescript": "^5",
+    "vitest": "^5.1.2"
+  },
+  "license": "GPL-3.0-only"
+}
