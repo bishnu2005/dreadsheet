@@ -4,9 +4,68 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-04, spec `01-engine-core` task 8 (patch synthesizer and verifier).
+2026-12-04, spec `01-engine-core` task 9 (xlsx exporter).
 
 ## Spec 01-engine-core progress
+
+- Task 9 done (9.1-9.2): new `src/core/xlsx-exporter.ts` and `tests/unit/xlsx-exporter.test.ts`
+  (28 tests). No new dependencies, `contracts.ts` unchanged (still 1.1.0), no other `src/core/`
+  module changed, nothing under `tests/properties/` touched.
+  - Scope: Req 1.2, 15.1-15.9. Req 15.6/15.7 are checked by reloading with `loadWorkbook` in the
+    unit tests; task 12 repeats that check in the CLI runner (Req 16.9).
+  - API:
+    - `exportPatched(originalBytes, model, patches)` -> `Promise<ExportResult | ExportError>`.
+    - `ExportPatch = { patch, receipt? }`; `ExportResult = { bytes: Uint8Array, receipts }`
+      (input receipts copied, in input order, each with `patchedSha256`).
+    - `ExportError = { code, message, patchId? }`, codes `PATCH_NOT_VERIFIED`, `PARSE_FAILED`,
+      `ENGINE_FAILED`, `INTERNAL` (a subset of `WorkerErrorCode`); guard `isExportError`.
+  - Verified, all exit 0: `npm run typecheck`, `npm test` (329/329 in 8 files; xlsx-exporter 28),
+    `npm run lint`, `npm run test:hooks` (34/34), core-boundary `--scan`. Mutation check: removing
+    the shared-group rewrite fails the 3 shared-group tests; removing the fixed zip dates fails the
+    determinism test.
+  - Deviations from the design.md signature (decide whether to fold them into design.md):
+    - No `hf` parameter. The exporter builds its own HF_Instance from the model with every patch
+      applied, reads the patched values after the batch, and destroys it. The caller's instance
+      holds the original formulas and `verifyPatch` destroys its patched instance, so a
+      caller-supplied "patched instance" would mean exporting the verifier's builder internals.
+    - `receipt` is optional in `ExportPatch`, so "a patch that lacks a receipt" is expressible; the
+      error carries a `message` and the offending `patchId` for the worker's error response.
+  - Decisions (not dictated by the spec):
+    - `PATCH_NOT_VERIFIED` (whole export refused, ExcelJS never writes) also when: the receipt's
+      `patchId` is another patch's; its `sourceSha256` is not the SHA-256 of the bytes; the bytes
+      are not the ones `model` was loaded from; the target holds no readable formula; the
+      `beforeFormula` is stale; `afterFormula` is empty, starts with `=`, or has an Unsupported
+      construct; two patches target one cell; the patch list is empty.
+    - Shared groups: the whole group of a patched cell is rewritten as single formulas (each member
+      keeps its translated text and its ExcelJS cached result), for a patched master and a patched
+      child alike. Reason: ExcelJS re-shares children whose `sharedFormula` points at a rewritten
+      master, so they would translate the patched formula; and leaving a group `ref` that spans a
+      non-member cell relies on reader tolerance. Reloaded members have `formulaKind: "single"`;
+      Req 15.7 compares only `formula` and `cached`.
+    - Deterministic bytes: JSZip dates every zip entry with `new Date()`, and ExcelJS writes the
+      current time into `docProps/core.xml` when the original has no created/modified date. The
+      exporter re-zips with every entry dated 1980-01-01T00:00:00Z (compressed data reused) and
+      fills only missing core dates with that value. Same inputs give the same bytes and
+      `patchedSha256` (test fakes `Date` to 2031 and 2042). Keeps wall-clock time out of the core
+      (Req 1.8) and lets task 12 print post-export receipts byte-identically (Req 16.12).
+      Alternative not chosen: inject a `Clock` and date entries with it.
+    - Cached results: `null` and non-finite HF values (the HF subnormal-NaN bug) write no `<v>`;
+      errors write `t="e"` including `#CALC!`/`#SPILL!` (ExcelJS typings omit them, so one cast);
+      `0` and `false` are written (ExcelJS's `FormulaValue` constructor keeps falsy results).
+    - Non-patched cells keep their cached values even when they depend on a patched cell;
+      `fullCalcOnLoad` makes Excel recompute. ExcelJS does not read `calcPr` back, so the exporter
+      always sets it (a test confirms it on a workbook that never had it).
+  - Findings for the user:
+    - Each patch is verified alone (`verifyPatch` applies one patch). `exportPatched` accepts
+      several, but their combination is never re-verified: if patch A's cell is a precedent of
+      patch B's cell, the combined workbook was never fuzzed. Each fixture in task 12 has one
+      patch; the worker spec should decide whether to re-verify combined patches before export.
+    - A patched array formula (`formulaKind: "array"`) becomes a single formula; the other cells of
+      its range keep their stored values as constants. Not handled (dynamic arrays are v2).
+  - Commit: tagged `[01-engine-core 9]`. The user's prompt said `[01-engine-core 1]`; the task ID
+    was used per tech.md, as for tasks 5-8. The 3.5/3.6 test edits and `tasks.meta.json` remain
+    uncommitted.
+- Next: task 10 (checkpoint: typecheck, lint, test, test:hooks, core boundary).
 
 - Task 8 done (8.1-8.3): new `src/core/patch-verifier.ts` and `tests/unit/patch-verifier.test.ts`
   (44 tests). One additive export in `src/core/fuzz-engine.ts`. No new dependencies,

@@ -1,0 +1,341 @@
+/**
+ * Xlsx_Exporter (Requirement 15): writes verified patches into the original
+ * workbook and returns `.xlsx` bytes.
+ *
+ * Steps:
+ * 1. refuse the whole export (`PATCH_NOT_VERIFIED`, no bytes) unless every
+ *    patch carries its own `passed: true` receipt for these exact bytes
+ * 2. evaluate the patched formulas in a private HF_Instance built from the
+ *    WorkbookModel with every patch applied
+ * 3. reopen the original bytes with ExcelJS; turn every shared-formula group
+ *    that holds a patched cell into single formulas (same text, same cached
+ *    result), then write each patch as `{ formula: afterFormula, result }`
+ * 4. set `calcProperties.fullCalcOnLoad`, write `.xlsx` (never CSV), and
+ *    stamp every zip entry with one fixed date so the bytes, and therefore
+ *    `patchedSha256`, depend only on the input and not on the wall clock
+ *
+ * Input errors are returned as `ExportError`, never thrown. The caller's
+ * bytes, WorkbookModel, and receipts are never mutated.
+ */
+import * as ExcelJS from "exceljs";
+import JSZip from "jszip";
+import type {
+  CellKey,
+  CellScalar,
+  PatchProposal,
+  VerificationReceipt,
+  WorkbookCell,
+  WorkbookModel,
+  WorkerErrorCode,
+} from "./contracts";
+import { buildParityInstance, cellKey, toScalar } from "./hf-parity";
+import { scanFormula } from "./preflight-scanner";
+import { sha256Hex } from "./sha256";
+
+/** One patch to export and the receipt the Patch_Verifier issued for it. */
+export interface ExportPatch {
+  readonly patch: PatchProposal;
+  /** Absent when the patch was never verified; the export is then refused. */
+  readonly receipt?: VerificationReceipt;
+}
+
+export interface ExportResult {
+  /** The patched `.xlsx` package. */
+  readonly bytes: Uint8Array;
+  /** The input receipts, in input order, each with `patchedSha256` set to the SHA-256 of `bytes`. */
+  readonly receipts: readonly VerificationReceipt[];
+}
+
+export type ExportErrorCode = Extract<WorkerErrorCode, "PATCH_NOT_VERIFIED" | "PARSE_FAILED" | "ENGINE_FAILED" | "INTERNAL">;
+
+/** A refused or failed export. No bytes are produced. */
+export interface ExportError {
+  readonly code: ExportErrorCode;
+  readonly message: string;
+  /** The patch that caused a `PATCH_NOT_VERIFIED` refusal, when one did. */
+  readonly patchId?: string;
+}
+
+export function isExportError(result: ExportResult | ExportError): result is ExportError {
+  return "code" in result;
+}
+
+/**
+ * Date written on every zip entry, and on `docProps/core.xml` created or
+ * modified when the original has none (ExcelJS would otherwise write the
+ * current time). 1980-01-01 is the earliest date a zip entry can hold.
+ */
+const FIXED_PACKAGE_DATE_MS = Date.UTC(1980, 0, 1);
+
+interface CheckedPatch {
+  readonly patch: PatchProposal;
+  readonly receipt: VerificationReceipt;
+  readonly key: CellKey;
+  readonly cell: WorkbookCell;
+}
+
+function errorText(error: unknown): string {
+  if (error instanceof Error && error.message !== "") return error.message;
+  return String(error);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function copyBytes(bytes: ArrayBuffer | Uint8Array): Uint8Array {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(ArrayBuffer.isView(bytes) ? bytes : new Uint8Array(bytes));
+  return copy;
+}
+
+function notVerified(message: string, patchId?: string): ExportError {
+  return { code: "PATCH_NOT_VERIFIED", message, ...(patchId === undefined ? {} : { patchId }) };
+}
+
+/**
+ * Requirement 15.2: every patch needs its own `passed: true` receipt, issued
+ * for this workbook, and must still fit the model it was verified against.
+ * A receipt for another patch or another workbook does not count.
+ */
+function checkPatches(
+  model: WorkbookModel,
+  sourceSha256: string,
+  patches: readonly ExportPatch[],
+): CheckedPatch[] | ExportError {
+  if (patches.length === 0) return notVerified("No patch was supplied, so there is no verified patch to export.");
+  if (model.sha256 !== sourceSha256) {
+    return notVerified(
+      `The supplied bytes (SHA-256 ${sourceSha256}) are not ${model.fileName} as loaded (SHA-256 ${model.sha256}).`,
+    );
+  }
+  const cells = new Map<CellKey, WorkbookCell>();
+  for (const sheet of model.sheets) for (const cell of sheet.cells) cells.set(cellKey(cell), cell);
+
+  const checked: CheckedPatch[] = [];
+  const targets = new Map<CellKey, string>();
+  for (const { patch, receipt } of patches) {
+    const id = patch.patchId;
+    if (receipt === undefined || receipt === null) return notVerified(`Patch ${id} has no verification receipt.`, id);
+    if (receipt.passed !== true) return notVerified(`Patch ${id} did not pass verification.`, id);
+    if (receipt.patchId !== id) return notVerified(`Patch ${id} carries the receipt of patch ${receipt.patchId}.`, id);
+    if (receipt.sourceSha256 !== sourceSha256) {
+      return notVerified(`Patch ${id} was verified against a different workbook (SHA-256 ${receipt.sourceSha256}).`, id);
+    }
+
+    const key: CellKey = `${patch.target.sheet}!${patch.target.address.replace(/\$/g, "").toUpperCase()}`;
+    const cell = cells.get(key);
+    if (cell?.formula === undefined || cell.readError !== undefined) {
+      return notVerified(`Patch ${id} targets ${key}, which holds no readable formula.`, id);
+    }
+    if (cell.formula !== patch.beforeFormula) {
+      return notVerified(`Patch ${id} expects ${key} to hold ${patch.beforeFormula}, but it holds ${cell.formula}.`, id);
+    }
+    const after = patch.afterFormula;
+    if (typeof after !== "string" || after.trim() === "" || after.trimStart().startsWith("=")) {
+      return notVerified(`Patch ${id} needs an afterFormula without a leading "=".`, id);
+    }
+    if (scanFormula(after) !== null) {
+      return notVerified(`Patch ${id} uses a construct DreadSheet does not evaluate: ${after}.`, id);
+    }
+    const other = targets.get(key);
+    if (other !== undefined) return notVerified(`Patches ${other} and ${id} both target ${key}.`, id);
+    targets.set(key, id);
+    checked.push({ patch, receipt, key, cell });
+  }
+  return checked;
+}
+
+/**
+ * Values of the patched cells in a private HF_Instance holding every patch,
+ * built the way `loadWorkbook` builds one: flagged cells load their cached
+ * value, so no Unsupported formula reaches HyperFormula.
+ */
+function patchedValues(model: WorkbookModel, patches: readonly CheckedPatch[]): Map<CellKey, CellScalar> {
+  const afterByKey = new Map(patches.map((p) => [p.key, p.patch.afterFormula]));
+  const sheets = model.sheets.map((sheet) => ({
+    ...sheet,
+    cells: sheet.cells.map((cell): WorkbookCell => {
+      const formula = afterByKey.get(cellKey(cell));
+      return formula === undefined ? cell : { ref: cell.ref, cached: cell.cached, formula, formulaKind: "single" };
+    }),
+  }));
+  const cachedOnly = new Set<CellKey>();
+  for (const sheet of sheets) {
+    for (const cell of sheet.cells) {
+      if (cell.formula !== undefined && cell.readError === undefined && scanFormula(cell.formula) !== null) {
+        cachedOnly.add(cellKey(cell));
+      }
+    }
+  }
+
+  const hf = buildParityInstance({ sheets, namedRanges: model.namedRanges }, { cachedOnly });
+  try {
+    // buildParityInstance has returned, so its batch is complete.
+    const values = new Map<CellKey, CellScalar>();
+    for (const { key, cell } of patches) {
+      const sheet = hf.getSheetId(cell.ref.sheet);
+      if (sheet === undefined) throw new Error(`HyperFormula has no sheet "${cell.ref.sheet}".`);
+      values.set(key, toScalar(hf.getCellValue({ sheet, row: cell.ref.row - 1, col: cell.ref.col - 1 })));
+    }
+    return values;
+  } finally {
+    hf.destroy();
+  }
+}
+
+type ExcelResult = ExcelJS.CellFormulaValue["result"];
+
+/**
+ * A CellScalar as an ExcelJS formula result. `null` (empty) and non-finite
+ * numbers write no cached value: `.xlsx` cannot store NaN, which
+ * HyperFormula 3.5 returns for some values below 1e-295.
+ */
+function toExcelResult(value: CellScalar): ExcelResult {
+  if (value === null) return undefined;
+  if (typeof value === "number" && !Number.isFinite(value)) return undefined;
+  // ExcelJS typings omit #SPILL! and #CALC!, but it writes any code as `t="e"`.
+  if (typeof value === "object") return { error: value.code } as ExcelJS.CellErrorValue;
+  return value;
+}
+
+/** An existing cached result as ExcelJS read it (number, string, boolean, Date, or error). */
+function keepExcelResult(value: unknown): ExcelResult {
+  if (typeof value === "number" || typeof value === "string" || typeof value === "boolean") return value;
+  if (value instanceof Date) return value;
+  if (isRecord(value) && typeof value.error === "string") return value as unknown as ExcelJS.CellErrorValue;
+  return undefined;
+}
+
+function formulaValue(formula: string, result: ExcelResult): ExcelJS.CellFormulaValue {
+  return result === undefined ? { formula } : { formula, result };
+}
+
+function normalizeAddress(address: string): string {
+  return address.replace(/\$/g, "").toUpperCase();
+}
+
+/** Master address of the shared-formula group `cell` belongs to, if any. */
+function sharedGroupOf(cell: ExcelJS.Cell): string | undefined {
+  const value: unknown = cell.value;
+  if (!isRecord(value)) return undefined;
+  if (typeof value.sharedFormula === "string") return normalizeAddress(value.sharedFormula);
+  if (value.shareType === "shared") return normalizeAddress(cell.address);
+  return undefined;
+}
+
+/**
+ * Requirement 15.4: rewrites every member of the listed shared groups as a
+ * single formula with its own (translated) text and its cached result, so a
+ * patched master no longer drives its children and a patched child does not
+ * sit inside a group range. Every member reads its formula before any member
+ * is rewritten, because children translate from the master's current text.
+ */
+function unshareGroups(worksheet: ExcelJS.Worksheet, masters: ReadonlySet<string>): void {
+  const members: { cell: ExcelJS.Cell; formula: unknown; result: unknown }[] = [];
+  worksheet.eachRow({ includeEmpty: false }, (row) => {
+    row.eachCell({ includeEmpty: false }, (cell) => {
+      const master = sharedGroupOf(cell);
+      if (master !== undefined && masters.has(master)) members.push({ cell, formula: cell.formula, result: cell.result });
+    });
+  });
+  for (const { cell, formula, result } of members) {
+    if (typeof formula !== "string" || formula.trim() === "") {
+      throw new Error(`ExcelJS cannot read the shared formula in ${worksheet.name}!${cell.address}.`);
+    }
+    cell.value = formulaValue(formula, keepExcelResult(result));
+  }
+}
+
+function worksheetOf(workbook: ExcelJS.Workbook, name: string): ExcelJS.Worksheet {
+  const worksheet = workbook.getWorksheet(name);
+  if (worksheet === undefined) throw new Error(`ExcelJS has no worksheet "${name}".`);
+  return worksheet;
+}
+
+function writePatches(
+  workbook: ExcelJS.Workbook,
+  patches: readonly CheckedPatch[],
+  values: ReadonlyMap<CellKey, CellScalar>,
+): void {
+  const groups = new Map<string, Set<string>>();
+  for (const { cell } of patches) {
+    const master = sharedGroupOf(worksheetOf(workbook, cell.ref.sheet).getCell(cell.ref.address));
+    if (master === undefined) continue;
+    const masters = groups.get(cell.ref.sheet) ?? new Set<string>();
+    masters.add(master);
+    groups.set(cell.ref.sheet, masters);
+  }
+  for (const [sheet, masters] of groups) unshareGroups(worksheetOf(workbook, sheet), masters);
+
+  for (const { patch, key, cell } of patches) {
+    const value = values.get(key);
+    if (value === undefined) throw new Error(`No HyperFormula value for ${key}.`);
+    worksheetOf(workbook, cell.ref.sheet).getCell(cell.ref.address).value = formulaValue(
+      patch.afterFormula,
+      toExcelResult(value),
+    );
+  }
+}
+
+function isValidDate(value: unknown): value is Date {
+  return value instanceof Date && !Number.isNaN(value.getTime());
+}
+
+/** Rewrites the package with every zip entry dated FIXED_PACKAGE_DATE_MS; compressed data is reused. */
+async function withFixedEntryDates(written: Uint8Array): Promise<Uint8Array> {
+  const zip = await JSZip.loadAsync(written);
+  for (const entry of Object.values(zip.files)) entry.date = new Date(FIXED_PACKAGE_DATE_MS);
+  return zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
+}
+
+/**
+ * Writes verified patches into the original workbook (Requirement 15).
+ *
+ * Refuses the whole export with `PATCH_NOT_VERIFIED` and no bytes if any
+ * patch lacks its own `passed: true` receipt for these bytes, if the bytes
+ * are not the ones `model` was loaded from, or if a patch no longer fits
+ * `model`. Otherwise each patched cell gets `afterFormula` and, as its cached
+ * result, the value HyperFormula computes for it with every patch applied.
+ * Every other cell keeps its formula and cached value. Returns the bytes and
+ * copies of the receipts with `patchedSha256` set.
+ */
+export async function exportPatched(
+  originalBytes: ArrayBuffer | Uint8Array,
+  model: WorkbookModel,
+  patches: readonly ExportPatch[],
+): Promise<ExportResult | ExportError> {
+  const sourceSha256 = await sha256Hex(originalBytes);
+  const checked = checkPatches(model, sourceSha256, patches);
+  if (!Array.isArray(checked)) return checked;
+
+  let values: Map<CellKey, CellScalar>;
+  try {
+    values = patchedValues(model, checked);
+  } catch (error) {
+    return { code: "ENGINE_FAILED", message: `HyperFormula could not evaluate the patched workbook: ${errorText(error)}` };
+  }
+
+  // A private copy: ExcelJS never sees the caller's buffer.
+  const workbook = new ExcelJS.Workbook();
+  try {
+    await workbook.xlsx.load(copyBytes(originalBytes) as unknown as Parameters<ExcelJS.Xlsx["load"]>[0]);
+  } catch (error) {
+    return { code: "PARSE_FAILED", message: errorText(error) };
+  }
+
+  let bytes: Uint8Array;
+  try {
+    writePatches(workbook, checked, values);
+    workbook.calcProperties.fullCalcOnLoad = true;
+    if (!isValidDate(workbook.created)) workbook.created = new Date(FIXED_PACKAGE_DATE_MS);
+    if (!isValidDate(workbook.modified)) workbook.modified = new Date(FIXED_PACKAGE_DATE_MS);
+    const written = await workbook.xlsx.writeBuffer();
+    bytes = await withFixedEntryDates(new Uint8Array(written));
+  } catch (error) {
+    return { code: "INTERNAL", message: `Writing the patched workbook failed: ${errorText(error)}` };
+  }
+
+  const patchedSha256 = await sha256Hex(bytes);
+  return { bytes, receipts: checked.map(({ receipt }) => ({ ...receipt, patchedSha256 })) };
+}

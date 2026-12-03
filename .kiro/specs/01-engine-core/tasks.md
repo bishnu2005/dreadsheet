@@ -176,14 +176,14 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - Each template on its fixture (`saas-runway`, `unit-margin`, `loan-irr`), custom Guard_Fallback, no Blanket_Error_Wrappers in output, no-template reason, positive-denominator values unchanged, a deliberately bad patch yielding `passed: false`
     - _Requirements: 13.1, 13.2, 13.3, 13.4, 13.5, 13.8, 13.9, 13.13, 14.5, 14.6_
 
-- [ ] 9. Implement the Xlsx_Exporter
-  - [ ] 9.1 Implement `exportPatched` in `src/core/xlsx-exporter.ts`
+- [x] 9. Implement the Xlsx_Exporter
+  - [x] 9.1 Implement `exportPatched` in `src/core/xlsx-exporter.ts`
     - Return `{ code: "PATCH_NOT_VERIFIED" }` with zero bytes if any patch lacks a `passed: true` receipt
     - Reopen the original bytes with ExcelJS; write each patch as `{ formula: afterFormula, result: <patched HF value> }`; a patched shared master or child becomes a single formula while the rest of the group keeps its values
     - Set `workbook.calcProperties.fullCalcOnLoad = true`, write `.xlsx` only, return a `Uint8Array`, and set `patchedSha256` on each receipt to the SHA-256 of the returned bytes
     - _Requirements: 1.2, 15.1, 15.2, 15.3, 15.4, 15.5, 15.8, 15.9_
 
-  - [ ] 9.2 Write unit tests for the exporter in `tests/unit/xlsx-exporter.test.ts`
+  - [x] 9.2 Write unit tests for the exporter in `tests/unit/xlsx-exporter.test.ts`
     - `PATCH_NOT_VERIFIED`; reload with `loadWorkbook` shows patched `formula === afterFormula` with Scalar_Equal `cached`, and non-patched cells, named ranges, and sheet names unchanged; shared-group cell patched
     - _Requirements: 15.2, 15.4, 15.6, 15.7_
 
