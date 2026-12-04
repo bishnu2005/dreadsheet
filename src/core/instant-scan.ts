@@ -13,10 +13,12 @@
  * 2. Merged-cell traps. A data table is a header row of at least two text
  *    labels in contiguous columns, followed by at least two rows with a value
  *    in those columns. Every merged range that overlaps a table is a trap.
- * 3. Lost leading zeros. A table column whose header holds an identifier
- *    token (`Invoice No`, `Customer ID`, `SKU`) and whose data stores IDs as
- *    numbers, mixes numbers with digit-only text, or mixes zero-padded text
- *    with shorter IDs.
+ * 3. Lost leading zeros. A table column whose header names an identifier
+ *    (`Invoice No`, `Customer ID`, `SKU`; never a count such as `Number of
+ *    Customers` or a period such as `Month Number`) and whose data shows
+ *    positive evidence of stripped zeros: zero-padded text next to shorter
+ *    IDs, numbers shown through a zero-padding format (`000000`), or a
+ *    fixed-width code (ZIP, SKU) holding numbers shorter than its widest value.
  *
  * Only formula cells can be in a loop (a value cell has no precedents), so
  * graph nodes are the cells HyperFormula holds as formulas. Cells loaded
@@ -44,7 +46,7 @@ export const MERGED_CELL_TIP = "Use Center Across Selection instead of merging s
 /** Functions whose presence makes a loop a possible guarded iteration. */
 export const BRANCHING_FUNCTIONS: readonly string[] = Object.freeze(["IF", "IFS", "IFERROR", "SWITCH"]);
 
-/** Header tokens that mark an identifier column, matched case-insensitively as whole tokens. */
+/** Header tokens that mark an identifier column on their own, matched case-insensitively as whole tokens. */
 export const IDENTIFIER_TOKENS: readonly string[] = Object.freeze([
   "invoice",
   "inv",
@@ -54,16 +56,76 @@ export const IDENTIFIER_TOKENS: readonly string[] = Object.freeze([
   "ref",
   "code",
   "id",
-  "no",
-  "number",
   "gstin",
   "pan",
   "hsn",
   "sku",
+  "zip",
+  "postal",
+  "postcode",
+  "upc",
+  "ean",
+  "gtin",
+]);
+
+/**
+ * Nouns after which a number word ("no", "number", "num", "nbr", "#") names an
+ * identifier: "Account No", "Order #". On its own, or after a calendar or
+ * count word ("Month Number", "Number of Customers"), a number word is not one.
+ */
+export const ID_NOUNS: readonly string[] = Object.freeze([
+  "account",
+  "acct",
+  "order",
+  "employee",
+  "emp",
+  "customer",
+  "cust",
+  "client",
+  "member",
+  "document",
+  "reference",
+  "policy",
+  "ticket",
+  "part",
+  "item",
+  "serial",
+  "product",
+  "batch",
+  "lot",
+  "tracking",
+  "transaction",
+  "txn",
+  "receipt",
+  "case",
+  "claim",
+  "contract",
+  "vendor",
+  "supplier",
+  "registration",
+  "license",
+  "licence",
+  "vehicle",
+  "student",
+  "patient",
+  "phone",
+  "mobile",
+  "folio",
+  "cheque",
+  "check",
+  "card",
+  "tax",
+  "vat",
 ]);
 
 const BRANCHING_SET: ReadonlySet<string> = new Set(BRANCHING_FUNCTIONS);
 const IDENTIFIER_SET: ReadonlySet<string> = new Set(IDENTIFIER_TOKENS);
+const ID_NOUN_SET: ReadonlySet<string> = new Set(ID_NOUNS);
+const NUMBER_WORDS: ReadonlySet<string> = new Set(["no", "number", "num", "nbr", "#"]);
+/** Codes with a fixed number of digits, so a shorter number in the column shows a stripped leading zero. */
+const FIXED_WIDTH_TOKENS: ReadonlySet<string> = new Set(["zip", "postal", "postcode", "pin", "sku", "upc", "ean", "gtin"]);
+/** Fewest digits a fixed-width code needs before a shorter value counts as evidence. */
+const MIN_FIXED_WIDTH = 5;
 
 const LOOKUP_MISS =
   'Excel strips leading zeros from numeric IDs, so VLOOKUP, XLOOKUP, and MATCH silently miss when one side holds "00142" and the other 142.';
@@ -562,14 +624,34 @@ function findMergedTraps(grid: SheetGrid, tables: readonly DataTable[]): MergedC
 // Lost leading zeros
 // ---------------------------------------------------------------------------
 
-/** Lowercase word tokens: `InvoiceNo` -> invoice, no; `GSTINNumber` -> gstin, number; `SKU-12` -> sku, 12. */
+/** Lowercase word tokens: `InvoiceNo` -> invoice, no; `GSTINNumber` -> gstin, number; `SKU-12` -> sku, 12; `Ref #` -> ref, #. */
 function headerTokens(header: string): string[] {
   const split = header.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2");
-  return (split.match(/[A-Za-z]+|[0-9]+/g) ?? []).map((token) => token.toLowerCase());
+  return (split.match(/[A-Za-z]+|[0-9]+|#/g) ?? []).map((token) => token.toLowerCase());
 }
 
+/**
+ * Whether a header names an identifier column. An identifier token anywhere
+ * (`Customer ID`, `SKU`, `ZIP`) or a number word right after an ID noun
+ * (`Account No`). Never a count (`Number of Customers`, `No. of Dependents`,
+ * `# of Units`) or a period (`Month Number`, `Week Number`).
+ */
 export function isIdentifierHeader(header: string): boolean {
-  return headerTokens(header).some((token) => IDENTIFIER_SET.has(token));
+  const tokens = headerTokens(header);
+  if (tokens.length >= 2 && NUMBER_WORDS.has(tokens[0]) && tokens[1] === "of") return false;
+  if (tokens.some((token) => IDENTIFIER_SET.has(token))) return true;
+  return tokens.some((token, i) => i > 0 && NUMBER_WORDS.has(token) && ID_NOUN_SET.has(tokens[i - 1]));
+}
+
+function isFixedWidthHeader(header: string): boolean {
+  return headerTokens(header).some((token) => FIXED_WIDTH_TOKENS.has(token));
+}
+
+/** Digits a zero-padding number format shows, e.g. 6 for `000000` or 5 for `00000-0000`; undefined otherwise. */
+function paddedFormatWidth(numFmt: string | undefined): number | undefined {
+  const bare = numFmt?.replace(/"[^"]*"/g, "").trim();
+  if (bare === undefined || !/^0{2,}(?:-0+)*$/.test(bare)) return undefined;
+  return bare.split("-")[0].length;
 }
 
 /** Date and time formats hold serial numbers, not IDs. Quoted text, `[...]` sections, and escapes are ignored. */
@@ -613,24 +695,48 @@ function lostZerosIn(table: DataTable, col: number, header: string): LostLeading
     return length !== undefined && length < width;
   });
 
+  // Plain numbers in an ID column are flagged only on positive evidence that zeros were stripped:
+  // zero-padded text beside them, a zero-padding number format, or a fixed-width code with shorter values.
+  // Sequential IDs (101, 102) and mixed number/text IDs without padding are not evidence.
   let first: string;
   let affected: WorkbookCell[];
   const firstPadded = [...padded][0];
+  const formatted = numbers.filter((cell) => {
+    const width = paddedFormatWidth(cell.numFmt);
+    const length = typeof cell.cached === "number" ? digitLength(cell.cached) : undefined;
+    return width !== undefined && length !== undefined && length < width;
+  });
+  const widest = [...numbers, ...digitText].reduce<WorkbookCell | undefined>(
+    (best, cell) => (best === undefined || digits(cell).length > digits(best).length ? cell : best),
+    undefined,
+  );
+  const fixedWidth = widest === undefined ? 0 : digits(widest).length;
+  const shortCodes =
+    isFixedWidthHeader(header) && fixedWidth >= MIN_FIXED_WIDTH
+      ? numbers.filter((cell) => {
+          const length = typeof cell.cached === "number" ? digitLength(cell.cached) : undefined;
+          return length !== undefined && length < fixedWidth;
+        })
+      : [];
   if (firstPadded !== undefined && shorterNumbers.length + shorterText.length > 0) {
     const shorter = [...shorterNumbers, ...shorterText].sort(byRow)[0];
     first =
       `"${header}" holds zero-padded IDs (${shown(firstPadded)} in ${firstPadded.ref.address}) next to shorter IDs ` +
       `(${shown(shorter)} in ${shorter.ref.address}) that look like they lost their leading zeros.`;
     affected = [...numbers, ...shorterText];
-  } else if (numbers.length > 0 && digitText.length > 0) {
+  } else if (formatted.length > 0) {
+    const cell = formatted[0];
+    const width = paddedFormatWidth(cell.numFmt) ?? 0;
     first =
-      `"${header}" mixes numbers (${shown(numbers[0])} in ${numbers[0].ref.address}) with digit-only text ` +
-      `(${shown(digitText[0])} in ${digitText[0].ref.address}).`;
-    affected = numbers;
-  } else if (numbers.length > 0) {
-    const noun = numbers.length === 1 ? "ID" : "IDs";
-    first = `"${header}" stores ${numbers.length} ${noun} as numbers (${shown(numbers[0])} in ${numbers[0].ref.address}).`;
-    affected = numbers;
+      `"${header}" stores IDs as numbers shown with leading zeros (${shown(cell)} in ${cell.ref.address} uses the format ` +
+      `${cell.numFmt ?? ""}), so text lookups for "${digits(cell).padStart(width, "0")}" miss.`;
+    affected = formatted;
+  } else if (shortCodes.length > 0 && widest !== undefined) {
+    const cell = shortCodes[0];
+    first =
+      `"${header}" is a fixed-width code, but ${shown(cell)} in ${cell.ref.address} has fewer digits than ` +
+      `${shown(widest)} in ${widest.ref.address}, so it looks like it lost its leading zeros.`;
+    affected = shortCodes;
   } else {
     return undefined;
   }

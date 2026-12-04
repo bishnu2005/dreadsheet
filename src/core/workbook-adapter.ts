@@ -2,6 +2,9 @@
  * Workbook_Adapter: `.xlsx` bytes -> WorkbookModel + HF_Instance + Trust_Ledger.
  *
  * Pipeline (Requirements 2-6):
+ * 0. triage with plain-English messages (`workbook-signature.ts`): `.xlsm`
+ *    names, OLE2 bytes (encrypted or `.xls`), bytes that are not a zip, a zip
+ *    jszip cannot open, and a zip without `xl/workbook.xml`
  * 1. upload limits (`MAX_FILE_BYTES`, `MAX_SHEETS`, `MAX_CELLS`), all before
  *    any sheet is expanded: the byte length first, then the Workbook_Census
  *    counts worksheets and non-empty cells from the package XML, all before
@@ -32,12 +35,13 @@ import {
   type WorkbookWarning,
   type WorkerErrorCode,
 } from "./contracts";
-import { buildParityInstance, cellKey, type HfInstance } from "./hf-parity";
-import { describeFinding, type PreflightFinding, scanFormula } from "./preflight-scanner";
+import { buildEvaluatedInstance, type HfInstance } from "./hf-parity";
+import { describeFinding } from "./preflight-scanner";
 import { normalizeScalar } from "./scalar";
 import { sha256Hex } from "./sha256";
 import { buildLedger } from "./trust-ledger";
 import { countNonEmptyCells, openPackage } from "./workbook-census";
+import { byteSignature, LOAD_MESSAGES } from "./workbook-signature";
 
 export interface LoadResult {
   readonly model: WorkbookModel;
@@ -228,26 +232,56 @@ export async function loadWorkbook(
   bytes: ArrayBuffer | Uint8Array,
   fileName: string,
 ): Promise<LoadResult | LoadError> {
+  if (/\.xlsm$/i.test(fileName.trim())) return parseFailed(LOAD_MESSAGES.xlsm);
   const byteLength = bytes.byteLength;
   if (byteLength > MAX_FILE_BYTES) return fileTooLarge(fileName, byteLength);
 
+  // Byte signature first: an encrypted or legacy file is OLE2, and every .xlsx is a zip ("PK").
+  const head = ArrayBuffer.isView(bytes) ? bytes.subarray(0, 8) : new Uint8Array(bytes, 0, Math.min(8, byteLength));
+  const signature = byteSignature(head);
+  if (signature === "ole2") return parseFailed(LOAD_MESSAGES.ole2);
+  if (signature === "other") return parseFailed(LOAD_MESSAGES.notXlsx);
+
   // Workbook_Census on a private copy: sheet and cell limits before ExcelJS expands any sheet.
-  // A package jszip cannot open falls through, so ExcelJS reports its own parse error.
   const pkg = await openPackage(copyBytes(bytes));
-  if (pkg !== undefined) {
-    if (pkg.worksheetParts.length > MAX_SHEETS) return tooManySheets(fileName, pkg.worksheetParts.length);
-    const counted = await countNonEmptyCells(pkg, MAX_CELLS);
-    if (counted !== undefined && counted > MAX_CELLS) return tooManyCells(fileName, counted);
-  }
+  if (pkg === undefined) return parseFailed(LOAD_MESSAGES.damagedZip);
+  if (!pkg.hasWorkbookPart) return parseFailed(LOAD_MESSAGES.zipNotWorkbook);
+  if (pkg.worksheetParts.length > MAX_SHEETS) return tooManySheets(fileName, pkg.worksheetParts.length);
+  const counted = await countNonEmptyCells(pkg, MAX_CELLS);
+  if (counted !== undefined && counted > MAX_CELLS) return tooManyCells(fileName, counted);
 
   // Private copies: neither ExcelJS nor jszip ever sees the caller's buffer.
   const workbook = new ExcelJS.Workbook();
   try {
     await workbook.xlsx.load(copyBytes(bytes) as unknown as Parameters<ExcelJS.Xlsx["load"]>[0]);
-  } catch (error) {
-    return { code: "PARSE_FAILED", message: errorMessage(error) };
+  } catch {
+    return parseFailed(LOAD_MESSAGES.unreadableWorkbook);
   }
 
+  try {
+    return await modelFromWorkbook(workbook, pkg, bytes, fileName, byteLength);
+  } catch (error) {
+    // Input errors are returned, never thrown: a part ExcelJS accepted but left half-built ends here.
+    return error instanceof EngineBuildError
+      ? { code: "ENGINE_FAILED", message: error.message }
+      : parseFailed(LOAD_MESSAGES.unreadableWorkbook);
+  }
+}
+
+function parseFailed(message: string): LoadError {
+  return { code: "PARSE_FAILED", message };
+}
+
+/** HyperFormula rejected the parsed model (a sheet or defined name); reported as ENGINE_FAILED. */
+class EngineBuildError extends Error {}
+
+async function modelFromWorkbook(
+  workbook: ExcelJS.Workbook,
+  pkg: NonNullable<Awaited<ReturnType<typeof openPackage>>>,
+  bytes: ArrayBuffer | Uint8Array,
+  fileName: string,
+  byteLength: number,
+): Promise<LoadResult | LoadError> {
   const worksheets = workbook.worksheets;
   if (worksheets.length > MAX_SHEETS) return tooManySheets(fileName, worksheets.length);
 
@@ -282,36 +316,40 @@ export async function loadWorkbook(
     });
   }
 
-  // ExcelJS opened the package, so jszip can too; the census index is reused when it exists.
-  const parts = pkg ?? (await openPackage(copyBytes(bytes)));
-  if (parts === undefined) return { code: "PARSE_FAILED", message: `jszip could not read the package parts of ${fileName}.` };
-  if (workbook.properties.date1904) {
+  // A zip without a usable workbook part can load in ExcelJS with no properties at all.
+  if (workbook.properties?.date1904 === true) {
     warnings.push({
       code: "DATE_1904",
-      message: "The workbook uses the 1904 date system; DreadSheet evaluates dates in the 1900 system.",
+      message: "This workbook uses the 1904 date system. DreadSheet evaluates dates in the 1900 system, so dates can be off by 1,462 days.",
     });
   }
-  if (parts.vba) {
+  if (pkg.vba) {
     warnings.push({
       code: "VBA_PRESENT",
-      message: "The workbook contains a VBA project (xl/vbaProject.bin); macros are never run.",
+      message: "This workbook contains macros (VBA). DreadSheet never runs them; it checks the formulas as saved.",
     });
   }
-  if (parts.pivot) {
+  if (pkg.pivot) {
     warnings.push({
       code: "PIVOT_PRESENT",
-      message: "The workbook contains pivot tables (xl/pivotTables/); pivot results are not recomputed.",
+      message: "This workbook contains pivot tables. DreadSheet does not recompute them; cells that read them use Excel's saved values.",
     });
   }
 
-  const findings = new Map<CellKey, PreflightFinding>();
+  const namedRanges = readNamedRanges(workbook);
+  let built: ReturnType<typeof buildEvaluatedInstance>;
+  try {
+    built = buildEvaluatedInstance({ sheets, namedRanges });
+  } catch (error) {
+    throw new EngineBuildError(errorMessage(error));
+  }
+  const { hf, findings } = built;
+  // In workbook order, whichever check flagged the cell.
   for (const sheet of sheets) {
     for (const cell of sheet.cells) {
-      if (cell.formula === undefined || cell.readError !== undefined) continue;
-      const finding = scanFormula(cell.formula);
-      if (finding === null) continue;
-      const key = cellKey(cell);
-      findings.set(key, finding);
+      const key = keyOf(cell.ref);
+      const finding = findings.get(key);
+      if (finding === undefined) continue;
       warnings.push({
         code: "UNSUPPORTED_FUNCTION",
         message: `${key} uses ${describeFinding(finding).join(", ")}, which DreadSheet does not evaluate.`,
@@ -334,20 +372,13 @@ export async function loadWorkbook(
     byteLength,
     sha256: await sha256Hex(bytes),
     sheets,
-    namedRanges: readNamedRanges(workbook),
+    namedRanges,
     nonEmptyCellCount,
     formulaCount,
     warnings,
   };
 
-  let hf: HfInstance;
-  try {
-    hf = buildParityInstance(model, { cachedOnly: new Set(findings.keys()) });
-  } catch (error) {
-    return { code: "ENGINE_FAILED", message: errorMessage(error) };
-  }
-
-  // buildParityInstance has returned, so every batch is complete.
+  // buildEvaluatedInstance has returned, so every batch is complete.
   const ledger = buildLedger(model, hf, findings);
   return { model, ledger, hf };
 }

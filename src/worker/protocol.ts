@@ -12,6 +12,7 @@
  */
 import type {
   CellKey,
+  CellScalar,
   CellTrustEntry,
   EarsParseError,
   EarsRuleAst,
@@ -94,6 +95,32 @@ export interface InputScope {
 }
 
 /**
+ * A rule subject (or patched cell) whose Trust Ledger label is Divergent:
+ * Excel's saved value and DreadSheet's recalculation differ, so results for
+ * the cell may not carry over to Excel.
+ */
+export interface ParityWarning {
+  readonly cell: CellKey;
+  /** Rules on this cell, in rule order. */
+  readonly ruleIds: readonly string[];
+  readonly excelValue: CellScalar | undefined;
+  readonly engineValue: CellScalar | undefined;
+  readonly message: string;
+}
+
+/** The run of identical formulas (same relative form) a cell belongs to, e.g. `Ledger!J2:J26`. */
+export interface FamilySpan {
+  readonly range: string;
+  readonly cells: number;
+}
+
+/** A family with members the exported file leaves unpatched. */
+export interface UncoveredFamily extends FamilySpan {
+  /** Members that carry a verified patch. */
+  readonly patched: number;
+}
+
+/**
  * What the exported file was checked against: the worker re-loads the bytes it
  * is about to hand over and fuzzes every audited rule again with the audit's
  * seed, runs, inputs, and domains, as a re-audit of that file would.
@@ -101,11 +128,24 @@ export interface InputScope {
 export interface ExportCoverage {
   /** Rules that broke in the audit. */
   readonly failures: number;
-  /** Of those, rules whose cell carries a verified patch and that pass on the exported file. */
+  /**
+   * Of those, rules with their own verified patch in the file that pass on it. The same count the
+   * UI badge shows; a rule that passes only because another cell was patched is not in it.
+   */
   readonly patched: number;
   readonly patchedRuleIds: readonly string[];
-  /** Broken rules the exported file does not fix: no verified patch, or still breaking after re-load. */
+  /** Broken rules the exported file does not fix with a patch of their own, or that still break after re-load. */
   readonly unpatchedRuleIds: readonly string[];
+  /** Unpatched rules that pass on the exported file anyway, because a patch on a cell they read fixed them. */
+  readonly alsoPassingRuleIds: readonly string[];
+  /** Cells in the formula families of the patched cells (patched cells included). */
+  readonly familyCells: number;
+  /** Of those, cells that carry a verified patch. */
+  readonly patchedFamilyCells: number;
+  /** Families with unpatched identical formulas, which block the `.verified.xlsx` name. */
+  readonly uncoveredFamilies: readonly UncoveredFamily[];
+  /** Divergent cells among the broken rules' subjects and the patched cells. */
+  readonly parityWarnings: readonly ParityWarning[];
   readonly seed: number;
   readonly numRuns: number;
   /** Rules fuzzed on the exported file. */
@@ -125,6 +165,8 @@ export interface PatchCandidate {
   readonly patch?: PatchProposal;
   /** Present when it did not. */
   readonly reason?: string;
+  /** The subject's run of identical formulas; a patch on one member leaves the others unguarded. */
+  readonly family?: FamilySpan;
   /** The job to verify with: same seed, runs, and inputs, and every fuzzed rule on this cell. */
   readonly verifyConfig: FuzzJobConfig;
 }
@@ -211,6 +253,8 @@ export type WorkerResponseMessage =
       readonly summary: FuzzJobSummary;
       readonly outcomes: readonly RuleOutcome[];
       readonly candidates: readonly PatchCandidate[];
+      /** Rule subjects labeled Divergent: their results may not match Excel. */
+      readonly parityWarnings: readonly ParityWarning[];
       /** Inputs per fuzzed subject; `fuzzed < reached` where the per-subject cap applied. */
       readonly scopes: readonly InputScope[];
       readonly numRuns: number;
@@ -223,13 +267,20 @@ export type WorkerResponseMessage =
       readonly receipt: VerificationReceipt;
       /** Seeded assignments of the Preservation_Property, besides the workbook as loaded. */
       readonly preservationRuns: number;
+      /** The patched cell's value under the audit's failing example (e.g. 0 where it showed #DIV/0!), when the fix holds. */
+      readonly fixedValue?: CellScalar;
       readonly elapsedMs: number;
     }
   | {
       readonly type: "XLSX_EXPORTED";
       readonly requestId: string;
-      /** `<name>.verified.xlsx` when every broken rule is fixed, else `<name>.partially-patched.xlsx`. */
+      /**
+       * `<name>.verified.xlsx` when every broken rule has its own verified patch, every identical sibling
+       * formula is patched too, and no patched or broken cell is Divergent; `<name>.patched.xlsx` when only
+       * a parity warning stands in the way; else `<name>.partially-patched.xlsx`.
+       */
       readonly fileName: string;
+      /** True only for `.verified.xlsx`. */
       readonly fullyPatched: boolean;
       /** Transferred. */
       readonly bytes: ArrayBuffer;

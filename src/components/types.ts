@@ -1,6 +1,7 @@
 /** UI-side view models. Everything in them comes from worker responses. */
 import type {
   CellKey,
+  CellScalar,
   CellTrustEntry,
   InstantScanReport,
   TrustLabel,
@@ -9,6 +10,9 @@ import type {
   WorkbookModel,
 } from "@/core/contracts";
 import type { CompiledRule, DetectedInput, ExportCoverage, ResponseOf, RuleSpec } from "@/worker/protocol";
+import type { CellDisplayState } from "./audit-state";
+
+export type { PatchCoverage } from "./audit-state";
 
 export type Screen = "landing" | "workspace";
 
@@ -66,6 +70,8 @@ export type VerifyState =
       readonly receipt: VerificationReceipt;
       /** Seeded assignments of the preservation check, besides the workbook as loaded. */
       readonly preservationRuns: number;
+      /** The fixed formula's value under the failing example, when the worker could compute it. */
+      readonly fixedValue?: CellScalar;
       readonly elapsedMs: number;
     }
   | { readonly status: "error"; readonly code: string; readonly message: string };
@@ -84,22 +90,15 @@ export type ExportState =
     }
   | { readonly status: "error"; readonly code: string; readonly message: string };
 
-/** Broken rules of the last audit against the rules a verified patch covers. */
-export interface PatchCoverage {
-  readonly failures: number;
-  readonly patched: number;
-  /** Patch ids with a passing receipt, in candidate order: what an export writes. */
-  readonly verifiedPatchIds: readonly string[];
-  readonly unpatchedRuleIds: readonly string[];
-}
-
 /** Per-cell highlight state for the grid. */
 export interface Highlight {
-  /** Position along the red chain, inputs first; drives the blast delay. */
+  /** Position along the precedent chain, inputs first; drives the delay of the break animation. */
   readonly chain: ReadonlyMap<CellKey, number>;
   readonly muted: boolean;
-  /** Values shown in place of the cached ones (shrink replay). */
+  /** Values shown in place of the cached ones (the failing example, or the fixed value). */
   readonly overlay: ReadonlyMap<CellKey, string>;
+  /** What each highlighted cell shows: a test value, a cell in between, the broken output, or the fixed output. */
+  readonly states: ReadonlyMap<CellKey, CellDisplayState>;
 }
 
-export type Notice = { readonly tone: "info" | "error"; readonly text: string };
+export type Notice = { readonly tone: "info" | "warning" | "error"; readonly text: string };

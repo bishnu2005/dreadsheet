@@ -1,9 +1,11 @@
 "use client";
 
-import { Check, Download, Minus, ShieldCheck, TriangleAlert, X } from "lucide-react";
+import { Check, Download, ListChecks, Minus, ShieldCheck, TriangleAlert, X } from "lucide-react";
+import type { ReactNode } from "react";
 import type { CellKey, VerificationReceipt } from "@/core/contracts";
 import type { PatchCandidate } from "@/worker/protocol";
-import { formatCount, formatMs } from "../format";
+import { type ExportReadiness, familyCoverageText, isVerified } from "../audit-state";
+import { formatCount, formatMs, formatScalar } from "../format";
 import { cellTitle } from "../labels";
 import type { ExportState, FuzzResult, PatchCoverage, VerifyState, WorkbookView } from "../types";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY, HEADING } from "./ui";
@@ -15,16 +17,14 @@ interface Props {
   readonly verifications: ReadonlyMap<string, VerifyState>;
   readonly coverage: PatchCoverage | undefined;
   readonly exportState: ExportState | undefined;
+  readonly readiness: ExportReadiness;
   readonly busy: boolean;
   readonly onPickSubject: (subjectKey: CellKey) => void;
-  /** Scrolls the grid to a cell and marks it in red ink. */
+  /** Scrolls the grid to a cell and marks it. */
   readonly onJump: (key: CellKey) => void;
   readonly onVerify: (candidate: PatchCandidate) => void;
+  readonly onVerifyAll: () => void;
   readonly onExport: () => void;
-}
-
-function short(hash: string | undefined): string {
-  return hash === undefined ? "none" : `${hash.slice(0, 10)}…${hash.slice(-6)}`;
 }
 
 type Proof = "passed" | "failed" | "not reached";
@@ -41,8 +41,8 @@ function ProofRow({ status, title, detail }: { readonly status: Proof; readonly 
   return (
     <li className="flex items-start gap-2">
       <span
-        className={`flex size-5 shrink-0 items-center justify-center border-2 border-ink ${
-          status === "passed" ? "bg-lime" : status === "failed" ? "bg-red-ink text-paper" : "bg-paper"
+        className={`flex size-5 shrink-0 items-center justify-center border-2 ${
+          status === "passed" ? "border-cool bg-cool text-paper" : status === "failed" ? "border-ink bg-red-ink text-paper" : "border-ink bg-paper"
         }`}
       >
         {icon}
@@ -78,8 +78,8 @@ function Breakable({ text }: { readonly text: string }) {
   );
 }
 
-/** The guarded formula with the parts the guard adds marked in lime. */
-function GuardedFormula({ before, after }: { readonly before: string; readonly after: string }) {
+/** The fixed formula with the parts the fix adds marked in lime. */
+function FixedFormula({ before, after }: { readonly before: string; readonly after: string }) {
   const at = after.indexOf(before);
   if (at < 0) return <Breakable text={`=${after}`} />;
   return (
@@ -96,10 +96,10 @@ function GuardedFormula({ before, after }: { readonly before: string; readonly a
   );
 }
 
-type CandidateStatus = "verified" | "running" | "not verified" | "ready" | "no guard";
+type CandidateStatus = "verified" | "running" | "not verified" | "ready" | "no fix";
 
 function statusOf(candidate: PatchCandidate, verifications: ReadonlyMap<string, VerifyState>): CandidateStatus {
-  if (candidate.patch === undefined) return "no guard";
+  if (candidate.patch === undefined) return "no fix";
   const state = verifications.get(candidate.patch.patchId);
   if (state?.status === "running") return "running";
   if (state?.status === "done") return state.receipt.passed ? "verified" : "not verified";
@@ -108,42 +108,75 @@ function statusOf(candidate: PatchCandidate, verifications: ReadonlyMap<string, 
 }
 
 const STATUS_TEXT: Readonly<Record<CandidateStatus, string>> = {
-  verified: "verified",
+  verified: "fixed",
   running: "verifying",
   "not verified": "not verified",
-  ready: "guard ready",
-  "no guard": "no guard",
+  ready: "fix ready",
+  "no fix": "no automatic fix",
 };
 
-/** Patched X of Y, the badge, the broken cells, and the one export button for the workbook. */
+function TechnicalDetails({ children }: { readonly children: ReactNode }) {
+  return (
+    <details className="text-xs">
+      <summary className={`${HEADING} cursor-pointer select-none`}>Technical details</summary>
+      <dl className="mt-1.5 grid grid-cols-[8rem_1fr] gap-x-2 gap-y-0.5 tabular-nums">{children}</dl>
+    </details>
+  );
+}
+
+/** Fixed X of Y, the verdict badge, the broken cells, Verify all, and the one export button for the workbook. */
 function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
-  const { view, result, coverage, exportState, verifications, candidate: active } = props;
+  const { view, result, coverage, exportState, verifications, readiness, candidate: active } = props;
   const candidates = result?.candidates ?? [];
-  const complete = coverage.failures > 0 && coverage.patched === coverage.failures;
-  const exportable = coverage.verifiedPatchIds.length > 0;
-  const remaining = coverage.failures - coverage.patched;
   const base = view.fileName.replace(/\.xlsx$/i, "");
+  const toVerify = candidates.filter((entry) => {
+    const status = statusOf(entry, verifications);
+    return status === "ready" || status === "not verified";
+  }).length;
+  const badge =
+    coverage.verdict === "verified" ? (
+      <span className="inline-flex items-center gap-1 border-2 border-cool bg-cool px-1.5 text-[11px] leading-5 font-bold text-paper uppercase">
+        <Check size={12} aria-hidden /> All verified
+      </span>
+    ) : coverage.verdict === "patched" ? (
+      <span className="ds-warning inline-flex items-center gap-1 px-1.5 text-[11px] leading-5 font-bold uppercase">
+        <TriangleAlert size={12} aria-hidden /> Parity warning
+      </span>
+    ) : coverage.verdict === "partial" ? (
+      <span className="ds-warning inline-flex items-center gap-1 px-1.5 text-[11px] leading-5 font-bold uppercase">
+        <TriangleAlert size={12} aria-hidden /> Partially patched
+      </span>
+    ) : null;
+  const fileName =
+    coverage.verdict === "verified" ? `${base}.verified.xlsx` : coverage.verdict === "patched" ? `${base}.patched.xlsx` : `${base}.partially-patched.xlsx`;
+  const remaining = coverage.failures - coverage.patched;
   return (
     <section className="space-y-2.5" aria-label="Patch coverage">
       <div className="flex flex-wrap items-center gap-2">
         <p className="ds-display text-lg tabular-nums">
-          Patched {coverage.patched} of {coverage.failures} {coverage.failures === 1 ? "failure" : "failures"}
+          Fixed {coverage.patched} of {coverage.failures} {coverage.failures === 1 ? "problem" : "problems"}
         </p>
-        {complete ? (
-          <span className="inline-flex items-center gap-1 border-2 border-ink bg-lime px-1.5 text-[11px] leading-5 font-bold uppercase">
-            <Check size={12} aria-hidden /> All verified
-          </span>
-        ) : exportable ? (
-          <span role="status" className="ds-warning inline-flex items-center gap-1 px-1.5 text-[11px] leading-5 font-bold uppercase">
-            <TriangleAlert size={12} aria-hidden /> Partially patched
-          </span>
-        ) : null}
+        {badge}
       </div>
-      {!complete && exportable ? (
-        <p className="ds-warning px-2 py-1.5 text-xs font-semibold">
-          {remaining} {remaining === 1 ? "failure stays" : "failures stay"} unpatched ({coverage.unpatchedRuleIds.join(", ")}). The
-          export is named {base}.partially-patched.xlsx, not .verified.xlsx.
-        </p>
+      {coverage.verdict === "partial" || coverage.verdict === "patched" ? (
+        <div className="ds-warning space-y-1 px-2 py-1.5 text-xs font-semibold">
+          {remaining > 0 ? (
+            <p>
+              {remaining} {remaining === 1 ? "broken rule has" : "broken rules have"} no verified fix of {remaining === 1 ? "its" : "their"} own (
+              {coverage.unpatchedRuleIds.join(", ")}).
+            </p>
+          ) : null}
+          {coverage.uncoveredFamilies.map((family) => (
+            <p key={family.range}>
+              {familyCoverageText({ familyCells: family.cells, patchedFamilyCells: family.patched })} in {family.range}: the other rows
+              copy the same formula and still break the same way.
+            </p>
+          ))}
+          {coverage.parityWarnings.map((warning) => (
+            <p key={warning.cell}>{warning.message}</p>
+          ))}
+          <p>The download is named {fileName}, not .verified.xlsx.</p>
+        </div>
       ) : null}
 
       {candidates.length > 0 ? (
@@ -151,20 +184,26 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
           {candidates.map((entry) => {
             const status = statusOf(entry, verifications);
             const isActive = entry.subjectKey === active?.subjectKey;
+            const fixed = status === "verified";
             return (
-              <li key={entry.subjectKey} className={`flex items-center gap-2 py-1.5 ${isActive ? "bg-red-wash" : ""}`}>
+              <li key={entry.subjectKey} className={`flex items-center gap-2 py-1.5 ${isActive ? (fixed ? "bg-cool-wash" : "bg-red-wash") : ""}`}>
                 <button
                   type="button"
                   onClick={() => props.onPickSubject(entry.subjectKey)}
                   title={`Show ${entry.subjectKey} and its fix`}
-                  className="nb-focus min-w-0 flex-1 truncate text-left text-sm font-semibold text-red-ink hover:underline"
+                  className={`nb-focus min-w-0 flex-1 truncate text-left text-sm font-semibold hover:underline ${fixed ? "text-cool" : "text-red-ink"}`}
                 >
+                  {fixed ? <Check size={12} className="mr-1 inline-block" aria-hidden /> : null}
                   {cellTitle(view, entry.subjectKey)}
                 </button>
-                <span className="shrink-0 text-[11px] text-pencil tabular-nums">{entry.ruleIds.join(", ")}</span>
+                {entry.family !== undefined && entry.family.cells > 1 ? (
+                  <span className="shrink-0 text-[11px] text-pencil tabular-nums" title={`${entry.family.range} repeats this formula`}>
+                    +{formatCount(entry.family.cells - 1)} same formula
+                  </span>
+                ) : null}
                 <span
                   className={`shrink-0 border-2 px-1 text-[10px] leading-4 font-bold uppercase ${
-                    status === "verified" ? "border-ink bg-lime" : status === "no guard" || status === "not verified" ? "border-dashed border-ink" : "border-ink"
+                    fixed ? "border-cool bg-cool text-paper" : status === "no fix" || status === "not verified" ? "border-dashed border-ink" : "border-ink"
                   }`}
                 >
                   {STATUS_TEXT[status]}
@@ -176,22 +215,41 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
       ) : null}
 
       <div className="flex flex-wrap items-center gap-3">
+        {toVerify > 0 ? (
+          <button type="button" onClick={props.onVerifyAll} disabled={props.busy} className={BUTTON_SECONDARY}>
+            <ListChecks size={14} aria-hidden />
+            Verify all ({toVerify})
+          </button>
+        ) : null}
         <button
           type="button"
           onClick={props.onExport}
-          disabled={props.busy || !exportable}
-          title={exportable ? undefined : "Verify at least one fix first"}
-          className={complete ? BUTTON_PRIMARY : BUTTON_SECONDARY}
+          disabled={props.busy || !readiness.ready}
+          aria-describedby={readiness.ready ? undefined : "export-blocked"}
+          className={coverage.verdict === "verified" ? BUTTON_PRIMARY : BUTTON_SECONDARY}
         >
           <Download size={14} aria-hidden />
-          {exportState?.status === "running" ? "Writing and re-auditing…" : complete ? "Download verified .xlsx" : "Download partially patched .xlsx"}
+          {exportState?.status === "running"
+            ? "Writing and re-checking…"
+            : coverage.verdict === "verified"
+              ? "Download verified .xlsx"
+              : coverage.verdict === "patched"
+                ? "Download patched .xlsx"
+                : "Download partially patched .xlsx"}
         </button>
       </div>
+      {!readiness.ready ? (
+        <p id="export-blocked" className="text-xs font-semibold text-pencil">
+          {readiness.reason}
+        </p>
+      ) : props.busy ? (
+        <p className="text-xs font-semibold text-pencil">Wait for the current task to finish.</p>
+      ) : null}
 
       {exportState?.status === "done" ? <ExportReport state={exportState} onJump={props.onJump} /> : null}
       {exportState?.status === "error" ? (
         <p role="alert" className="text-xs font-bold">
-          Not exported ({exportState.code}): {exportState.message}
+          Not exported: {exportState.message}
         </p>
       ) : null}
     </section>
@@ -200,27 +258,44 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
 
 function ExportReport({ state, onJump }: { readonly state: Extract<ExportState, { status: "done" }>; readonly onJump: (key: CellKey) => void }) {
   const { coverage } = state;
+  const receipt = state.receipts[0];
   return (
-    <div className={`space-y-1.5 border-2 p-2.5 text-xs ${state.fullyPatched ? "border-ink" : "ds-warning"}`}>
+    <div className={`space-y-1.5 border-2 p-2.5 text-xs ${state.fullyPatched ? "border-cool" : "ds-warning"}`}>
       <p className="font-bold text-ink">
         Downloaded {state.fileName} · {formatCount(state.byteLength)} bytes · {formatMs(state.elapsedMs)}
       </p>
       <p className="text-ink">
-        Re-audited the downloaded file: {coverage.patched} of {coverage.failures} broken {coverage.failures === 1 ? "rule passes" : "rules pass"},{" "}
-        {coverage.rulesChecked} {coverage.rulesChecked === 1 ? "rule" : "rules"} fuzzed with seed {coverage.seed} and {formatCount(coverage.numRuns)} runs each.
+        DreadSheet opened the downloaded file again and re-ran the audit on it: {coverage.patched} of {coverage.failures} broken{" "}
+        {coverage.failures === 1 ? "rule is" : "rules are"} fixed by a verified patch of {coverage.failures === 1 ? "its" : "their"} own.
+        {coverage.alsoPassingRuleIds.length > 0
+          ? ` ${coverage.alsoPassingRuleIds.join(", ")} also ${coverage.alsoPassingRuleIds.length === 1 ? "passes" : "pass"} now, through a fix on a cell ${coverage.alsoPassingRuleIds.length === 1 ? "it reads" : "they read"}.`
+          : ""}
       </p>
+      {coverage.familyCells > 0 ? <p className="text-ink">{familyCoverageText(coverage)}.</p> : null}
+      {coverage.parityWarnings.map((warning) => (
+        <p key={warning.cell} className="font-semibold">
+          {warning.message} The file stores DreadSheet&apos;s value; Excel recalculates it on open.
+        </p>
+      ))}
       <p className="text-ink">
-        Loaded values: {formatCount(coverage.preservedCells)} of {formatCount(coverage.formulaCells)} formula cells unchanged
-        {coverage.fixedCells.length > 0 ? "; changed only where a rule broke as loaded:" : "."}
+        Your current numbers: {formatCount(coverage.preservedCells)} of {formatCount(coverage.formulaCells)} formula cells unchanged
+        {coverage.fixedCells.length > 0 ? "; changed only where a rule broke with the file's own values:" : "."}
         {coverage.fixedCells.map((key) => (
           <button key={key} type="button" onClick={() => onJump(key)} className="nb-focus ml-1 underline">
             {key}
           </button>
         ))}
       </p>
-      <p className="text-pencil" title={state.receipts[0]?.patchedSha256}>
-        Patched SHA-256 {short(state.receipts[0]?.patchedSha256)}
-      </p>
+      <TechnicalDetails>
+        <dt className="text-pencil">Rules re-checked</dt>
+        <dd className="font-semibold">
+          {coverage.rulesChecked}, {formatCount(coverage.numRuns)} tests each
+        </dd>
+        <dt className="text-pencil">Test ID (seed)</dt>
+        <dd className="font-semibold">{coverage.seed}</dd>
+        <dt className="text-pencil">Patched SHA-256</dt>
+        <dd className="font-semibold break-all">{receipt?.patchedSha256 ?? "none"}</dd>
+      </TechnicalDetails>
     </div>
   );
 }
@@ -230,8 +305,11 @@ export default function PatchPanel(props: Props) {
   const candidates = result?.candidates ?? [];
   const verification = candidate?.patch === undefined ? undefined : verifications.get(candidate.patch.patchId);
 
+  if (result === undefined) {
+    return <p className="text-sm font-semibold">Run a stress test first to generate verified fixes.</p>;
+  }
   if (coverage === undefined || coverage.failures === 0) {
-    return <p className="text-sm font-semibold">{result === undefined ? "Nothing to patch yet." : "No rule broke, so there is nothing to patch."}</p>;
+    return <p className="text-sm font-semibold">No rule broke, so there is nothing to fix.</p>;
   }
 
   return (
@@ -249,6 +327,7 @@ export default function PatchPanel(props: Props) {
 function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; readonly verification: VerifyState | undefined }) {
   const { view, candidate, verification } = props;
   const patch = candidate.patch;
+  const fixed = isVerified(verification);
   const title = (
     <button
       type="button"
@@ -256,7 +335,7 @@ function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; re
       title={`Show ${candidate.subjectKey} in the grid`}
       className="nb-focus text-left text-sm font-bold hover:underline"
     >
-      <span className="text-red-ink">{cellTitle(view, candidate.subjectKey)}</span>
+      <span className={fixed ? "text-cool" : "text-red-ink"}>{cellTitle(view, candidate.subjectKey)}</span>
       <span className="text-pencil tabular-nums"> · {candidate.subjectKey}</span>
     </button>
   );
@@ -267,7 +346,7 @@ function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; re
         {title}
         <div className="border-2 border-dashed border-ink p-3 text-sm">
           <p className="ds-condensed mb-1 text-[11px] font-bold">
-            No guard · {candidate.ruleIds.length === 1 ? "rule" : "rules"} {candidate.ruleIds.join(", ")}
+            No automatic fix · {candidate.ruleIds.length === 1 ? "rule" : "rules"} {candidate.ruleIds.join(", ")}
           </p>
           <p>{candidate.reason}</p>
         </div>
@@ -277,6 +356,7 @@ function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; re
 
   const receipt = verification?.status === "done" ? verification.receipt : undefined;
   const status = receipt === undefined ? undefined : proofs(receipt);
+  const yours = formatScalar(view.cells.get(candidate.subjectKey)?.cached, view.cells.get(candidate.subjectKey)?.numFmt);
   return (
     <section className="space-y-4">
       {title}
@@ -288,17 +368,23 @@ function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; re
           </p>
         </div>
         <div className="min-w-0">
-          <p className="ds-condensed border-b-2 border-ink bg-lime px-2 py-1 text-[11px] font-bold">Guarded</p>
+          <p className="ds-condensed border-b-2 border-ink bg-lime px-2 py-1 text-[11px] font-bold">Fixed formula</p>
           <p className="px-2 py-2 font-semibold break-words">
-            <GuardedFormula before={patch.beforeFormula} after={patch.afterFormula} />
+            <FixedFormula before={patch.beforeFormula} after={patch.afterFormula} />
           </p>
         </div>
       </div>
       <p className="text-xs text-pencil">{patch.rationale}</p>
+      {candidate.family !== undefined && candidate.family.cells > 1 ? (
+        <p className="ds-warning px-2 py-1.5 text-xs font-semibold">
+          {candidate.family.range} repeats this formula in {formatCount(candidate.family.cells)} cells. This fix changes {candidate.subjectKey} only, so
+          the download cannot be named verified until each of those cells has its own verified fix.
+        </p>
+      ) : null}
 
       <div className="flex flex-wrap gap-3">
-        {receipt?.passed === true ? (
-          <span className="inline-flex h-10 items-center gap-1.5 border-2 border-ink bg-paper px-4 text-xs font-extrabold uppercase">
+        {fixed ? (
+          <span className="inline-flex h-10 items-center gap-1.5 border-2 border-cool bg-cool-wash px-4 text-xs font-extrabold text-cool uppercase">
             <Check size={14} aria-hidden />
             Fix verified
           </span>
@@ -312,52 +398,56 @@ function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; re
 
       {verification?.status === "error" ? (
         <p role="alert" className="text-xs font-bold">
-          Not verified ({verification.code}): {verification.message}
+          Not verified: {verification.message}
         </p>
       ) : null}
 
       {receipt !== undefined && status !== undefined && verification?.status === "done" ? (
         <section className="space-y-2 text-xs">
           <h3 className={HEADING}>
-            {receipt.passed ? "Verified" : "Not verified"} in {formatMs(verification.elapsedMs)} · seed {receipt.seed}
+            {receipt.passed ? "Verified" : "Not verified"} in {formatMs(verification.elapsedMs)}
           </h3>
           <ul className="space-y-1.5">
             <ProofRow
               status={status.fix}
-              title={status.fix === "passed" ? "Fix holds." : "Fix fails."}
-              detail={`Every shrunk trigger replayed, then ${formatCount(receipt.numRuns)} fresh runs per rule with seed ${receipt.seed}.`}
+              title={status.fix === "passed" ? "The break can no longer happen." : "The fix does not hold."}
+              detail={`DreadSheet re-ran the failing example${
+                verification.fixedValue !== undefined
+                  ? ` (the fixed formula now gives ${formatScalar(verification.fixedValue, view.cells.get(candidate.subjectKey)?.numFmt)})`
+                  : ""
+              }, then ${formatCount(receipt.numRuns)} new tests per rule.`}
             />
             <ProofRow
               status={status.preservation}
               title={
                 status.preservation === "passed"
-                  ? "Loaded values kept."
+                  ? "Your current numbers are unchanged."
                   : status.preservation === "failed"
                     ? "Other cells change."
                     : "Side effects not checked."
               }
               detail={
                 status.preservation === "not reached"
-                  ? "Runs only after the fix holds."
-                  : `The workbook as loaded and ${formatCount(verification.preservationRuns)} seeded inputs where the original passes give the same values.`
+                  ? "This check runs only after the fix holds."
+                  : `With your values${yours === "" ? "" : ` (${yours} today)`} and ${formatCount(verification.preservationRuns)} other test inputs where the original works, both formulas give the same results.`
               }
             />
           </ul>
           {receipt.remainingFailure !== undefined ? (
             <p className="font-semibold text-red-ink">{receipt.remainingFailure.errorMessage ?? `Rule ${receipt.remainingFailure.ruleId} still breaks.`}</p>
           ) : null}
-          <dl className="grid grid-cols-[7rem_1fr] gap-x-2 gap-y-0.5 tabular-nums">
+          <TechnicalDetails>
             <dt className="text-pencil">Rules checked</dt>
             <dd className="font-semibold">{receipt.ruleIdsChecked.join(", ")}</dd>
+            <dt className="text-pencil">Test ID (seed)</dt>
+            <dd className="font-semibold">{receipt.seed}</dd>
             <dt className="text-pencil">Source SHA-256</dt>
-            <dd className="font-semibold" title={receipt.sourceSha256}>
-              {short(receipt.sourceSha256)}
-            </dd>
+            <dd className="font-semibold break-all">{receipt.sourceSha256}</dd>
             <dt className="text-pencil">Engines</dt>
             <dd>
               HyperFormula {receipt.engines.hyperformula} · ExcelJS {receipt.engines.exceljs} · fast-check {receipt.engines.fastCheck}
             </dd>
-          </dl>
+          </TechnicalDetails>
         </section>
       ) : null}
     </section>

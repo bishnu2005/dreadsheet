@@ -75,17 +75,6 @@ function spyOnXlsxLoad() {
   return vi.spyOn(prototype, "load");
 }
 
-/** The message ExcelJS itself throws when asked to open `bytes`. */
-async function excelJsLoadMessage(bytes: Uint8Array): Promise<string> {
-  try {
-    // ExcelJS 4.4 types `load` with its own `Buffer`; the adapter uses the same cast.
-    await new ExcelJS.Workbook().xlsx.load(bytes.slice() as unknown as Parameters<ExcelJS.Xlsx["load"]>[0]);
-  } catch (error) {
-    return error instanceof Error ? error.message : String(error);
-  }
-  throw new Error("ExcelJS opened the bytes");
-}
-
 /** Adds an uncompressed padding part so the package is exactly `target` bytes. */
 async function padTo(bytes: Uint8Array, target: number): Promise<Uint8Array> {
   const zip = await JSZip.loadAsync(bytes);
@@ -225,12 +214,12 @@ describe("upload limits", () => {
     SLOW,
   );
 
-  it("returns PARSE_FAILED with the ExcelJS message for non-xlsx bytes", async () => {
+  it("returns PARSE_FAILED with a plain message for non-xlsx bytes", async () => {
     const bytes = new TextEncoder().encode("this is not a zip package");
     const error = expectError(await loadWorkbook(bytes, "text.xlsx"));
     expect(error.code).toBe("PARSE_FAILED");
-    expect(error.message).toBe(await excelJsLoadMessage(bytes));
-    expect(error.message.length).toBeGreaterThan(0);
+    // A plain message, never the zip library's own text (see hostile-files.test.ts).
+    expect(error.message).toBe("This file is not a valid .xlsx workbook.");
   });
 });
 

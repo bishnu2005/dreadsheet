@@ -13,7 +13,7 @@
  * - Workbook bytes cross the worker boundary as ArrayBuffer (transferable).
  */
 
-export const CONTRACTS_VERSION = "1.3.0" as const;
+export const CONTRACTS_VERSION = "1.4.0" as const;
 
 // ---------------------------------------------------------------------------
 // Limits and fixed settings
@@ -176,6 +176,13 @@ export interface CellTrustEntry {
   readonly absDelta?: number;
   /** Functions in this formula that DreadSheet or HyperFormula cannot evaluate. */
   readonly unsupportedFunctions?: readonly string[];
+  /**
+   * Added in 1.4.0. Set when the label is `Unsupported` only because the
+   * formula reads (directly or through other cells) cells that are never
+   * evaluated: those root cells, in workbook order. Absent on the root
+   * cells themselves and on every other label.
+   */
+  readonly dependsOnUnsupported?: readonly CellKey[];
   /** One plain sentence explaining the label. */
   readonly reason: string;
 }
@@ -312,6 +319,23 @@ export interface FuzzFailureReport {
   readonly precedents: readonly CellKey[];
   /** Message from fast-check `errorInstance`, if any. */
   readonly errorMessage?: string;
+  /** Added in 1.4.0. Both points of a failed `monotonic` rule. */
+  readonly monotonicPair?: MonotonicPair;
+}
+
+/**
+ * Added in 1.4.0. The two assignments of a failed `monotonic` rule differ only
+ * in `input`; the subject dropped when the input rose. The lower point is the
+ * report's `counterexample`.
+ */
+export interface MonotonicPair {
+  readonly input: CellKey;
+  readonly inputBefore: number;
+  readonly inputAfter: number;
+  /** The subject cell; absent when the subject is not a cell. */
+  readonly subject?: CellKey;
+  readonly subjectBefore: CellScalar;
+  readonly subjectAfter: CellScalar;
 }
 
 export interface FuzzJobSummary {

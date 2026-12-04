@@ -39,12 +39,13 @@ export default function Inspector({ active, badges, onSelect, children }: Props)
                 aria-selected={selected}
                 aria-controls="inspector-panel"
                 onClick={() => onSelect(capability.tab)}
-                className={`nb-btn flex h-11 w-full items-center gap-1.5 pr-2 pl-3 text-left text-[11px] ${
+                className={`nb-btn flex min-h-11 w-full items-center gap-1.5 py-1 pr-2 pl-3 text-left text-[11px] leading-tight ${
                   selected ? "bg-lime" : "bg-paper hover:bg-lime/40"
                 }`}
               >
                 <span className="tabular-nums">{capability.number}</span>
-                <span className="truncate">{capability.tabLabel}</span>
+                {/* Wraps to two lines on narrow screens instead of being cut off (1024 px wide). */}
+                <span className="min-w-0 break-words">{capability.tabLabel}</span>
                 {badge !== undefined ? (
                   <span className={`ml-auto shrink-0 border-2 border-ink px-1 text-[11px] leading-4 tabular-nums ${BADGE_TONE[badge.tone]}`}>
                     {badge.text}

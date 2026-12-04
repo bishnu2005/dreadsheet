@@ -14,6 +14,7 @@ import { systemClock } from "../core/clock";
 import {
   type CellKey,
   type CellScalar,
+  type CellTrustEntry,
   DEMO_SEED,
   type EarsRuleAst,
   type FuzzFailureReport,
@@ -25,8 +26,9 @@ import {
   type WorkerErrorCode,
 } from "../core/contracts";
 import { assignmentChecker, INTERACTIVE_TIME_LIMIT_MS, isFuzzPreError, runFuzzJob } from "../core/fuzz-engine";
-import { toScalar } from "../core/hf-parity";
+import { engineFormula, toScalar } from "../core/hf-parity";
 import { runInstantScan } from "../core/instant-scan";
+import { FamilyIndex } from "../core/patch-family";
 import {
   isPatchVerifyError,
   type PatchVerifyErrorCode,
@@ -45,10 +47,12 @@ import type {
   DetectedInput,
   ExportCoverage,
   InputScope,
+  ParityWarning,
   PatchCandidate,
   ResponseOf,
   RuleOutcome,
   RuleSpec,
+  UncoveredFamily,
 } from "./protocol";
 import { compileOne, inferRules } from "./rules";
 
@@ -103,6 +107,8 @@ interface Loaded {
   readonly inputs: readonly DetectedInput[];
   /** Rules may run on scoped copies of the workbook (see scope.ts). */
   readonly scopable: boolean;
+  readonly trust: ReadonlyMap<CellKey, CellTrustEntry>;
+  readonly families: FamilyIndex;
 }
 
 interface Verified {
@@ -115,6 +121,15 @@ interface AuditedRule {
   readonly subjectKey: CellKey;
 }
 
+/** Rule ids sorted by what the export check found for them. */
+interface Tally {
+  readonly failed: string[];
+  readonly patchedRuleIds: string[];
+  readonly unpatchedRuleIds: string[];
+  readonly alsoPassingRuleIds: string[];
+  readonly regressions: string[];
+}
+
 /** The last completed fuzz run: what the export check repeats on the patched file. */
 interface Audit {
   readonly jobId: string;
@@ -123,6 +138,9 @@ interface Audit {
   readonly inputsBySubject: ReadonlyMap<CellKey, readonly FuzzInput[]>;
   readonly ruleKeys: ReadonlyMap<CellKey, ReadonlySet<CellKey>>;
   readonly outcomes: ReadonlyMap<string, RuleOutcome["kind"]>;
+  /** Failures of the audit by subject cell, for the value a verified fix gives under the failing example. */
+  readonly failuresBySubject: ReadonlyMap<CellKey, readonly FuzzFailureReport[]>;
+  readonly parityWarnings: readonly ParityWarning[];
 }
 
 function now(): number {
@@ -145,6 +163,67 @@ function isSafeSeed(seed: unknown): seed is number {
 
 function listed(ruleIds: readonly string[]): string {
   return ruleIds.length <= 1 ? `rule ${ruleIds.join("")}` : `rules ${ruleIds.join(", ")}`;
+}
+
+function joinList(items: readonly string[]): string {
+  if (items.length <= 1) return items.join("");
+  if (items.length === 2) return `${items[0]} and ${items[1]}`;
+  return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
+}
+
+function plainValue(value: CellScalar | undefined): string {
+  if (value === undefined) return "nothing";
+  if (value === null) return "an empty value";
+  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
+  if (typeof value === "number") return String(value);
+  return value.code;
+}
+
+/** How many Unsupported root cells a skip reason names before summarizing. */
+const MAX_NAMED_ROOTS = 3;
+
+/**
+ * Why a rule on `subjectKey` cannot run because its subject is Unsupported, naming the cells that are
+ * never evaluated and what they use, e.g. "S!B2 depends on S!B1, which uses INDIRECT. ...".
+ */
+function unsupportedSubjectReason(subjectKey: CellKey, trust: ReadonlyMap<CellKey, CellTrustEntry>): string | undefined {
+  const entry = trust.get(subjectKey);
+  if (entry?.label !== "Unsupported") return undefined;
+  const roots = entry.dependsOnUnsupported ?? [subjectKey];
+  const functions = [...new Set(roots.flatMap((root) => trust.get(root)?.unsupportedFunctions ?? []))];
+  const named = roots.slice(0, MAX_NAMED_ROOTS);
+  const cells = joinList(roots.length > named.length ? [...named, `${roots.length - named.length} more cells`] : named);
+  const subject = entry.dependsOnUnsupported === undefined ? `${subjectKey} itself` : subjectKey;
+  const verb = roots.length === 1 ? "uses" : "use";
+  if (functions.length === 0) {
+    return `${subject} depends on ${cells}, which DreadSheet does not evaluate, so this rule cannot be tested.`;
+  }
+  const fns = joinList(functions);
+  return entry.dependsOnUnsupported === undefined
+    ? `${subjectKey} uses ${fns}. DreadSheet does not evaluate ${fns}, so this rule cannot be tested.`
+    : `${subject} depends on ${cells}, which ${verb} ${fns}. DreadSheet does not evaluate ${fns}, so this rule cannot be tested.`;
+}
+
+/** Parity warnings for the Divergent subjects of `rules`, one per cell, in rule order. */
+function parityWarningsFor(rules: readonly { readonly id: string; readonly subjectKey: CellKey }[], trust: ReadonlyMap<CellKey, CellTrustEntry>): ParityWarning[] {
+  const byCell = new Map<CellKey, string[]>();
+  for (const { id, subjectKey } of rules) {
+    if (trust.get(subjectKey)?.label !== "Divergent") continue;
+    byCell.set(subjectKey, [...(byCell.get(subjectKey) ?? []), id]);
+  }
+  return [...byCell].map(([cell, ruleIds]) => {
+    const entry = trust.get(cell);
+    return {
+      cell,
+      ruleIds,
+      excelValue: entry?.excelValue,
+      engineValue: entry?.engineValue,
+      message:
+        `Excel saved ${plainValue(entry?.excelValue)} in ${cell} but DreadSheet computes ${plainValue(entry?.engineValue)}, ` +
+        "so results for this cell may not match Excel.",
+    };
+  });
 }
 
 export class Session {
@@ -176,7 +255,16 @@ export class Session {
       const inputs = detectInputs(result.model, graph);
       const loopCells = new Set<CellKey>(scan.loops.flatMap((loop) => loop.cells.map((ref) => `${ref.sheet}!${ref.address}` as const)));
       const rules = inferRules(result.model, result.ledger, graph, inputs, loopCells);
-      loaded = { fileName, bytes, result, graph, inputs, scopable: canScope(result.model, result.hf) };
+      loaded = {
+        fileName,
+        bytes,
+        result,
+        graph,
+        inputs,
+        scopable: canScope(result.model, result.hf),
+        trust: new Map(result.ledger.map((entry) => [`${entry.ref.sheet}!${entry.ref.address}` as CellKey, entry])),
+        families: new FamilyIndex(result.model),
+      };
       payload = {
         model: result.model,
         ledger: result.ledger,
@@ -238,10 +326,24 @@ export class Session {
 
     const { inputs: inputsBySubject, scopes, ruleKeys } = this.subjectInputs(runnable);
     const toRun = runnable.filter(({ ast, subjectKey }) => {
+      // A subject fed by a cell that is never evaluated: name that cell, not a missing input.
+      const unsupported = unsupportedSubjectReason(subjectKey, loaded.trust);
+      if (unsupported !== undefined) {
+        outcomes.set(ast.id, { kind: "rejected", ruleId: ast.id, code: "UNSUPPORTED_PRECEDENT", message: unsupported });
+        return false;
+      }
       if ((inputsBySubject.get(subjectKey) ?? []).length > 0) return true;
-      outcomes.set(ast.id, { kind: "skipped", ruleId: ast.id, message: `No detected input reaches ${subjectKey}.` });
+      outcomes.set(ast.id, {
+        kind: "skipped",
+        ruleId: ast.id,
+        message: `No input reaches ${subjectKey}: none of the numbers it depends on can be varied, so there is nothing to test.`,
+      });
       return false;
     });
+    const parityWarnings = parityWarningsFor(
+      runnable.map((rule) => ({ id: rule.ast.id, subjectKey: rule.subjectKey })),
+      loaded.trust,
+    );
 
     const plannedRuns = numRuns * toRun.length;
     let runsCompleted = 0;
@@ -304,6 +406,12 @@ export class Session {
     const summary: FuzzJobSummary = { jobId, seed: resolvedSeed, runsCompleted, interrupted, passedRuleIds, failures };
     const auditBase = { ...base, seed: resolvedSeed };
     const candidates = this.candidates(ran, failures, inputsBySubject, auditBase);
+    const subjectOf = new Map(ran.map((rule) => [rule.ast.id, rule.subjectKey]));
+    const failuresBySubject = new Map<CellKey, FuzzFailureReport[]>();
+    for (const failure of failures) {
+      const subject = subjectOf.get(failure.ruleId);
+      if (subject !== undefined) failuresBySubject.set(subject, [...(failuresBySubject.get(subject) ?? []), failure]);
+    }
     this.audit = {
       jobId,
       base: auditBase,
@@ -311,12 +419,15 @@ export class Session {
       inputsBySubject,
       ruleKeys,
       outcomes: new Map([...outcomes].map(([ruleId, outcome]) => [ruleId, outcome.kind])),
+      failuresBySubject,
+      parityWarnings,
     };
     const ranSubjects = new Set(toRun.map((rule) => rule.subjectKey));
     return {
       summary,
       outcomes: specs.map((spec) => outcomes.get(spec.id) ?? { kind: "skipped", ruleId: spec.id, message: "Not run." }),
       candidates,
+      parityWarnings,
       scopes: scopes.filter((scope) => ranSubjects.has(scope.subjectKey)),
       numRuns,
       timeLimitMs: INTERACTIVE_TIME_LIMIT_MS,
@@ -351,7 +462,36 @@ export class Session {
       throw new SessionError(receipt.code === "ENGINE_FAILED" ? "ENGINE_FAILED" : "PATCH_NOT_VERIFIED", receipt.message, receipt.code);
     }
     this.verified.set(patch.patchId, { patch, receipt });
-    return { receipt, preservationRuns: VERIFY_NUM_RUNS, elapsedMs: Math.round(now() - started) };
+    const fixedValue = receipt.passed ? this.fixedValue(patch, config) : undefined;
+    return {
+      receipt,
+      preservationRuns: VERIFY_NUM_RUNS,
+      ...(fixedValue === undefined ? {} : { fixedValue }),
+      elapsedMs: Math.round(now() - started),
+    };
+  }
+
+  /**
+   * What the patched formula returns under the audit's first failing example for its cell, on the
+   * session's instance (the failing inputs are written, the formula is evaluated without being stored,
+   * and the inputs are restored). `undefined` when there is no failure for the cell or it cannot be evaluated.
+   */
+  private fixedValue(patch: PatchProposal, config: FuzzJobConfig): CellScalar | undefined {
+    const { model, hf, ledger } = this.require().result;
+    const failure = this.audit?.failuresBySubject.get(`${patch.target.sheet}!${patch.target.address}`)?.[0];
+    const sheet = hf.getSheetId(patch.target.sheet);
+    if (failure === undefined || sheet === undefined) return undefined;
+    const checker = assignmentChecker(model, hf, ledger, { ...config, rules: [] });
+    if (isFuzzPreError(checker)) return undefined;
+    try {
+      checker.write(failure.counterexample);
+      const raw = hf.calculateFormula(`=${engineFormula(patch.afterFormula)}`, sheet);
+      return Array.isArray(raw) ? undefined : toScalar(raw);
+    } catch {
+      return undefined;
+    } finally {
+      checker.restore();
+    }
   }
 
   /**
@@ -361,8 +501,13 @@ export class Session {
    * audited rule again with the audit's seed, runs, inputs, and domains, and
    * compares every formula cell's loaded value with the original.
    *
-   * - `<name>.verified.xlsx`: every rule that broke in the audit passes on the file.
-   * - `<name>.partially-patched.xlsx`: at least one broken rule still breaks or was not fixed.
+   * - `<name>.verified.xlsx`: every rule that broke in the audit has its own verified patch and
+   *   passes on the file, every identical sibling formula of a patched cell is patched as well,
+   *   and no broken or patched cell is Divergent.
+   * - `<name>.patched.xlsx`: all of that except parity: a broken or patched cell is Divergent,
+   *   so DreadSheet's proof used values Excel does not show.
+   * - `<name>.partially-patched.xlsx`: a broken rule has no verified patch of its own, still
+   *   breaks, or a patched cell has unpatched identical siblings.
    * - refused (`PATCH_NOT_VERIFIED`): a rule that held in the audit breaks on the
    *   file, or a loaded value changed although every rule held as loaded.
    */
@@ -384,14 +529,17 @@ export class Session {
     if (isLoadError(reloaded)) {
       throw new SessionError("ENGINE_FAILED", `The patched workbook did not load again (${reloaded.code}): ${reloaded.message}`);
     }
+    // A rule counts as patched only through a verified patch of its own (the receipt's checked rules).
+    const ownPatched = new Set(patches.flatMap((entry) => entry.receipt.ruleIdsChecked));
     let coverage: ExportCoverage;
     try {
-      coverage = this.recheck(audit, reloaded);
+      coverage = this.recheck(audit, reloaded, ownPatched, patches);
     } finally {
       reloaded.hf.destroy();
     }
-    const fullyPatched = coverage.failures > 0 && coverage.unpatchedRuleIds.length === 0;
-    const suffix = fullyPatched ? "verified" : "partially-patched";
+    const allRulesFixed = coverage.failures > 0 && coverage.unpatchedRuleIds.length === 0 && coverage.uncoveredFamilies.length === 0;
+    const fullyPatched = allRulesFixed && coverage.parityWarnings.length === 0;
+    const suffix = fullyPatched ? "verified" : allRulesFixed ? "patched" : "partially-patched";
     return {
       fileName: `${baseName(loaded.fileName)}.${suffix}.xlsx`,
       fullyPatched,
@@ -412,11 +560,12 @@ export class Session {
    * file scoped to what the rule reads, built from the re-loaded bytes), then
    * the loaded value of every formula cell of the full file.
    */
-  private recheck(audit: Audit, reloaded: LoadResult): ExportCoverage {
+  private recheck(audit: Audit, reloaded: LoadResult, ownPatched: ReadonlySet<string>, patches: readonly Verified[]): ExportCoverage {
     const loaded = this.require();
     const failed: string[] = [];
     const patchedRuleIds: string[] = [];
     const unpatchedRuleIds: string[] = [];
+    const alsoPassingRuleIds: string[] = [];
     const regressions: string[] = [];
     const graph = new WorkbookGraph(reloaded.model, reloaded.hf);
     const scopable = canScope(reloaded.model, reloaded.hf);
@@ -443,12 +592,12 @@ export class Session {
         if (isFuzzPreError(summary)) {
           throw new SessionError("ENGINE_FAILED", `Rule ${rule.ast.id} could not be fuzzed on the patched workbook: ${summary.message}`);
         }
-        this.tally(audit, rule, summary, { failed, patchedRuleIds, unpatchedRuleIds, regressions });
+        this.tally(audit, rule, summary, ownPatched, { failed, patchedRuleIds, unpatchedRuleIds, alsoPassingRuleIds, regressions });
       }
     } finally {
       for (const scoped of open.values()) scoped.release();
     }
-    return this.coverage(audit, reloaded, loaded, { failed, patchedRuleIds, unpatchedRuleIds, regressions });
+    return this.coverage(audit, reloaded, loaded, patches, { failed, patchedRuleIds, unpatchedRuleIds, alsoPassingRuleIds, regressions });
   }
 
   /** Files one rule's result on the exported workbook against its audit outcome. */
@@ -456,26 +605,52 @@ export class Session {
     audit: Audit,
     rule: AuditedRule,
     summary: FuzzJobSummary,
-    lists: { failed: string[]; patchedRuleIds: string[]; unpatchedRuleIds: string[]; regressions: string[] },
+    ownPatched: ReadonlySet<string>,
+    lists: Tally,
   ): void {
     const before = audit.outcomes.get(rule.ast.id);
     if (before === "failed") {
       lists.failed.push(rule.ast.id);
       // Interrupted before finishing counts as not fixed: only a completed pass is proof.
-      (summary.passedRuleIds.includes(rule.ast.id) ? lists.patchedRuleIds : lists.unpatchedRuleIds).push(rule.ast.id);
+      const passes = summary.passedRuleIds.includes(rule.ast.id);
+      if (passes && ownPatched.has(rule.ast.id)) {
+        lists.patchedRuleIds.push(rule.ast.id);
+      } else {
+        lists.unpatchedRuleIds.push(rule.ast.id);
+        if (passes) lists.alsoPassingRuleIds.push(rule.ast.id);
+      }
     } else if (before === "passed" && summary.failures.length > 0) {
       lists.regressions.push(rule.ast.id);
     }
   }
 
+  /**
+   * The formula families of the patched cells: every member counts, so a guard on one row of a
+   * 3,000-row column is reported as 1 of 3,000 and blocks the `.verified.xlsx` name.
+   */
+  private familyCoverage(patches: readonly Verified[]): { familyCells: number; patchedFamilyCells: number; uncoveredFamilies: UncoveredFamily[] } {
+    const { families } = this.require();
+    const targets = new Set<CellKey>(patches.map(({ patch }): CellKey => `${patch.target.sheet}!${patch.target.address}`));
+    const seen = new Map<string, { cells: number; patched: number }>();
+    for (const target of targets) {
+      const family = families.familyOf(target);
+      if (seen.has(family.range)) continue;
+      seen.set(family.range, { cells: family.cells, patched: family.members.filter((member) => targets.has(member)).length });
+    }
+    let familyCells = 0;
+    let patchedFamilyCells = 0;
+    const uncoveredFamilies: UncoveredFamily[] = [];
+    for (const [range, { cells, patched }] of seen) {
+      familyCells += cells;
+      patchedFamilyCells += patched;
+      if (patched < cells) uncoveredFamilies.push({ range, cells, patched });
+    }
+    return { familyCells, patchedFamilyCells, uncoveredFamilies };
+  }
+
   /** Refuses regressions and changed loaded values; otherwise the coverage of the exported file. */
-  private coverage(
-    audit: Audit,
-    reloaded: LoadResult,
-    loaded: Loaded,
-    lists: { failed: string[]; patchedRuleIds: string[]; unpatchedRuleIds: string[]; regressions: string[] },
-  ): ExportCoverage {
-    const { failed, patchedRuleIds, unpatchedRuleIds, regressions } = lists;
+  private coverage(audit: Audit, reloaded: LoadResult, loaded: Loaded, patches: readonly Verified[], lists: Tally): ExportCoverage {
+    const { failed, patchedRuleIds, unpatchedRuleIds, alsoPassingRuleIds, regressions } = lists;
     if (regressions.length > 0) {
       throw new SessionError(
         "PATCH_NOT_VERIFIED",
@@ -506,11 +681,19 @@ export class Session {
           `${changed.length > 3 ? ` and ${changed.length - 3} more cells` : ""}, so it was not exported.`,
       );
     }
+    // Parity: Divergent broken subjects and patched cells; DreadSheet's proof uses its own values there.
+    const failedSet = new Set(failed);
+    const relevant = new Set<CellKey>(patches.map(({ patch }): CellKey => `${patch.target.sheet}!${patch.target.address}`));
+    for (const rule of audit.ran) if (failedSet.has(rule.ast.id)) relevant.add(rule.subjectKey);
+    const parityWarnings = audit.parityWarnings.filter((warning) => relevant.has(warning.cell));
     return {
       failures: failed.length,
       patched: patchedRuleIds.length,
       patchedRuleIds,
       unpatchedRuleIds,
+      alsoPassingRuleIds,
+      ...this.familyCoverage(patches),
+      parityWarnings,
       seed: audit.base.seed,
       numRuns: audit.base.numRuns,
       rulesChecked: audit.ran.length,
@@ -623,10 +806,12 @@ export class Session {
       // The session's own instance: no rebuild per candidate; the synthesizer restores every input it writes.
       const synthesis = synthesizePatch(model, ledger, group, rules, undefined, { hf });
       if ("patch" in synthesis) this.synthesized.set(synthesis.patch.patchId, synthesis.patch.afterFormula);
+      const { range, cells } = loaded.families.familyOf(subjectKey);
+      const family = { range, cells };
       candidates.push(
         "patch" in synthesis
-          ? { subjectKey, ruleIds, patch: synthesis.patch, verifyConfig }
-          : { subjectKey, ruleIds, reason: synthesis.reason, verifyConfig },
+          ? { subjectKey, ruleIds, patch: synthesis.patch, family, verifyConfig }
+          : { subjectKey, ruleIds, reason: synthesis.reason, family, verifyConfig },
       );
     }
     return candidates;

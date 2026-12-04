@@ -40,6 +40,12 @@ function Group({ title, children }: { readonly title: string; readonly children:
 
 const ITEM = "nb-focus block w-full border-2 border-ink px-3 py-2 text-left text-sm";
 
+/** Text up to and including its first ". " sentence end. */
+function firstSentence(text: string): string {
+  const end = text.indexOf(". ");
+  return end < 0 ? text : text.slice(0, end + 1);
+}
+
 export default function ScanPanel({ view, focus, intentional, onFocus, onToggleIntentional, onSelectCell }: Props) {
   const { scan } = view;
   const activeId = focus?.kind === "scan" ? focus.id : undefined;
@@ -51,8 +57,8 @@ export default function ScanPanel({ view, focus, intentional, onFocus, onToggleI
     <div className="space-y-5">
       <div className="grid grid-cols-3 gap-2">
         <CountTile label="Circular loops" count={scan.counts.loops} />
-        <CountTile label="Merged traps" count={scan.counts.mergedTraps} />
-        <CountTile label="Lost zeros" count={scan.counts.lostLeadingZeros} />
+        <CountTile label="Merged cells in tables" count={scan.counts.mergedTraps} />
+        <CountTile label="IDs missing zeros" count={scan.counts.lostLeadingZeros} />
       </div>
 
       {total === 0 ? (
@@ -62,7 +68,7 @@ export default function ScanPanel({ view, focus, intentional, onFocus, onToggleI
       ) : null}
 
       {scan.loops.length > 0 ? (
-        <Group title="Circular loops">
+        <Group title="Circular loops: each cell feeds back into itself, so Excel only shows the last iteration">
           {scan.loops.map((loop) => {
             const muted = intentional.has(loop.id);
             return (
@@ -78,9 +84,9 @@ export default function ScanPanel({ view, focus, intentional, onFocus, onToggleI
                   {loop.isPossibleLoop ? (
                     <span
                       className="border-2 border-dashed border-ink px-1.5 font-bold uppercase"
-                      title="A member formula calls IF, IFS, IFERROR, or SWITCH, so the loop may be a guarded iteration."
+                      title="A formula in the loop calls IF, IFS, IFERROR, or SWITCH, so the loop may be deliberate."
                     >
-                      Possible loop
+                      May be intentional (uses IF)
                     </span>
                   ) : null}
                   <label className="flex cursor-pointer items-center gap-1.5 font-bold uppercase">
@@ -96,7 +102,7 @@ export default function ScanPanel({ view, focus, intentional, onFocus, onToggleI
       ) : null}
 
       {scan.mergedTraps.length > 0 ? (
-        <Group title="Merged-cell traps">
+        <Group title="Merged cells inside tables: sorting, filters, and lookups skip or misread them">
           {scan.mergedTraps.map((trap) => (
             <li key={trap.id}>
               <button
@@ -116,6 +122,7 @@ export default function ScanPanel({ view, focus, intentional, onFocus, onToggleI
                   {trap.sheet}!{trap.range}
                 </span>
                 <span className="text-pencil"> · in the table under row {trap.headerRow}</span>
+                <span className="mt-0.5 block text-xs leading-snug text-ink">{trap.tip}</span>
               </button>
             </li>
           ))}
@@ -123,7 +130,7 @@ export default function ScanPanel({ view, focus, intentional, onFocus, onToggleI
       ) : null}
 
       {scan.lostLeadingZeros.length > 0 ? (
-        <Group title="Lost leading zeros">
+        <Group title="IDs that lost leading zeros: lookups between text and number IDs miss">
           {scan.lostLeadingZeros.map((finding) => (
             <li key={finding.id}>
               <button
@@ -138,6 +145,8 @@ export default function ScanPanel({ view, focus, intentional, onFocus, onToggleI
                   {finding.sheet}!{finding.column} “{finding.header}”
                 </span>
                 <span className="text-pencil tabular-nums"> · {finding.affectedCells.length} cells</span>
+                {/* The evidence, inline: the first sentence of the reason. */}
+                <span className="mt-0.5 block text-xs leading-snug text-ink">{firstSentence(finding.reason)}</span>
               </button>
             </li>
           ))}
@@ -158,7 +167,7 @@ export default function ScanPanel({ view, focus, intentional, onFocus, onToggleI
                   }}
                   className="nb-focus w-full border-l-2 border-ink py-0.5 pl-2 text-left enabled:hover:bg-lime/30"
                 >
-                  <span className="font-bold">{warning.code}</span> {warning.message}
+                  {warning.message}
                 </button>
               </li>
             ))}

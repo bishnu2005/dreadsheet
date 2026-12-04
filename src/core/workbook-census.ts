@@ -24,6 +24,8 @@ export interface PackageIndex {
   readonly zip: JSZip;
   /** Worksheet part names in workbook order, as jszip stores them. */
   readonly worksheetParts: readonly string[];
+  /** `xl/workbook.xml` is present. Without it the zip is not an `.xlsx` workbook. */
+  readonly hasWorkbookPart: boolean;
   /** `xl/vbaProject.bin` is present. */
   readonly vba: boolean;
   /** A part under `xl/pivotTables/` is present. */
@@ -73,7 +75,8 @@ export async function openPackage(bytes: Uint8Array): Promise<PackageIndex | und
     for (const name of Object.keys(zip.files)) if (!zip.files[name].dir) byName.set(stripSlash(name), name);
     const lower = [...byName.keys()].map((name) => name.toLowerCase());
 
-    const workbookXml = (await readText(zip, byName, "xl/workbook.xml")) ?? "";
+    const workbookText = await readText(zip, byName, "xl/workbook.xml");
+    const workbookXml = workbookText ?? "";
     const relsXml = (await readText(zip, byName, "xl/_rels/workbook.xml.rels")) ?? "";
     const targets = new Map<string, string>();
     for (const [, attributes] of relsXml.matchAll(RELATIONSHIP_ELEMENT)) {
@@ -98,6 +101,7 @@ export async function openPackage(bytes: Uint8Array): Promise<PackageIndex | und
     return {
       zip,
       worksheetParts: parts,
+      hasWorkbookPart: workbookText !== undefined,
       vba: lower.includes("xl/vbaproject.bin"),
       pivot: lower.some((name) => name.startsWith("xl/pivottables/")),
     };

@@ -8,6 +8,8 @@ interface Props {
   readonly view: WorkbookView;
   readonly busy: boolean;
   readonly canAudit: boolean;
+  /** Why Start audit is disabled, shown next to it; `undefined` when it is enabled. */
+  readonly auditBlocked: string | undefined;
   readonly running: boolean;
   readonly cancelling: boolean;
   readonly progress: FuzzProgress | undefined;
@@ -38,6 +40,7 @@ export default function Toolbar(props: Props) {
           type="button"
           onClick={props.onUpload}
           disabled={props.busy}
+          title={props.busy ? "Wait for the current task to finish" : undefined}
           className="nb-btn inline-flex h-9 shrink-0 items-center gap-1.5 bg-paper px-3 text-xs hover:bg-lime"
         >
           <Upload size={14} aria-hidden />
@@ -54,7 +57,7 @@ export default function Toolbar(props: Props) {
         </div>
         {props.running ? (
           <div className="flex items-center gap-2">
-            <span className="nb-btn inline-flex h-11 items-center gap-2 bg-lime px-5 text-sm tabular-nums" role="status">
+            <span className="nb-btn inline-flex h-11 items-center gap-2 bg-lime px-5 text-sm tabular-nums">
               Auditing {progress === undefined ? "" : `${Math.min(progress.rulesDone + 1, progress.ruleCount)}/${progress.ruleCount}`}
             </span>
             <button
@@ -68,15 +71,24 @@ export default function Toolbar(props: Props) {
             </button>
           </div>
         ) : (
-          <button
-            type="button"
-            onClick={props.onAudit}
-            disabled={!props.canAudit}
-            className="nb-btn inline-flex h-11 items-center gap-2 bg-lime px-5 text-sm"
-          >
-            <Play size={16} aria-hidden />
-            Start audit
-          </button>
+          <div className="flex items-center gap-2">
+            {props.auditBlocked !== undefined ? (
+              <span id="audit-blocked" className="max-w-[16rem] text-right text-xs leading-tight font-semibold text-pencil">
+                {props.auditBlocked}
+              </span>
+            ) : null}
+            <button
+              type="button"
+              onClick={props.onAudit}
+              disabled={!props.canAudit}
+              title={props.auditBlocked}
+              aria-describedby={props.auditBlocked !== undefined ? "audit-blocked" : undefined}
+              className="nb-btn inline-flex h-11 shrink-0 items-center gap-2 bg-lime px-5 text-sm"
+            >
+              <Play size={16} aria-hidden />
+              Start audit
+            </button>
+          </div>
         )}
       </div>
     </header>

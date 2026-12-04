@@ -285,7 +285,7 @@ describe("Trust_Ledger reasons", () => {
     expect(result.model.warnings.filter((w) => w.code === "UNSUPPORTED_FUNCTION")).toEqual([]);
   });
 
-  it("names a transitive Unsupported precedent, including one reached through a defined name", async () => {
+  it("labels cells fed by an Unsupported cell Unsupported, naming it, including through a defined name", async () => {
     const result = await loadBuilt(
       {
         S: [
@@ -299,11 +299,14 @@ describe("Trust_Ledger reasons", () => {
       },
       [{ name: "Feed", range: "S!$B$1" }],
     );
+    // Never plain Verified: the INDIRECT cell's value is Excel's cache, so these cells cannot be checked.
     for (const key of ["S!C1", "S!D1", "S!E1"]) {
       const e = entry(result, key);
-      expect(e.label, key).toBe("Verified");
+      expect(e.label, key).toBe("Unsupported");
+      expect(e.dependsOnUnsupported, key).toEqual(["S!B1"]);
       expect(e.reason, key).toContain("Unsupported cell S!B1");
     }
+    expect(entry(result, "S!F1").label).toBe("Verified");
     expect(entry(result, "S!F1").reason).not.toContain("Unsupported");
   });
 
@@ -324,7 +327,7 @@ describe("Trust_Ledger reasons", () => {
     expect(a2.label).toBe("Unsupported");
     expect(a2.excelValue).toBeUndefined();
     expect(result.hf.getCellValue({ sheet: 0, row: 1, col: 0 })).toBeNull();
-    expect(entry(result, "S!A3").label).toBe("Verified");
+    expect(entry(result, "S!A3")).toMatchObject({ label: "Unsupported", dependsOnUnsupported: ["S!A2"] });
   });
 });
 

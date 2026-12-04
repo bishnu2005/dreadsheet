@@ -11,8 +11,10 @@
  * and column offsets, so it works for cells that are not mounted. The target
  * cell is marked in red ink (`ds-target`).
  */
+import { Check, TriangleAlert } from "lucide-react";
 import { type CSSProperties, type KeyboardEvent, memo, type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CellKey, TrustLabel, WorkbookCell, WorkbookSheet } from "@/core/contracts";
+import type { CellDisplayState } from "./audit-state";
 import { columnIndex, columnLetters, formatScalar, isCellError } from "./format";
 import type { Highlight, WorkbookView } from "./types";
 
@@ -109,13 +111,28 @@ function buildBase(sheet: WorkbookSheet, view: WorkbookView): Map<string, BaseCe
   return base;
 }
 
+const STATE_TITLE: Readonly<Record<Exclude<CellDisplayState, "real">, string>> = {
+  whatIf: "Test value",
+  chain: "Under the test values",
+  broken: "Breaks under the test values",
+  fixed: "Fixed: under the test values the fixed formula gives",
+};
+
 /** Hover text, built only for mounted cells. */
-function titleOf(view: WorkbookView, key: CellKey, cell: WorkbookCell | undefined): string {
+function titleOf(
+  view: WorkbookView,
+  key: CellKey,
+  cell: WorkbookCell | undefined,
+  state: CellDisplayState | undefined,
+  shown: string | undefined,
+  real: string | undefined,
+): string {
   const parts: string[] = [key];
+  if (state !== undefined && state !== "real" && shown !== undefined) parts.push(`${STATE_TITLE[state]}: ${shown} (your value: ${real ?? ""})`);
   if (cell?.formula !== undefined) parts.push(`=${cell.formula}`);
   const entry = view.trust.get(key);
-  if (entry !== undefined) parts.push(`${entry.label}: ${entry.reason}`);
-  if (view.inputByKey.has(key)) parts.push("Fuzz input");
+  if (entry !== undefined && (state === undefined || state === "real")) parts.push(`${entry.label}: ${entry.reason}`);
+  if (view.inputByKey.has(key)) parts.push("Input: DreadSheet varies this number in tests");
   return parts.join("\n");
 }
 
@@ -184,25 +201,32 @@ interface CellProps {
   readonly chainStep: number;
   readonly muted: boolean;
   readonly overlay: string | undefined;
+  readonly state: CellDisplayState | undefined;
   readonly flicker: number;
   readonly rowSpan: number;
   readonly colSpan: number;
 }
 
 const GridCell = memo(function GridCell(props: CellProps) {
-  const { base, chainStep, overlay } = props;
+  const { base, chainStep, overlay, state } = props;
   const inChain = chainStep >= 0;
   const classes = ["relative h-6 overflow-hidden border border-grid px-1.5 text-[13px] leading-6 whitespace-nowrap text-ellipsis"];
-  if (base?.numeric === true || (overlay !== undefined && /^-?[\d.,$%€£ ]+$/.test(overlay))) classes.push("text-right tabular-nums");
+  if (base?.numeric === true || (overlay !== undefined && /^-?[\d.,$%€£() ]+$/.test(overlay))) classes.push("text-right tabular-nums");
   if (base?.label === "Unsupported") classes.push("ds-hatch-unsupported");
   else if (base?.label === "Divergent") classes.push("ds-hatch-divergent");
   if (base?.input === true) classes.push("ds-input");
-  if (inChain) classes.push(props.muted ? "ds-chain-muted" : "ds-bleed");
+  if (state === "whatIf") classes.push("ds-whatif");
+  else if (state === "chain") classes.push("ds-chain");
+  else if (state === "broken") classes.push("ds-broken", "ds-bleed");
+  else if (state === "fixed") classes.push("ds-fixed");
+  // Structural-scan findings mark their cells in red ink; a muted (intentional) finding in pencil.
+  else if (inChain) classes.push(props.muted ? "ds-chain-muted" : "ds-bleed");
   else if (props.flicker >= 0) classes.push("ds-flicker");
   if (base?.noOracleValue === true) classes.push("italic text-pencil");
   if (base?.error === true && !inChain) classes.push("font-semibold");
   if (props.selected) classes.push("ds-selected");
-  if (props.target) classes.push("ds-target");
+  // The red jump marker would make a test value or a fixed cell look broken; those keep their own style.
+  if (props.target && state !== "whatIf" && state !== "chain" && state !== "fixed") classes.push("ds-target");
   const style: CSSProperties | undefined = inChain
     ? ({ "--ds-chain-step": chainStep } as CSSProperties)
     : props.flicker >= 0
@@ -218,11 +242,15 @@ const GridCell = memo(function GridCell(props: CellProps) {
       className={classes.join(" ")}
       style={style}
     >
-      {base?.input === true ? (
+      {base?.input === true && state !== "whatIf" ? (
         <span className="ds-condensed pointer-events-none absolute top-0 left-0.5 text-[8px] leading-none text-pencil" aria-hidden>
           IN
         </span>
       ) : null}
+      {state === "whatIf" ? <span className="ds-state-tag text-pencil">what-if</span> : null}
+      {state === "fixed" ? <span className="ds-state-tag">fixed</span> : null}
+      {state === "broken" ? <TriangleAlert size={11} className="mr-1 inline-block align-[-1px]" aria-label="Breaks" /> : null}
+      {state === "fixed" ? <Check size={11} className="mr-1 inline-block align-[-1px]" aria-label="Fixed" /> : null}
       {overlay ?? base?.text ?? ""}
     </td>
   );
@@ -502,17 +530,20 @@ export default function LedgerGrid({ sheet, view, selected, onSelect, highlight,
                 }
                 const key: CellKey = `${sheet.name}!${address}`;
                 const cell = base.get(address);
+                const state = highlight.states.get(key);
+                const overlay = highlight.overlay.get(key);
                 return (
                   <GridCell
                     key={col}
                     cellKey={key}
                     base={cell}
-                    title={titleOf(view, key, cellsByAddress.get(address))}
+                    title={titleOf(view, key, cellsByAddress.get(address), state, overlay, cell?.text)}
                     selected={key === selected}
                     target={key === target}
                     chainStep={highlight.chain.get(key) ?? -1}
                     muted={highlight.muted}
-                    overlay={highlight.overlay.get(key)}
+                    overlay={overlay}
+                    state={state}
                     flicker={fuzzing && cell?.input === true ? (inputOrder.get(address) ?? 0) : -1}
                     rowSpan={rowSpan}
                     colSpan={colSpan}

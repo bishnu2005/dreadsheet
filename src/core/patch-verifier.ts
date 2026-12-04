@@ -78,8 +78,7 @@ import {
   replayRule,
   runFuzzJob,
 } from "./fuzz-engine";
-import { buildParityInstance, cellKey, type HfInstance, toScalar } from "./hf-parity";
-import { type PreflightFinding, scanFormula } from "./preflight-scanner";
+import { buildEvaluatedInstance, cannotEvaluate, cellKey, engineFormula, type HfInstance, toScalar } from "./hf-parity";
 import { scalarEqual } from "./scalar";
 import { buildLedger } from "./trust-ledger";
 
@@ -193,18 +192,6 @@ function hfAddress(hf: HfInstance, cell: WorkbookCell): SimpleCellAddress | unde
 }
 
 /** Preflight findings for every formula cell, as `loadWorkbook` computes them. */
-function findingsOf(model: WorkbookModel): Map<CellKey, PreflightFinding> {
-  const findings = new Map<CellKey, PreflightFinding>();
-  for (const sheet of model.sheets) {
-    for (const cell of sheet.cells) {
-      if (cell.formula === undefined || cell.readError !== undefined) continue;
-      const finding = scanFormula(cell.formula);
-      if (finding !== null) findings.set(cellKey(cell), finding);
-    }
-  }
-  return findings;
-}
-
 interface Rebuilt {
   readonly model: WorkbookModel;
   readonly hf: HfInstance;
@@ -213,8 +200,8 @@ interface Rebuilt {
 
 /** A private HF_Instance and Trust_Ledger for `model`, built the way `loadWorkbook` builds them. */
 function rebuild(model: WorkbookModel): Rebuilt {
-  const findings = findingsOf(model);
-  const hf = buildParityInstance(model, { cachedOnly: new Set(findings.keys()) });
+  // The same cells load Excel's cache as in `loadWorkbook`, so both sides of a comparison agree with the ledger.
+  const { hf, findings } = buildEvaluatedInstance(model);
   return { model, hf, ledger: buildLedger(model, hf, findings) };
 }
 
@@ -500,7 +487,7 @@ class Scratch {
   evaluate(text: string, sheet: number): CellScalar | undefined {
     let raw: CellValue | CellValue[][];
     try {
-      raw = this.hf.calculateFormula(`=${text}`, sheet);
+      raw = this.hf.calculateFormula(`=${engineFormula(text)}`, sheet);
     } catch {
       return undefined;
     }
@@ -810,10 +797,10 @@ class PatchPlan {
 /** Requirement 13.11: HyperFormula parses `afterFormula` and it does not evaluate to `#NAME?`. */
 function acceptedByEngine(scratch: Scratch, formula: string, sheet: number): boolean {
   scratch.use(undefined);
-  if (!scratch.hf.validateFormula(`=${formula}`)) return false;
+  if (!scratch.hf.validateFormula(`=${engineFormula(formula)}`)) return false;
   let raw: CellValue | CellValue[][];
   try {
-    raw = scratch.hf.calculateFormula(`=${formula}`, sheet);
+    raw = scratch.hf.calculateFormula(`=${engineFormula(formula)}`, sheet);
   } catch {
     return false;
   }
@@ -901,7 +888,7 @@ export function synthesizePatch(
   let hf: HfInstance;
   const ownInstance = options.hf === undefined;
   try {
-    hf = options.hf ?? buildParityInstance(model, { cachedOnly: new Set(findingsOf(model).keys()) });
+    hf = options.hf ?? buildEvaluatedInstance(model).hf;
   } catch (error) {
     return cannot(`HyperFormula could not rebuild the workbook: ${errorText(error)}`);
   }
@@ -981,10 +968,10 @@ function patchTarget(model: WorkbookModel, patch: PatchProposal): { cell: Workbo
   if (typeof after !== "string" || after.trim() === "" || after.trimStart().startsWith("=")) {
     return invalid(`Patch ${patchId} needs an afterFormula without a leading "=".`, key);
   }
-  if (scanFormula(cell.formula) !== null) {
+  if (cannotEvaluate(cell.formula)) {
     return invalid(`Patch ${patchId} targets ${key}, which is Unsupported and never evaluated.`, key);
   }
-  if (scanFormula(after) !== null) {
+  if (cannotEvaluate(after)) {
     return invalid(`Patch ${patchId} uses a construct DreadSheet does not evaluate: ${after}.`, key);
   }
   return { cell };
@@ -1288,7 +1275,7 @@ export async function verifyPatch(
       return verifyError(patch.patchId, "ENGINE_FAILED", `HyperFormula could not rebuild the workbook: ${errorText(error)}`);
     }
     const [original, patched] = built;
-    if (!patched.hf.validateFormula(`=${patch.afterFormula}`)) {
+    if (!patched.hf.validateFormula(`=${engineFormula(patch.afterFormula)}`)) {
       const key = cellKey(target.cell);
       return verifyError(patch.patchId, "INVALID_PATCH", `HyperFormula cannot parse ${patch.afterFormula} for ${key}.`, key);
     }

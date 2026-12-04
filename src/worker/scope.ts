@@ -104,8 +104,12 @@ export function scopeModel(
 export function scopeWorkbook(full: Workbook, graph: WorkbookGraph, keys: Iterable<CellKey>, scopable: boolean): ScopedWorkbook {
   const scoped = scopeModel(full, graph, keys, scopable);
   if (!scoped.partial) return { ...scoped, hf: full.hf, release: () => undefined };
+  // Only the root Unsupported cells load Excel's cache, as in `loadWorkbook`; cells that are Unsupported
+  // because they read one (`dependsOnUnsupported`) keep their formulas.
   const cachedOnly = new Set<CellKey>(
-    scoped.ledger.filter((entry) => entry.label === "Unsupported").map((entry) => keyOf(entry.ref.sheet, entry.ref.address)),
+    scoped.ledger
+      .filter((entry) => entry.label === "Unsupported" && entry.dependsOnUnsupported === undefined)
+      .map((entry) => keyOf(entry.ref.sheet, entry.ref.address)),
   );
   const hf = buildParityInstance(scoped.model, { cachedOnly });
   return { ...scoped, hf, release: () => hf.destroy() };

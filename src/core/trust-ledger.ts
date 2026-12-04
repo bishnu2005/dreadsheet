@@ -12,8 +12,8 @@
  */
 import type { SimpleCellAddress, SimpleCellRange } from "hyperformula";
 import type { CellKey, CellScalar, CellTrustEntry, WorkbookCell, WorkbookModel } from "./contracts";
-import { cellKey, type HfInstance, toScalar } from "./hf-parity";
-import { describeFinding, type PreflightFinding } from "./preflight-scanner";
+import { cellKey, engineFormula, engineHasFunction, type HfInstance, toScalar } from "./hf-parity";
+import { calledFunctions, constructFunctionName, describeFinding, type PreflightFinding } from "./preflight-scanner";
 import { scalarEqual } from "./scalar";
 import { SheetGrid } from "./workbook-grid";
 import { foldDepthFirst } from "./workbook-walk";
@@ -47,17 +47,52 @@ function joinList(items: readonly string[]): string {
 function unsupportedReason(finding: PreflightFinding): string {
   const parts = describeFinding(finding);
   const verb = parts.length === 1 ? "is" : "are";
-  return `DreadSheet does not evaluate this cell because ${joinList(parts)} ${verb} not supported.`;
+  const sentences = [`DreadSheet does not evaluate this cell because ${joinList(parts)} ${verb} not supported.`];
+  const namesOf = (kind: "engineFunc" | "addInFunc" | "unknownName"): string[] => [
+    ...new Set(
+      finding.constructs
+        .filter((construct) => construct.kind === kind)
+        .map((construct) => constructFunctionName(construct) ?? construct.text),
+    ),
+  ];
+  const engine = namesOf("engineFunc");
+  if (engine.length > 0) {
+    sentences.push(`${joinList(engine)} ${engine.length === 1 ? "is an Excel function" : "are Excel functions"} that DreadSheet's formula engine does not have.`);
+  }
+  const addIn = namesOf("addInFunc");
+  if (addIn.length > 0) {
+    sentences.push(`${joinList(addIn)} ${addIn.length === 1 ? "comes" : "come"} from an add-in or a macro, which DreadSheet never runs.`);
+  }
+  const names = namesOf("unknownName");
+  if (names.length > 0) {
+    sentences.push(`Excel knew ${joinList(names)}, but the file does not define ${names.length === 1 ? "it" : "them"} in a form DreadSheet can read.`);
+  }
+  return sentences.join(" ");
 }
 
-function withPrecedents(sentence: string, precedents: readonly CellKey[]): string {
-  if (precedents.length === 0) return sentence;
+/** Reason of a cell that is Unsupported only because it reads cells that are never evaluated. */
+function dependsReason(precedents: readonly CellKey[]): string {
   const named = precedents.slice(0, MAX_NAMED_PRECEDENTS);
   const extra = precedents.length - named.length;
   const list = joinList(extra > 0 ? [...named, `${extra} more`] : named);
   const noun = precedents.length === 1 ? "cell" : "cells";
-  const base = sentence.endsWith(".") ? sentence.slice(0, -1) : sentence;
-  return `${base}; it depends on Unsupported ${noun} ${list}, whose values come from Excel's cache.`;
+  const whose = precedents.length === 1 ? "whose value comes" : "whose values come";
+  return (
+    `DreadSheet cannot check this cell: it depends on Unsupported ${noun} ${list}, ${whose} from Excel's cache, ` +
+    "so a test could never change it."
+  );
+}
+
+/** Names HyperFormula did not recognize when it returned `#NAME?` (functions first, then defined names). */
+function unrecognized(formula: string, hf: HfInstance, definedNames: ReadonlySet<string>): string[] {
+  const functions = calledFunctions(formula).filter((name) => !engineHasFunction(name));
+  let names: string[] = [];
+  try {
+    names = hf.getNamedExpressionsFromFormula(`=${engineFormula(formula)}`).filter((name) => !definedNames.has(name.toLowerCase()));
+  } catch {
+    // Unparsable text has no names to report.
+  }
+  return [...new Set([...functions, ...names])];
 }
 
 /**
@@ -113,7 +148,7 @@ class PrecedentIndex {
     if (this.namedRanges.size === 0) return [];
     let names: string[];
     try {
-      names = this.hf.getNamedExpressionsFromFormula(`=${formula}`);
+      names = this.hf.getNamedExpressionsFromFormula(`=${engineFormula(formula)}`);
     } catch {
       return [];
     }
@@ -189,6 +224,7 @@ export function buildLedger(
     );
   };
 
+  const definedNames = new Set(["true", "false", ...model.namedRanges.map((named) => named.name.toLowerCase())]);
   const entries: CellTrustEntry[] = [];
   for (const sheet of model.sheets) {
     for (const cell of sheet.cells) {
@@ -211,10 +247,25 @@ export function buildLedger(
         continue;
       }
 
+      // A cell fed by a cell that is never evaluated cannot be checked either: it is Unsupported too,
+      // naming the root cells, so it is never presented as plain Verified.
+      const precedents = upstream(key);
+      if (precedents.length > 0) {
+        entries.push({
+          ref: cell.ref,
+          label: "Unsupported",
+          formula: cell.formula,
+          excelValue: cell.cached,
+          engineValue: undefined,
+          dependsOnUnsupported: precedents,
+          reason: dependsReason(precedents),
+        });
+        continue;
+      }
+
       const address = index.address(cell);
       // `address` is always defined: buildParityInstance adds one HF sheet per model sheet.
       const engineValue: CellScalar = address === undefined ? null : toScalar(hf.getCellValue(address));
-      const precedents = upstream(key);
       const excelValue = cell.cached;
       const absDelta =
         typeof excelValue === "number" && typeof engineValue === "number"
@@ -229,20 +280,25 @@ export function buildLedger(
           formula: cell.formula,
           excelValue: undefined,
           engineValue,
-          reason: withPrecedents(
-            "The file stores no cached Excel value to compare with the HyperFormula result.",
-            precedents,
-          ),
+          reason: "The file stores no cached Excel value to compare with the HyperFormula result.",
         });
         continue;
       }
 
       const equal = scalarEqual(excelValue, engineValue);
-      const sentence = !equal
+      let sentence = !equal
         ? `HyperFormula returns ${formatScalar(engineValue)} but Excel cached ${formatScalar(excelValue)}.`
         : absDelta !== undefined && absDelta > 0
           ? `HyperFormula matches Excel's cached value within numeric tolerance (difference ${absDelta}).`
           : "HyperFormula matches Excel's cached value.";
+      if (!equal && typeof engineValue === "object" && engineValue?.code === "#NAME?") {
+        const unknown = unrecognized(cell.formula, hf, definedNames);
+        if (unknown.length > 0) {
+          sentence =
+            `HyperFormula returns #NAME? because it does not recognize ${joinList(unknown)}, but Excel cached ${formatScalar(excelValue)}. ` +
+            "If the name comes from an add-in, DreadSheet cannot evaluate it.";
+        }
+      }
       entries.push({
         ref: cell.ref,
         label: equal ? "Verified" : "Divergent",
@@ -250,7 +306,7 @@ export function buildLedger(
         excelValue,
         engineValue,
         ...numeric,
-        reason: withPrecedents(sentence, precedents),
+        reason: sentence,
       });
     }
   }

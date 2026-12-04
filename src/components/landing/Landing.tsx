@@ -1,8 +1,8 @@
 "use client";
 
 import { ArrowRight, ShieldCheck, TriangleAlert, Upload } from "lucide-react";
-import { type MouseEvent, useRef, useState } from "react";
-import { CAPABILITIES } from "../capabilities";
+import { Fragment, type MouseEvent, useRef, useState } from "react";
+import { CAPABILITIES, LANDING_STEPS } from "../capabilities";
 import type { InspectorTab } from "../types";
 import CapabilityButton from "./CapabilityButton";
 import {
@@ -83,10 +83,6 @@ export default function Landing(props: Props) {
     <div className="flex h-screen min-h-0 flex-col bg-paper">
       <header className="flex h-12 shrink-0 items-center gap-3 border-b-2 border-ink px-4">
         <span className="ds-display text-xl">DreadSheet</span>
-        <span className="ml-auto inline-flex items-center gap-1.5 border-2 border-ink bg-lime px-2 py-0.5 text-xs font-bold uppercase">
-          <ShieldCheck size={14} aria-hidden />
-          Local only · No network
-        </span>
       </header>
 
       <div className="flex h-9 shrink-0 items-stretch border-b-2 border-ink text-sm" aria-hidden>
@@ -167,23 +163,26 @@ export default function Landing(props: Props) {
             <HowItWorks />
           </section>
 
-          <nav aria-label="Checks" className="pointer-events-auto flex flex-wrap justify-center gap-6">
-            {CAPABILITIES.map((capability, i) => (
-              <CapabilityButton
-                key={capability.tab}
-                capability={capability}
-                active={active?.tab === capability.tab}
-                range={active?.tab === capability.tab ? active.range : undefined}
-                align={i < CAPABILITIES.length / 2 ? "left" : "right"}
-                disabled={busy}
-                sampleName={props.defaultSample}
-                onEnter={(element) => enterCapability(capability.tab, element)}
-                onLeave={() => setActive((prev) => (prev?.tab === capability.tab ? undefined : prev))}
-                onOpen={() => props.onUpload(capability.tab)}
-                onSample={() => {
-                  if (props.defaultSample !== undefined) props.onSample(props.defaultSample, capability.tab);
-                }}
-              />
+          {/* Three steps in order. Patch & Export comes after a stress test, inside the workspace. */}
+          <nav aria-label="How an audit runs" className="pointer-events-auto flex flex-wrap items-center justify-center gap-3">
+            {LANDING_STEPS.map((capability, i) => (
+              <Fragment key={capability.tab}>
+                {i > 0 ? <ArrowRight size={20} className="shrink-0 text-ink" aria-hidden /> : null}
+                <CapabilityButton
+                  capability={capability}
+                  active={active?.tab === capability.tab}
+                  range={active?.tab === capability.tab ? active.range : undefined}
+                  align={i < LANDING_STEPS.length / 2 ? "left" : "right"}
+                  disabled={busy}
+                  sampleName={props.defaultSample}
+                  onEnter={(element) => enterCapability(capability.tab, element)}
+                  onLeave={() => setActive((prev) => (prev?.tab === capability.tab ? undefined : prev))}
+                  onOpen={() => props.onUpload(capability.tab)}
+                  onSample={() => {
+                    if (props.defaultSample !== undefined) props.onSample(props.defaultSample, capability.tab);
+                  }}
+                />
+              </Fragment>
             ))}
           </nav>
         </div>
@@ -194,6 +193,15 @@ export default function Landing(props: Props) {
           </div>
         ) : null}
       </div>
+
+      {/* The same status strip as the workspace. */}
+      <footer className="flex h-9 shrink-0 items-stretch border-t-2 border-ink text-xs">
+        <span className="flex items-center gap-1.5 border-r-2 border-ink bg-lime px-3 font-bold uppercase">
+          <ShieldCheck size={14} aria-hidden />
+          Local only · No network
+        </span>
+        <span className="flex min-w-0 items-center px-3 text-pencil">Your workbook is read in this browser tab and never uploaded.</span>
+      </footer>
     </div>
   );
 }

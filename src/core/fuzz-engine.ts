@@ -41,6 +41,7 @@ import {
   type FuzzInput,
   type FuzzJobConfig,
   type FuzzJobSummary,
+  type MonotonicPair,
   type ShrinkStep,
   type TrustLabel,
   type WorkbookCell,
@@ -148,6 +149,8 @@ class WorkbookIndex {
   private readonly sheetById = new Map<number, { readonly name: string; readonly position: number }>();
   private readonly rangeByLowerName = new Map<string, string>();
   private readonly labels = new Map<CellKey, TrustLabel>();
+  /** Unsupported cells that are never evaluated themselves (not only fed by one). */
+  private readonly unsupportedRoots = new Set<CellKey>();
   private readonly directCache = new Map<CellKey, readonly CellAt[]>();
 
   constructor(
@@ -175,12 +178,20 @@ class WorkbookIndex {
       const lower = named.name.toLowerCase();
       if (!this.rangeByLowerName.has(lower)) this.rangeByLowerName.set(lower, named.range);
     }
-    for (const entry of ledger) this.labels.set(`${entry.ref.sheet}!${entry.ref.address}`, entry.label);
+    for (const entry of ledger) {
+      const key: CellKey = `${entry.ref.sheet}!${entry.ref.address}`;
+      this.labels.set(key, entry.label);
+      if (entry.label === "Unsupported" && entry.dependsOnUnsupported === undefined) this.unsupportedRoots.add(key);
+    }
   }
 
   /** The model cell stored at `key`, or `undefined` for an empty cell. */
   cell(key: CellKey): WorkbookCell | undefined {
     return this.cells.get(key);
+  }
+
+  isUnsupportedRoot(key: CellKey): boolean {
+    return this.unsupportedRoots.has(key);
   }
 
   label(key: CellKey): TrustLabel | undefined {
@@ -563,7 +574,9 @@ function prepareRule(index: WorkbookIndex, inputs: readonly PreparedInput[], ast
     .filter((cell) => index.label(cell.key) === "Unsupported")
     .sort(byWorkbookOrder);
   if (unsupported.length > 0) {
-    const cell = unsupported.find((candidate) => candidate.key === subject.key) ?? unsupported[0];
+    // Name a cell that is never evaluated itself, not one that is Unsupported only because it reads one.
+    const roots = unsupported.filter((candidate) => index.isUnsupportedRoot(candidate.key));
+    const cell = roots.find((candidate) => candidate.key === subject.key) ?? roots[0] ?? unsupported[0];
     const why =
       cell.key === subject.key
         ? `its subject ${subject.key} is labeled Unsupported`
@@ -628,9 +641,12 @@ interface RunCase {
   readonly second?: FuzzAssignment;
 }
 
-/** Thrown inside the property so `errorInstance` carries the rule's description. */
+/** Thrown inside the property so `errorInstance` carries the rule's description (and, for `monotonic`, both points). */
 class RuleViolation extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly pair?: MonotonicPair,
+  ) {
     super(message);
     this.name = "RuleViolation";
   }
@@ -753,10 +769,19 @@ function runCase(hf: HfInstance, inputs: readonly PreparedInput[], rule: Prepare
   const after = valueOf(hf, assertion.subject);
   if (nonDecreasing(before, after)) return;
   const key = assertion.input.cell.key;
-  const subject = assertion.subject.kind === "cell" ? assertion.subject.cell.key : "The subject";
+  const subjectKey = assertion.subject.kind === "cell" ? assertion.subject.cell.key : undefined;
+  const subject = subjectKey ?? "The subject";
   throw new RuleViolation(
     `${rule.description} ${subject} went from ${formatScalar(before)} to ${formatScalar(after)} ` +
       `when ${key} went from ${sample.first[key]} to ${sample.second[key]}.`,
+    {
+      input: key,
+      inputBefore: sample.first[key],
+      inputAfter: sample.second[key],
+      ...(subjectKey === undefined ? {} : { subject: subjectKey }),
+      subjectBefore: before,
+      subjectAfter: after,
+    },
   );
 }
 
@@ -860,6 +885,10 @@ function failureReport(
     shrinkTrace,
     precedents: rule.precedents.map((cell) => cell.key),
     errorMessage: messageOf(details.errorInstance, rule.description),
+    // The error of the final (shrunk) counterexample run, so the pair matches `counterexample`.
+    ...(details.errorInstance instanceof RuleViolation && details.errorInstance.pair !== undefined
+      ? { monotonicPair: details.errorInstance.pair }
+      : {}),
   };
 }
 

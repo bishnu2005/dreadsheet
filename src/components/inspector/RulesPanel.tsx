@@ -42,7 +42,7 @@ function Status({ outcome, onOpen }: { readonly outcome: RuleOutcome | undefined
       );
     case "interrupted":
       return (
-        <span className={`${base} border-dashed`} title={`Stopped by the time limit after ${formatCount(outcome.runsCompleted)} runs`}>
+        <span className={`${base} border-dashed`} title={`Stopped by the time limit after ${formatCount(outcome.runsCompleted)} tests`}>
           Timed out
         </span>
       );
@@ -54,6 +54,14 @@ function Status({ outcome, onOpen }: { readonly outcome: RuleOutcome | undefined
         </span>
       );
   }
+}
+
+/** Why a rule did not finish, shown under it rather than only in a tooltip. */
+function reasonOf(outcome: RuleOutcome | undefined): string | undefined {
+  if (outcome === undefined) return undefined;
+  if (outcome.kind === "interrupted") return `Timed out after ${formatCount(outcome.runsCompleted)} tests (2.5 s per rule). Not a pass.`;
+  if (outcome.kind === "rejected" || outcome.kind === "skipped") return outcome.message;
+  return undefined;
 }
 
 export default function RulesPanel(props: Props) {
@@ -101,6 +109,7 @@ export default function RulesPanel(props: Props) {
                     <p className="text-[11px] text-pencil tabular-nums">
                       {row.spec.id} · {row.spec.origin === "inferred" ? "suggested" : "yours"}
                     </p>
+                    {reasonOf(outcome) !== undefined ? <p className="mt-0.5 text-[11px] leading-snug text-ink">{reasonOf(outcome)}</p> : null}
                   </div>
                   <Status outcome={outcome} onOpen={() => props.onFocusFailure(row.spec.id)} />
                   {row.spec.origin === "analyst" ? (
@@ -330,7 +339,11 @@ function RuleBuilder({
           <Plus size={14} aria-hidden />
           Add rule
         </button>
-        {problem !== undefined ? <span className="text-xs text-pencil">{problem}</span> : null}
+        {problem !== undefined ? (
+          <span className="text-xs text-pencil">{problem}</span>
+        ) : busy ? (
+          <span className="text-xs text-pencil">Wait for the current task to finish.</span>
+        ) : null}
       </div>
       {message !== undefined ? (
         <p role="alert" className="text-xs font-bold">

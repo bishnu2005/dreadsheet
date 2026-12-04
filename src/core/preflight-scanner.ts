@@ -15,7 +15,11 @@
 import { UNSUPPORTED_FUNCTIONS } from "./contracts";
 
 export interface UnsupportedConstruct {
-  readonly kind: "func" | "ref3d" | "tableRef" | "externalRef";
+  /**
+   * `engineFunc`, `addInFunc`, and `unknownName` come from the engine checks
+   * (`engineGapConstructs`, and the adapter's `#NAME?` check), never from `scanFormula`.
+   */
+  readonly kind: "func" | "ref3d" | "tableRef" | "externalRef" | "engineFunc" | "addInFunc" | "unknownName";
   /** Exact source text from the formula, quoted in the ledger reason. */
   readonly text: string;
 }
@@ -33,8 +37,11 @@ export interface PreflightFinding {
 
 const UNSUPPORTED_SET: ReadonlySet<string> = new Set<string>(UNSUPPORTED_FUNCTIONS);
 
-/** Prefixes Excel writes before newer function names in the file format. */
-const FUTURE_FUNCTION_PREFIX = /^_(?:xlfn|xlws)\./i;
+/** Prefixes Excel writes before newer function names in the file format, alone or stacked (`_xlfn._xlws.SORT`). */
+const FUTURE_FUNCTION_PREFIX = /^(?:_(?:xlfn|xlws)\.)+/i;
+
+/** Prefixes of functions that run outside the workbook: user-defined (`_xludf.`) and XLL add-in (`_xll.`) functions. */
+const ADD_IN_PREFIX = /^_(?:xludf|xll)\./i;
 
 /** Identifier-like tokens (function names, defined names, cell refs). */
 const TOKEN = /[A-Za-z0-9_.\\]+/g;
@@ -226,7 +233,12 @@ function find3dRefs(formula: string, allMasked: string, spans: readonly Span[]):
 export function describeConstruct(construct: UnsupportedConstruct): string {
   switch (construct.kind) {
     case "func":
+    case "engineFunc":
       return `function ${construct.text.replace(FUTURE_FUNCTION_PREFIX, "").toUpperCase()}`;
+    case "addInFunc":
+      return `add-in function ${construct.text.replace(ADD_IN_PREFIX, "").toUpperCase()}`;
+    case "unknownName":
+      return `defined name ${construct.text}`;
     case "ref3d":
       return `3D reference "${construct.text}"`;
     case "tableRef":
@@ -258,6 +270,62 @@ export function calledFunctions(formula: string): readonly string[] {
     if (!names.includes(name)) names.push(name);
   }
   return names;
+}
+
+/**
+ * Calls the evaluating engine cannot run, in source order, once each:
+ * - `engineFunc`: an Excel function (`isExcelFunction`) the engine does not
+ *   implement (`engineHas` is false), e.g. `_xlfn.LET` or `XMATCH`;
+ * - `addInFunc`: a user-defined or add-in function (`_xludf.` / `_xll.` prefix).
+ * Functions `scanFormula` already flags (`UNSUPPORTED_FUNCTIONS`) are left to it.
+ * A name neither Excel nor the engine knows is not reported: it is a real
+ * `#NAME?`, which the Trust_Ledger compares with Excel's cached value as is.
+ */
+export function engineGapConstructs(
+  formula: string,
+  engineHas: (name: string) => boolean,
+  isExcelFunction: (name: string) => boolean,
+): UnsupportedConstruct[] {
+  const masked = mask(formula, quotedSpans(formula));
+  const found: UnsupportedConstruct[] = [];
+  const seen = new Set<string>();
+  for (const match of masked.matchAll(TOKEN)) {
+    let after = match.index + match[0].length;
+    while (after < masked.length && /\s/.test(masked[after])) after++;
+    if (masked[after] !== "(") continue;
+    const token = formula.slice(match.index, match.index + match[0].length);
+    let construct: UnsupportedConstruct | undefined;
+    if (ADD_IN_PREFIX.test(token)) {
+      construct = { kind: "addInFunc", text: token };
+    } else {
+      const name = token.replace(FUTURE_FUNCTION_PREFIX, "").toUpperCase();
+      if (!UNSUPPORTED_SET.has(name) && isExcelFunction(name) && !engineHas(name)) construct = { kind: "engineFunc", text: token };
+    }
+    if (construct === undefined) continue;
+    const id = describeConstruct(construct);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    found.push(construct);
+  }
+  return found;
+}
+
+/** Canonical function name of a call construct: prefixes stripped, upper case. `undefined` for other kinds. */
+export function constructFunctionName(construct: UnsupportedConstruct): string | undefined {
+  if (construct.kind === "func" || construct.kind === "engineFunc") return construct.text.replace(FUTURE_FUNCTION_PREFIX, "").toUpperCase();
+  if (construct.kind === "addInFunc") return construct.text.replace(ADD_IN_PREFIX, "").toUpperCase();
+  return undefined;
+}
+
+/** `finding` with `extra` constructs appended (each new function also listed in `unsupportedFunctions`). */
+export function withConstructs(finding: PreflightFinding | null, extra: readonly UnsupportedConstruct[]): PreflightFinding | null {
+  if (extra.length === 0) return finding;
+  const unsupportedFunctions = [...(finding?.unsupportedFunctions ?? [])];
+  for (const construct of extra) {
+    const name = constructFunctionName(construct);
+    if (name !== undefined && !unsupportedFunctions.includes(name)) unsupportedFunctions.push(name);
+  }
+  return { unsupportedFunctions, constructs: [...(finding?.constructs ?? []), ...extra] };
 }
 
 /**

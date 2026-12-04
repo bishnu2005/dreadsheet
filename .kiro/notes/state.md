@@ -4,10 +4,53 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-04, scale limits, windowed grid, IRR range patches. Committed as
-`[fix-scale-patch] raise limits to 100k cells, virtualize grid, and verify IRR range patches`. No spec
-folder; the user's prompt is the spec. No new dependencies. `tests/properties/` has 0 diff lines and
-`.kiro/notes/UNLOCK_PROPERTIES` was never created (see "Property lock" below).
+2026-12-05, TDD hardening pass on branch `kiro/final-fixes`, committed as
+`[fix-tdd-master] fix P0 truthfulness, _xlfn.XLOOKUP, hostile files, and UX clarity`. Not pushed, not
+merged. The user's prompt is the spec (audits #1-#3 in `../dreadsheet-audits/repo-audits/`). No new
+dependencies. `tests/properties/` has 0 diff lines; `UNLOCK_PROPERTIES` was never created.
+
+## TDD hardening pass ([fix-tdd-master])
+
+- Process: new tests written first and run red (42 assertion failures + 3 missing modules), then fixed.
+  New: `tests/unit/{hostile-files,engine-parity,export-honesty,audit-state,format}.test.ts`. Updated unit
+  tests that pinned the old bugs: raw ExcelJS message for non-zip bytes (adapter), INDIRECT dependents
+  labeled `Verified` (preflight-ledger, 2 tests), all-number/mixed ID columns flagged (instant-scan).
+- Contracts 1.3.0 -> 1.4.0, additive: `CellTrustEntry.dependsOnUnsupported`, `FuzzFailureReport.monotonicPair`
+  (`MonotonicPair`). Protocol: `FUZZ_DONE.parityWarnings`, `PatchCandidate.family`,
+  `PATCH_VERIFIED.fixedValue`, `ExportCoverage.{alsoPassingRuleIds, familyCells, patchedFamilyCells,
+  uncoveredFamilies, parityWarnings}`.
+- Core: `workbook-signature.ts` (OLE2 / non-PK / `.xlsm` messages; pure, also used by the main thread);
+  census `hasWorkbookPart`; adapter returns plain `PARSE_FAILED` messages, `properties?.date1904`, catch-all
+  for half-built ExcelJS state. `hf-parity.ts`: `engineFormula` strips `_xlfn./_xlws./_xlpm./_xludf.`
+  outside strings before HF; `buildEvaluatedInstance` = one cached-only rule for adapter, verifier,
+  exporter (scanner constructs + Excel functions HF lacks via new `excel-functions.ts` catalog + add-in
+  calls + defined names HF reports unknown while Excel cached a normal value, one rebuild). Trust ledger:
+  dependents of Unsupported cells are `Unsupported` with `dependsOnUnsupported` (roots); `#NAME?` reasons
+  name the unrecognized function. Compiler 7.7 rejects only root Unsupported subjects; fuzz engine names
+  the root cell. `instant-scan.ts`: count/period headers never IDs; numbers flagged only with evidence
+  (padded text, `000000` format, fixed-width ZIP/SKU shorter values). `patch-family.ts`: R1C1 relative
+  form + contiguous column/row runs.
+- P3 conflict (kept P3): "any `#NAME?` vs normal cache is Unsupported" would fail P3 for `NO_SUCH_FUNCTION()`
+  (expects `Divergent`). Resolved by flagging only real Excel functions HF lacks, add-in prefixes, and
+  unknown defined names; names neither Excel nor HF knows stay `Divergent` with the name in the reason.
+- Worker: rules skip non-zero literal divisors, one rule per template (sheet + relative formula) before
+  siblings, sheets interleaved, ids in workbook order. Session: rejected outcome naming the INDIRECT/OFFSET
+  root instead of "No detected input"; parity warnings; `fixedValue`; export counts a rule only with its
+  own verified patch; names `.verified` / `.patched` (parity only) / `.partially-patched` (family or rule).
+- UI: `audit-state.ts` pure helpers (auditVerdict, patchCoverage, cellDisplayState, staleness,
+  narrateState, replayStepMs, auditBlockedReason, prominentNotices). No tab/sheet/scroll change on audit
+  start or end; narrator in the status bar is the single `role="status"` with one action button; 4 grid
+  states (`ds-whatif`, `ds-chain`, `ds-broken`, `ds-fixed`, new `cool` token) + legend + "Show original
+  values"; formula bar "Test value: X (your value: Y)" hides trust badge; Verify all; stale results block
+  download; disabled buttons say why; drop during audit warns; replay capped at 2.5 s; percent fix;
+  Technical details collapsibles; landing badge moved to a bottom strip, 3-step strip (04 removed).
+- Node check (temp script in /tmp, deleted) on the audit workbooks: s7d zips -> typed messages; s1b, 01
+  no false zero findings, s4/02/03/06 still flagged; 03 B16/B17 Unsupported; s6 B7 rule names B2/INDIRECT;
+  s2 exports `.verified.xlsx`; s7a exports `.partially-patched.xlsx` "10 of 1,248"; 01 suggested rules now
+  include Dashboard!B6/B9 and PnL margins (several time out at 2.5 s, honest).
+- Open for the user: `design-system.md` still bans the landing page and lists the old palette (now also
+  the `cool` token); formula families are counted, not auto-guarded; IRR non-convergence (no plugin yet);
+  2.5 s rule/verify limit on large models; browser check not run (prompt ruled out CDP scripts).
 
 ## Scale limits, windowed grid, IRR patches ([fix-scale-patch])
 

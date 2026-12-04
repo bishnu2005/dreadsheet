@@ -28,8 +28,7 @@ import type {
   WorkbookModel,
   WorkerErrorCode,
 } from "./contracts";
-import { buildParityInstance, cellKey, toScalar } from "./hf-parity";
-import { scanFormula } from "./preflight-scanner";
+import { buildEvaluatedInstance, cannotEvaluate, cellKey, toScalar } from "./hf-parity";
 import { sha256Hex } from "./sha256";
 
 /** One patch to export and the receipt the Patch_Verifier issued for it. */
@@ -135,7 +134,7 @@ function checkPatches(
     if (typeof after !== "string" || after.trim() === "" || after.trimStart().startsWith("=")) {
       return notVerified(`Patch ${id} needs an afterFormula without a leading "=".`, id);
     }
-    if (scanFormula(after) !== null) {
+    if (cannotEvaluate(after)) {
       return notVerified(`Patch ${id} uses a construct DreadSheet does not evaluate: ${after}.`, id);
     }
     const other = targets.get(key);
@@ -160,18 +159,10 @@ function patchedValues(model: WorkbookModel, patches: readonly CheckedPatch[]): 
       return formula === undefined ? cell : { ref: cell.ref, cached: cell.cached, formula, formulaKind: "single" };
     }),
   }));
-  const cachedOnly = new Set<CellKey>();
-  for (const sheet of sheets) {
-    for (const cell of sheet.cells) {
-      if (cell.formula !== undefined && cell.readError === undefined && scanFormula(cell.formula) !== null) {
-        cachedOnly.add(cellKey(cell));
-      }
-    }
-  }
-
-  const hf = buildParityInstance({ sheets, namedRanges: model.namedRanges }, { cachedOnly });
+  // The same cells load Excel's cache as in `loadWorkbook`.
+  const { hf } = buildEvaluatedInstance({ sheets, namedRanges: model.namedRanges });
   try {
-    // buildParityInstance has returned, so its batch is complete.
+    // buildEvaluatedInstance has returned, so its batch is complete.
     const values = new Map<CellKey, CellScalar>();
     for (const { key, cell } of patches) {
       const sheet = hf.getSheetId(cell.ref.sheet);

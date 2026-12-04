@@ -193,8 +193,8 @@ describe("runInstantScan: lost leading zeros", () => {
   const LOOKUP_MISS =
     'Excel strips leading zeros from numeric IDs, so VLOOKUP, XLOOKUP, and MATCH silently miss when one side holds "00142" and the other 142.';
 
-  it("flags IDs stored as numbers", async () => {
-    const report = await scan({ Invoices: table([142, 143, 1044]) });
+  it("flags stripped numbers next to zero-padded text IDs, pointing at the numbers", async () => {
+    const report = await scan({ Invoices: table(["00418", 419, 421]) });
     expect(report.lostLeadingZeros).toStrictEqual([
       {
         id: "zeros:Invoices!A1",
@@ -202,21 +202,47 @@ describe("runInstantScan: lost leading zeros", () => {
         column: "A",
         header: "Invoice No",
         affectedCells: [
-          { sheet: "Invoices", address: "A2", row: 2, col: 1 },
           { sheet: "Invoices", address: "A3", row: 3, col: 1 },
           { sheet: "Invoices", address: "A4", row: 4, col: 1 },
         ],
-        reason: `"Invoice No" stores 3 IDs as numbers (142 in A2). ${LOOKUP_MISS}`,
+        reason: `"Invoice No" holds zero-padded IDs ("00418" in A2) next to shorter IDs (419 in A3) that look like they lost their leading zeros. ${LOOKUP_MISS}`,
       },
     ]);
     expect(report.counts.lostLeadingZeros).toBe(1);
   });
 
-  it("flags numbers mixed with digit-only text, pointing at the numbers", async () => {
-    const report = await scan({ Invoices: table(["142", 143, "144"], "Customer ID") });
+  it.each([
+    ["Month Number", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]],
+    ["Week Number", [1, 2, 3, 40, 52]],
+    ["Number of Customers", [410, 445, 480]],
+    ["No. of Dependents", [0, 1, 2, 3, 4]],
+    ["# of Units", [5, 12, 30]],
+    ["ID", [101, 102, 103]],
+    ["OrderID", [101, 102, 103]],
+    ["Invoice No", [142, 143, 1044]],
+    ["Customer ID", ["142", 143, "144"]],
+  ] as const)("does not flag %j holding plain numbers without evidence of stripped zeros", async (header, ids) => {
+    const report = await scan({ Data: table(ids, header) });
+    expect(report.lostLeadingZeros).toStrictEqual([]);
+  });
+
+  it("flags a postal-code column whose numbers are shorter than its fixed width", async () => {
+    const report = await scan({ Customers: table([90210, 2134, 10001], "ZIP") });
     const [finding] = report.lostLeadingZeros;
     expect(finding.affectedCells.map((ref) => ref.address)).toStrictEqual(["A3"]);
-    expect(finding.reason).toBe(`"Customer ID" mixes numbers (143 in A3) with digit-only text ("142" in A2). ${LOOKUP_MISS}`);
+    expect(finding.reason).toBe(
+      `"ZIP" is a fixed-width code, but 2134 in A3 has fewer digits than 90210 in A2, so it looks like it lost its leading zeros. ${LOOKUP_MISS}`,
+    );
+  });
+
+  it("flags numeric IDs whose number format pads them with zeros", async () => {
+    const sheet = table([4501, 4502, 4503], "Account No");
+    const report = await scan({ Accounts: { ...sheet, numFmts: { A2: "000000", A3: "000000", A4: "000000" } } });
+    const [finding] = report.lostLeadingZeros;
+    expect(finding.affectedCells.map((ref) => ref.address)).toStrictEqual(["A2", "A3", "A4"]);
+    expect(finding.reason).toBe(
+      `"Account No" stores IDs as numbers shown with leading zeros (4501 in A2 uses the format 000000), so text lookups for "004501" miss. ${LOOKUP_MISS}`,
+    );
   });
 
   it("flags zero-padded text next to shorter IDs, as text or as numbers", async () => {
@@ -256,6 +282,23 @@ describe("runInstantScan: lost leading zeros", () => {
     ["Voucher", true],
     ["Bill", true],
     ["Doc", true],
+    ["Account No", true],
+    ["Account #", true],
+    ["Order ID", true],
+    ["OrderID", true],
+    ["Employee Number", true],
+    ["ZIP", true],
+    ["Postal Code", true],
+    ["Month Number", false],
+    ["Week Number", false],
+    ["Year No", false],
+    ["Number of Customers", false],
+    ["No. of Dependents", false],
+    ["# of Units", false],
+    ["Number", false],
+    ["No", false],
+    ["Count", false],
+    ["Qty", false],
     ["Paid", false],
     ["Invoices", false],
     ["Reference", false],

@@ -26,7 +26,7 @@ export default function HowItWorks() {
         <span className="ds-display text-base">How it works</span>
         <span className="ds-condensed text-[10px] text-pencil">Illustration</span>
         <span className="sr-only">
-          An input is fuzzed down to 0, the runway formula divides by zero, and the guarded formula returns 0 instead.
+          A test sets an input to 0, the runway formula divides by zero, and the fixed formula returns 0 instead.
         </span>
       </figcaption>
 
@@ -75,9 +75,9 @@ export default function HowItWorks() {
       </div>
 
       <ol className="grid grid-cols-3 gap-2 text-[11px]" aria-hidden>
-        <li className="hiw-cap-fuzz ds-condensed border-2 border-ink px-2 py-1 font-bold">1 Fuzz inputs</li>
+        <li className="hiw-cap-fuzz ds-condensed border-2 border-ink px-2 py-1 font-bold">1 Test inputs</li>
         <li className="hiw-cap-break ds-condensed border-2 border-ink px-2 py-1 font-bold">2 Find the break</li>
-        <li className="hiw-cap-guard ds-condensed border-2 border-ink px-2 py-1 font-bold">3 Guard the fix</li>
+        <li className="hiw-cap-guard ds-condensed border-2 border-ink px-2 py-1 font-bold">3 Check the fix</li>
       </ol>
     </figure>
   );

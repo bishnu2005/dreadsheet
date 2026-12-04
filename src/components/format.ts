@@ -3,7 +3,7 @@
  * number format, A1 addresses, and short labels. Pure functions, no core
  * imports beyond contract types.
  */
-import type { CellError, CellKey, CellScalar, FuzzDomain } from "@/core/contracts";
+import type { CellError, CellKey, CellScalar, FuzzDomain, MonotonicPair } from "@/core/contracts";
 
 export function isCellError(value: CellScalar | undefined): value is CellError {
   return typeof value === "object" && value !== null;
@@ -85,7 +85,7 @@ function splitSections(format: string): string[] {
   return sections;
 }
 
-/** Literal text of a format fragment: quoted strings, escapes, currency tags. */
+/** Literal text of a format fragment: quoted strings, escapes, currency tags, and the `%` sign (kept, it scales by 100). */
 function literal(fragment: string): string {
   let out = "";
   for (let i = 0; i < fragment.length; i++) {
@@ -106,7 +106,7 @@ function literal(fragment: string): string {
       const tag = fragment.slice(i + 1, end < 0 ? undefined : end);
       if (tag.startsWith("$")) out += tag.slice(1).split("-")[0];
       i = end < 0 ? fragment.length : end;
-    } else if (!"#0?,.%".includes(ch)) {
+    } else if (!"#0?,.".includes(ch)) {
       out += ch;
     }
   }
@@ -217,6 +217,46 @@ export function cellOperand(key: CellKey): string {
 
 export function formatCount(value: number): string {
   return value.toLocaleString("en-US");
+}
+
+/**
+ * A number for a sentence: whole numbers grouped (`38,890`), others with two
+ * decimals (`35,000.70`), more when two values would otherwise read the same.
+ */
+function readable(value: number, decimals: number): string {
+  if (Number.isInteger(value)) return value.toLocaleString("en-US");
+  if (Math.abs(value) < 1) return String(Number(value.toPrecision(Math.max(decimals, 4))));
+  return value.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+}
+
+/** Two values of one cell, written so a difference between them stays visible. */
+function pairText(a: CellScalar, b: CellScalar, numFmt?: string): [string, string] {
+  if (typeof a !== "number" || typeof b !== "number") {
+    const one = (value: CellScalar): string =>
+      typeof value === "number" ? (numFmt === undefined ? readable(value, 2) : formatNumber(value, numFmt)) : formatScalar(value, numFmt);
+    return [one(a), one(b)];
+  }
+  if (numFmt !== undefined) {
+    const shown: [string, string] = [formatNumber(a, numFmt), formatNumber(b, numFmt)];
+    if (shown[0] !== shown[1] || a === b) return shown;
+  }
+  let decimals = 2;
+  while (decimals < 6 && a !== b && readable(a, decimals) === readable(b, decimals)) decimals++;
+  return [readable(a, decimals), readable(b, decimals)];
+}
+
+export interface DropLabels {
+  readonly inputLabel?: string;
+  readonly outputLabel?: string;
+  readonly inputFormat?: string;
+  readonly outputFormat?: string;
+}
+
+/** Both points of a failed "never drops" rule: `Input: 38,890 → 50,001 · Output dropped: 35,001 → 35,000.70`. */
+export function formatMonotonicDrop(pair: MonotonicPair, labels: DropLabels = {}): string {
+  const [inputBefore, inputAfter] = pairText(pair.inputBefore, pair.inputAfter, labels.inputFormat);
+  const [before, after] = pairText(pair.subjectBefore, pair.subjectAfter, labels.outputFormat);
+  return `${labels.inputLabel ?? "Input"}: ${inputBefore} → ${inputAfter} · ${labels.outputLabel ?? "Output"} dropped: ${before} → ${after}`;
 }
 
 export function formatMs(ms: number): string {

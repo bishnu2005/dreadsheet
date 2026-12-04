@@ -361,7 +361,10 @@ class RuleParser {
     } else {
       return;
     }
-    if (key === undefined || this.index.ledger.get(key)?.label !== "Unsupported") return;
+    const entry = key === undefined ? undefined : this.index.ledger.get(key);
+    // A subject that is Unsupported only because it reads such a cell compiles; the audit then names that
+    // cell as the reason it cannot run (Requirement 11.8 in the fuzz engine).
+    if (entry?.label !== "Unsupported" || entry.dependsOnUnsupported !== undefined) return;
     throw new EarsSyntaxError(
       at,
       `The subject ${label} cannot be fuzzed because the Trust Ledger labels it Unsupported.`,

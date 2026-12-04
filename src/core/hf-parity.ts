@@ -21,8 +21,72 @@ import type {
   WorkbookCell,
   WorkbookModel,
 } from "./contracts";
+import { isExcelFunction } from "./excel-functions";
+import { engineGapConstructs, type PreflightFinding, scanFormula, withConstructs } from "./preflight-scanner";
 
 export type HfInstance = HyperFormula;
+
+// ---------------------------------------------------------------------------
+// Formula text as the engine reads it
+// ---------------------------------------------------------------------------
+
+/**
+ * File-format prefixes Excel writes before newer functions (`_xlfn.XLOOKUP`,
+ * `_xlfn._xlws.SORT`), LAMBDA parameters (`_xlpm.x`), and user-defined
+ * functions (`_xludf.F`). HyperFormula parses the bare names only.
+ */
+const ENGINE_PREFIX = /^_(?:xlfn|xlws|xlpm|xludf)\./i;
+const IDENTIFIER_CHAR = /[A-Za-z0-9_.\\$\u00C0-\uFFFF]/;
+
+/**
+ * `formula` (no leading `=`) with the OOXML prefixes removed, as HyperFormula
+ * must receive it. Text inside string literals and quoted sheet names, and a
+ * prefix inside a longer identifier, is left alone. The WorkbookModel keeps
+ * the stored text, so a patch export writes the prefixes back for Excel.
+ */
+export function engineFormula(formula: string): string {
+  let out = "";
+  let i = 0;
+  while (i < formula.length) {
+    const ch = formula[i];
+    if (ch === '"' || ch === "'") {
+      let j = i + 1;
+      while (j < formula.length) {
+        if (formula[j] === ch) {
+          if (formula[j + 1] === ch) {
+            j += 2;
+            continue;
+          }
+          j++;
+          break;
+        }
+        j++;
+      }
+      out += formula.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === "_" && (i === 0 || !IDENTIFIER_CHAR.test(formula[i - 1]))) {
+      let j = i;
+      for (let m = ENGINE_PREFIX.exec(formula.slice(j, j + 7)); m !== null; m = ENGINE_PREFIX.exec(formula.slice(j, j + 7))) j += m[0].length;
+      if (j > i) {
+        i = j;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+let registeredFunctions: ReadonlySet<string> | undefined;
+
+/** Whether HyperFormula implements a worksheet function of this (English) name. */
+export function engineHasFunction(name: string): boolean {
+  registeredFunctions ??= new Set(HyperFormula.getRegisteredFunctionNames("enGB").map((fn) => fn.toUpperCase()));
+  return registeredFunctions.has(name.toUpperCase());
+}
 
 /** Exactly the Parity_Config fields from the requirements glossary. */
 export const PARITY_CONFIG = Object.freeze({
@@ -72,7 +136,7 @@ function cellContent(cell: WorkbookCell, cachedOnly: ReadonlySet<CellKey>): RawC
   // A cell ExcelJS failed to read never gets its (possibly partial) formula.
   const evaluate =
     cell.formula !== undefined && cell.readError === undefined && !cachedOnly.has(cellKey(cell));
-  return evaluate ? `=${cell.formula}` : scalarToRaw(cell.cached);
+  return evaluate && cell.formula !== undefined ? `=${engineFormula(cell.formula)}` : scalarToRaw(cell.cached);
 }
 
 /**
@@ -132,6 +196,94 @@ export function buildParityInstance(
   }
 
   return hf;
+}
+
+// ---------------------------------------------------------------------------
+// Which cells the engine never evaluates
+// ---------------------------------------------------------------------------
+
+/**
+ * Cells that load Excel's cached value instead of their formula, found from
+ * the formula text alone: every Preflight_Scanner construct, plus calls the
+ * engine cannot run (Excel functions HyperFormula lacks, add-in functions).
+ */
+export function preflightFindings(model: Pick<WorkbookModel, "sheets">): Map<CellKey, PreflightFinding> {
+  const findings = new Map<CellKey, PreflightFinding>();
+  for (const sheet of model.sheets) {
+    for (const cell of sheet.cells) {
+      if (cell.formula === undefined || cell.readError !== undefined) continue;
+      const finding = withConstructs(scanFormula(cell.formula), engineGapConstructs(cell.formula, engineHasFunction, isExcelFunction));
+      if (finding !== null) findings.set(cellKey(cell), finding);
+    }
+  }
+  return findings;
+}
+
+/** Whether formula text alone keeps a cell from being evaluated (a scanner construct or a call the engine cannot run). */
+export function cannotEvaluate(formula: string): boolean {
+  return scanFormula(formula) !== null || engineGapConstructs(formula, engineHasFunction, isExcelFunction).length > 0;
+}
+
+/**
+ * Cells whose formula names a defined name the workbook model does not carry
+ * (HyperFormula returns `#NAME?`) while Excel cached a normal value: Excel
+ * knew the name, DreadSheet could not read it. Read after the build returned.
+ */
+function unknownNameFindings(
+  model: Pick<WorkbookModel, "sheets" | "namedRanges">,
+  hf: HfInstance,
+  findings: ReadonlyMap<CellKey, PreflightFinding>,
+): Map<CellKey, PreflightFinding> {
+  const late = new Map<CellKey, PreflightFinding>();
+  const defined = new Set(["true", "false", ...model.namedRanges.map((named) => named.name.toLowerCase())]);
+  for (const sheet of model.sheets) {
+    const sheetId = hf.getSheetId(sheet.name);
+    if (sheetId === undefined) continue;
+    for (const cell of sheet.cells) {
+      if (cell.formula === undefined || cell.readError !== undefined || findings.has(cellKey(cell))) continue;
+      if (cell.cached === undefined || (typeof cell.cached === "object" && cell.cached !== null)) continue;
+      const value = hf.getCellValue({ sheet: sheetId, row: cell.ref.row - 1, col: cell.ref.col - 1 });
+      if (!(value instanceof DetailedCellError) || value.type !== ErrorType.NAME) continue;
+      let names: string[];
+      try {
+        names = hf.getNamedExpressionsFromFormula(`=${engineFormula(cell.formula)}`);
+      } catch {
+        continue;
+      }
+      const unknown = [...new Set(names.filter((name) => !defined.has(name.toLowerCase())))];
+      if (unknown.length === 0) continue;
+      late.set(cellKey(cell), { unsupportedFunctions: [], constructs: unknown.map((name) => ({ kind: "unknownName", text: name })) });
+    }
+  }
+  return late;
+}
+
+export interface EvaluatedInstance {
+  readonly hf: HfInstance;
+  /** Every cell loaded from Excel's cache, with the reason: the Trust_Ledger labels exactly these `Unsupported` roots. */
+  readonly findings: ReadonlyMap<CellKey, PreflightFinding>;
+}
+
+/**
+ * The HF_Instance every core module evaluates a workbook with: formulas the
+ * engine cannot evaluate load Excel's cached value (`preflightFindings`, then
+ * unknown defined names found on the first build, which triggers one rebuild).
+ * Throws as `buildParityInstance` does.
+ */
+export function buildEvaluatedInstance(model: Pick<WorkbookModel, "sheets" | "namedRanges">): EvaluatedInstance {
+  const findings = preflightFindings(model);
+  const hf = buildParityInstance(model, { cachedOnly: new Set(findings.keys()) });
+  let late: Map<CellKey, PreflightFinding>;
+  try {
+    late = unknownNameFindings(model, hf, findings);
+  } catch (error) {
+    hf.destroy();
+    throw error;
+  }
+  if (late.size === 0) return { hf, findings };
+  hf.destroy();
+  const all = new Map([...findings, ...late]);
+  return { hf: buildParityInstance(model, { cachedOnly: new Set(all.keys()) }), findings: all };
 }
 
 /**

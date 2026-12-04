@@ -14,6 +14,9 @@
   --color-red-ink: #b0141e;
   --color-red-wash: #fcebec;
   --color-amber: #b86b00;
+  /* Verified fixes only: a cool steel blue, so "fixed" never reads as "selected" (lime) or "broken" (red). */
+  --color-cool: #1d5d78;
+  --color-cool-wash: #e2eef3;
   --shadow-brutal: 4px 4px 0 #181a17;
   --shadow-brutal-sm: 2px 2px 0 #181a17;
   --font-sans: var(--font-archivo);
@@ -98,9 +101,63 @@ body {
     outline-offset: -2px;
   }
 
-  .ds-selected:not(.ds-bleed):not(.ds-chain-muted):not(.ds-target) {
+  .ds-selected:not(.ds-bleed):not(.ds-chain-muted):not(.ds-target):not(.ds-whatif):not(.ds-broken):not(.ds-fixed) {
     background-color: var(--color-lime);
     color: var(--color-ink);
+  }
+
+  /* Grid states while a failing example is shown. Red is for the broken output only. */
+
+  /* 1. A test value DreadSheet wrote: dashed pencil outline, pencil tint, italic. Never red. */
+  .ds-whatif {
+    outline: 1.5px dashed var(--color-pencil);
+    outline-offset: -3px;
+    background-color: color-mix(in srgb, var(--color-pencil) 11%, transparent);
+    color: var(--color-ink);
+    font-style: italic;
+  }
+
+  /* 2. A cell between the test values and the broken output. */
+  .ds-chain {
+    background-color: color-mix(in srgb, var(--color-pencil) 6%, transparent);
+    box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--color-pencil) 45%, transparent);
+  }
+
+  /* 3. The broken output: red fill, red border, warning glyph (drawn by the grid). */
+  .ds-broken {
+    background-color: var(--color-red-wash);
+    color: var(--color-red-ink);
+    box-shadow: inset 0 0 0 2px var(--color-red-ink);
+    font-weight: 700;
+  }
+
+  /* 4. The output once its fix is verified: cool accent and a check mark. */
+  .ds-fixed {
+    background-color: var(--color-cool-wash);
+    color: var(--color-cool);
+    box-shadow: inset 0 0 0 2px var(--color-cool);
+    font-weight: 700;
+  }
+
+  /* The selection outline stays visible on a marked cell. */
+  .ds-selected.ds-whatif,
+  .ds-selected.ds-broken,
+  .ds-selected.ds-fixed {
+    outline: 2px solid var(--color-ink);
+    outline-offset: -2px;
+  }
+
+  .ds-state-tag {
+    position: absolute;
+    top: 0;
+    right: 2px;
+    font-size: 8px;
+    line-height: 1;
+    font-style: normal;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    pointer-events: none;
   }
 
   /* The cell an inspector item jumped to: red ink, over the selection outline. */
@@ -150,6 +207,11 @@ body {
 .ds-bleed {
   animation: ds-bleed 0.42s ease-out both;
   animation-delay: calc(var(--ds-chain-step, 0) * 110ms);
+}
+
+/* The broken output turns red after the chain before it, as the red-bleed animation did along the whole chain. */
+.ds-broken.ds-bleed {
+  animation-delay: calc(var(--ds-chain-step, 0) * 60ms);
 }
 
 @keyframes ds-flicker {
@@ -450,7 +512,8 @@ body {
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='4' height='4'%3E%3Ccircle cx='2' cy='2' r='0.6' fill='%23181a17' fill-opacity='0.45'/%3E%3C/svg%3E");
   }
 
-  .ds-bleed {
+  .ds-bleed,
+  .ds-broken.ds-bleed {
     animation: none;
     background-color: var(--color-red-wash);
     color: var(--color-red-ink);

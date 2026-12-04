@@ -59,11 +59,14 @@ export default function CapabilityButton(props: Props) {
         disabled={props.disabled}
         onClick={props.onOpen}
         aria-describedby={active ? tipId : undefined}
-        className={`nb-btn relative z-10 flex h-16 w-60 items-center gap-2 px-4 text-left text-sm ${active ? "bg-lime" : "bg-paper"}`}
+        className={`nb-btn relative z-10 flex min-h-16 w-60 flex-col items-start justify-center gap-0.5 px-4 py-2 text-left text-sm ${active ? "bg-lime" : "bg-paper"}`}
       >
-        <span className="tabular-nums">{capability.number}</span>
-        <span aria-hidden>·</span>
-        <span>{capability.title}</span>
+        <span className="flex items-center gap-2">
+          <span className="tabular-nums">{capability.number}</span>
+          <span aria-hidden>·</span>
+          <span>{capability.title}</span>
+        </span>
+        <span className="text-[11px] leading-snug font-semibold tracking-normal normal-case">{capability.summary}</span>
       </button>
 
       {active ? (
