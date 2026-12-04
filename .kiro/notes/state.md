@@ -4,9 +4,46 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-04, spec `01-engine-core` task 11 (Property_Setup_Step: P1-P9 written and locked).
+2026-12-04, spec `01-engine-core` task 12 (CLI_Runner `tools/run-dreadsheet.ts`).
 
 ## Spec 01-engine-core progress
+
+- Task 12 done (12.1): new `tools/run-dreadsheet.ts`, the only `fs` user (`node:fs/promises` `readFile`).
+  No core changes, no new dependencies, `contracts.ts` unchanged (1.1.0), nothing under `tests/properties/`
+  touched (Unlock_File absent). Scope: Req 16.1-16.12, 16.14-16.16.
+  - Flow per fixture in `FIXTURE_SPECS` order: read bytes into a fresh `ArrayBuffer` -> `loadWorkbook` ->
+    every `expectedLabel` vs the ledger -> `translateRules(fileName, model, stubTranslator)` -> `compileRules`
+    -> `runFuzzJob` (mode `demo`, seed 4242, numRuns 200, `DETERMINISTIC_TIME_LIMIT_MS`, clock fixed at
+    `1970-01-01T00:00:00.000Z`) -> print each failure (counterexample, observed, precedents, Replay_Token,
+    Shrink_Spine) -> `synthesizePatch` -> `verifyPatch` (same config, rules filtered to the patched cell) ->
+    `exportPatched` in memory -> `loadWorkbook` on the bytes -> Req 15.6 and 15.7 checks.
+  - Fuzz domains live in the runner (`PLANS`); the spec does not fix them. They match
+    `tests/unit/patch-verifier.test.ts` / `xlsx-exporter.test.ts`: Revenue/OpEx cents [0, 1e8];
+    UnitsSold/Returns integer [0, 1000]; Principal cents [1e5, 1e8], AnnualRate cents [0, 25] (a `rate`
+    domain draws tiny rates where HF PMT returns #NUM!, so the guard would not verify), TermMonths integer
+    [0, 360]; Edge!B3:B6 cents [-1e5, 1e5].
+  - Checks beyond the literal task text (decisions, the user may want to review):
+    - ugly-edge-cases: both stub rules must pass, and every failure elsewhere must be on the planted subject.
+    - `interrupted: true` with every rule settled (shrinking cut short) is a failed check, because the
+      counterexample would then depend on timing and break byte-identical stdout (Req 16.12).
+    - Req 16.7 "no INDIRECT given to HyperFormula": scans every HF cell formula and named expression with
+      `scanFormula`, after loading and again after fuzzing; Edge!D2 must be `Unsupported`, list INDIRECT,
+      and have no engine value.
+    - Req 15.6 "HF_Instance value" is the reloaded workbook's own HyperFormula recomputation of the patched cell.
+  - Output: stdout only, `ok`/`FAIL <fixture>: <check> (<detail>)` lines, summary, exit 1 on any failed
+    check, exit 2 on a missing or wrong `--mode`. Thrown errors print the message on stdout, stack on stderr.
+  - Verified, all exit 0: `npm run typecheck`, `npm run lint`, `npm test` (338/338, 12 files),
+    `npm run test:props` (9/9, 4 files), `npm run stub` (56 checks passed). Two stub runs: same stdout
+    SHA-256 (`9f3327af...`), about 1 s each. `check-core-boundary.mjs --scan` exit 0; no `fs` import in `src/core/`.
+  - Failure paths exercised in a scratch cwd under `/tmp` (deleted): wrong workbook under a fixture name
+    (ledger + compile FAILs), non-zip bytes (`PARSE_FAILED` FAIL), no `fixtures/` (ENOENT FAILs), and a
+    faked `performance.now` (+6 s per call) that interrupts every rule (FAIL naming fixture and rule id).
+    All exit 1. `--mode explore` and no args exit 2.
+  - Shell note: a backgrounded `npx tsx` without `< /dev/null` got suspended on tty output and hung the
+    tool call; run tsx with stdin from `/dev/null`.
+  - The 3.5/3.6 unit-test edits and `tasks.meta.json` stay uncommitted (not this task's changes).
+- Next: task 13 (final verification across all 4 fixtures, including `npm run fixtures` + `git status
+  fixtures/`, `npm run test:hooks`, two timed stub runs, and the two unconfirmed assumptions in state.md).
 
 - Task 11 (Property_Setup_Step) Unlock_File log (Req 17.16, 17.17):
   - Created `.kiro/notes/UNLOCK_PROPERTIES` at 2026-12-04T06:00:02Z. Purpose: "Property_Setup_Step
@@ -501,7 +538,7 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 ## Not done / blocked
 
 - `.kiro/settings/mcp.json` and `.kiroignore`: agent write tools are denied by permission policy for these paths. Human must create them (content in the foundation session summary).
-- `tools/run-dreadsheet.ts` does not exist yet, so `npm run stub` fails until it is written.
+- (Resolved in task 12: `tools/run-dreadsheet.ts` exists and `npm run stub` exits 0.)
 - `tests/properties/` has only `.gitkeep`, so `npm run test:props` exits 1 ("No test files found") until the first property suite lands.
 - ExcelJS has not been bundled into a client/worker chunk yet; the webpack `resolve.fallback` is configured but unexercised.
 - Hook trigger names `PostTaskExec` and `PreCompact` come from Kiro docs; confirm they fire in the IDE Agent Hooks panel.

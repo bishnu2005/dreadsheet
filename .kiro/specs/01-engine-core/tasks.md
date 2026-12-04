@@ -205,8 +205,8 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
   - (d) After relocking, run `npm run test:props`. If a property fails, fix the code under `src/core/`; never weaken, skip, or delete a property. If a property file itself is wrong, stop and ask the user rather than reopening the lock
   - _Requirements: 17.1, 17.2, 17.3, 17.4, 17.5, 17.6, 17.7, 17.8, 17.9, 17.10, 17.11, 17.12, 17.13, 17.14, 17.15, 17.16, 17.17, 17.18, 17.19, 17.20, 17.21_
 
-- [ ] 12. Build the headless CLI_Runner
-  - [ ] 12.1 Implement `tools/run-dreadsheet.ts`
+- [x] 12. Build the headless CLI_Runner
+  - [x] 12.1 Implement `tools/run-dreadsheet.ts`
     - Parse `--mode stub`; read each Fixture_Set workbook from `fixtures/` with Node `fs` and pass an `ArrayBuffer` to `loadWorkbook`
     - Use `stubTranslator`, seed `4242`, a clock returning `1970-01-01T00:00:00.000Z`, and `timeLimitMs: DETERMINISTIC_TIME_LIMIT_MS` for every Fuzz_Engine and Patch_Verifier config
     - Check every ledger label against `expectedLabel` in `tools/fixtures-spec.ts`; assert the planted failures (RunwayMonths with Revenue = OpEx, MarginPerNetUnit with Returns = UnitsSold, Payment with TermMonths = 0); confirm `Edge!D2` is `Unsupported` and no `INDIRECT` was given to HyperFormula
