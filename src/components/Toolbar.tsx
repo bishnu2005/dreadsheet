@@ -7,6 +7,8 @@ import type { FuzzProgress, WorkbookView } from "./types";
 interface Props {
   readonly view: WorkbookView;
   readonly busy: boolean;
+  /** What the disabled Upload button is waiting for. */
+  readonly busyReason: string | undefined;
   readonly canAudit: boolean;
   /** Why Start audit is disabled, shown next to it; `undefined` when it is enabled. */
   readonly auditBlocked: string | undefined;
@@ -21,6 +23,9 @@ interface Props {
 
 export default function Toolbar(props: Props) {
   const { view, progress } = props;
+  // One visible sentence explains every disabled toolbar button: Upload (busy) and Start audit (any reason).
+  const reason = props.running ? props.busyReason : props.auditBlocked;
+  const uploadBlocked = props.busy && props.busyReason !== undefined;
   return (
     <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-x-4 gap-y-2 border-b-2 border-ink px-4 py-2">
       <h1>
@@ -40,7 +45,8 @@ export default function Toolbar(props: Props) {
           type="button"
           onClick={props.onUpload}
           disabled={props.busy}
-          title={props.busy ? "Wait for the current task to finish" : undefined}
+          title={uploadBlocked ? props.busyReason : undefined}
+          aria-describedby={uploadBlocked ? "toolbar-reason" : undefined}
           className="nb-btn inline-flex h-9 shrink-0 items-center gap-1.5 bg-paper px-3 text-xs hover:bg-lime"
         >
           <Upload size={14} aria-hidden />
@@ -55,6 +61,11 @@ export default function Toolbar(props: Props) {
           <TrustBadge label="Unsupported" count={view.counts.Unsupported} />
           {view.counts["No oracle"] > 0 ? <TrustBadge label="No oracle" count={view.counts["No oracle"]} /> : null}
         </div>
+        {reason !== undefined ? (
+          <span id="toolbar-reason" className="max-w-[16rem] text-right text-xs leading-tight font-semibold text-pencil">
+            {reason}
+          </span>
+        ) : null}
         {props.running ? (
           <div className="flex items-center gap-2">
             <span className="nb-btn inline-flex h-11 items-center gap-2 bg-lime px-5 text-sm tabular-nums">
@@ -72,17 +83,12 @@ export default function Toolbar(props: Props) {
           </div>
         ) : (
           <div className="flex items-center gap-2">
-            {props.auditBlocked !== undefined ? (
-              <span id="audit-blocked" className="max-w-[16rem] text-right text-xs leading-tight font-semibold text-pencil">
-                {props.auditBlocked}
-              </span>
-            ) : null}
             <button
               type="button"
               onClick={props.onAudit}
               disabled={!props.canAudit}
               title={props.auditBlocked}
-              aria-describedby={props.auditBlocked !== undefined ? "audit-blocked" : undefined}
+              aria-describedby={props.auditBlocked !== undefined ? "toolbar-reason" : undefined}
               className="nb-btn inline-flex h-11 shrink-0 items-center gap-2 bg-lime px-5 text-sm"
             >
               <Play size={16} aria-hidden />

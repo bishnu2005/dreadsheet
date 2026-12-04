@@ -25,6 +25,7 @@ import {
   auditBlockedReason,
   auditSnapshot,
   auditVerdict,
+  busyReason,
   type CellDisplayState,
   cellDisplayState,
   exportReadiness,
@@ -40,6 +41,7 @@ import CellCascade, { CASCADE_MS } from "./CellCascade";
 import FormulaBar, { type ScenarioValue } from "./FormulaBar";
 import GridLegend from "./GridLegend";
 import { formatScalar, splitKey } from "./format";
+import { describeRule } from "./labels";
 import Inspector, { type TabBadge } from "./inspector/Inspector";
 import PatchPanel from "./inspector/PatchPanel";
 import RulesPanel from "./inspector/RulesPanel";
@@ -224,13 +226,30 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
   const exporting = exportState?.status === "running";
   const busy = loading !== undefined || run !== undefined || verifying || exporting || workerDown !== undefined;
   const enabledRules = rules.filter((row) => row.enabled && row.compiled.ok);
+  /** What every control disabled while something runs is waiting for, shown next to it. */
+  const busyText = busyReason({
+    workerDown: workerDown !== undefined,
+    loading,
+    running: run !== undefined,
+    cancelling: run?.cancelling === true,
+    verifying,
+    exporting,
+  });
   const auditBlocked = auditBlockedReason({
     hasWorkbook: view !== undefined,
     formulaCount: view?.model.formulaCount ?? 0,
     enabledRules: enabledRules.length,
     seedValid: seed !== undefined,
-    busy,
+    busyReason: busyText,
   });
+  /** A rule's plain sentence, used wherever engine text names a rule by id. */
+  const ruleSentence = useCallback(
+    (ruleId: string): string | undefined => {
+      const row = rules.find((candidate) => candidate.spec.id === ruleId);
+      return view !== undefined && row?.compiled.ok === true ? describeRule(view, row.compiled.ast) : undefined;
+    },
+    [rules, view],
+  );
   const canAudit = auditBlocked === undefined;
   const defaultSample = fixtures.includes(PREFERRED_SAMPLE) ? PREFERRED_SAMPLE : fixtures[0];
   // Toggling or removing a rule, or changing the seed, makes the shown results and fixes stale.
@@ -754,6 +773,7 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
           <Toolbar
             view={view}
             busy={busy}
+            busyReason={busyText}
             canAudit={canAudit}
             auditBlocked={auditBlocked}
             running={run !== undefined}
@@ -829,6 +849,8 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
                   result={result}
                   selected={selected}
                   busy={busy}
+                  busyReason={busyText}
+                  sentenceOf={ruleSentence}
                   focusedRuleId={focus?.kind === "failure" ? focus.ruleId : undefined}
                   onAdd={addRule}
                   onToggle={toggleRule}
@@ -853,6 +875,7 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
                   playing={playing}
                   canAudit={canAudit}
                   auditBlocked={auditBlocked}
+                  sentenceOf={ruleSentence}
                   onAudit={() => void startAudit()}
                   onCancel={cancelAudit}
                   onFocusFailure={(ruleId) => focusFailure(ruleId, { jump: true })}
@@ -877,6 +900,8 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
                   exportState={exportState}
                   readiness={readiness}
                   busy={busy}
+                  busyReason={busyText}
+                  sentenceOf={ruleSentence}
                   onPickSubject={(subjectKey) => {
                     const ruleId = result?.candidates.find((candidate) => candidate.subjectKey === subjectKey)?.ruleIds[0];
                     if (ruleId !== undefined) focusFailure(ruleId, { jump: true });
@@ -895,6 +920,7 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
             seedValid={seed !== undefined}
             onSeedText={setSeedText}
             seedLocked={busy}
+            lockedReason={busyText}
             sha256={view.model.sha256}
             narration={narration}
             onAction={onNarratorAction}

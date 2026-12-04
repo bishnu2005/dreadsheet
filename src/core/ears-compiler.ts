@@ -367,7 +367,7 @@ class RuleParser {
     if (entry?.label !== "Unsupported" || entry.dependsOnUnsupported !== undefined) return;
     throw new EarsSyntaxError(
       at,
-      `The subject ${label} cannot be fuzzed because the Trust Ledger labels it Unsupported.`,
+      `The output ${label} cannot be tested because DreadSheet does not evaluate it (Unsupported).`,
     );
   }
 

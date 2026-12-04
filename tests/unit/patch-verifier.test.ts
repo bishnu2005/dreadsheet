@@ -45,6 +45,8 @@ import { isLoadError, type LoadResult, loadWorkbook } from "../../src/core/workb
 const FIXTURES_DIR = path.resolve(process.cwd(), "fixtures");
 const CLOCK_TIME = "1970-01-01T00:00:00.000Z";
 const clock = () => CLOCK_TIME;
+/** Engine jargon that must not reach the user in a reason or a message. */
+const JARGON = /counterexample|precedent|guard template|No_Errors|fuzz|fresh runs|HF_Instance|clamp/i;
 
 async function loadFixture(fileName: string): Promise<LoadResult> {
   const bytes = await readFile(path.join(FIXTURES_DIR, fileName));
@@ -407,20 +409,21 @@ describe("Patch_Synthesizer misses (Req 13.13)", () => {
   }
 
   it.each([
-    ["THE S!B1 SHALL equal the sum of S!A1", { "S!A1": 1 }, "only No_Errors and Bound rules"],
-    ["THE S!B2 SHALL be non-decreasing in S!A1", { "S!A1": 1 }, "only No_Errors and Bound rules"],
+    ["THE S!B1 SHALL equal the sum of S!A1", { "S!A1": 1 }, "automatic fixes cover only"],
+    ["THE S!B2 SHALL be non-decreasing in S!A1", { "S!A1": 1 }, "automatic fixes cover only"],
     ["THE S!B7 SHALL have no errors", { "S!A1": 1 }, "#VALUE!"],
     ["THE S!B4 SHALL be > 0", { "S!A1": 3 }, "strictly"],
     ["THE S!B4 SHALL be = 0", { "S!A1": 3 }, "not a lower or upper bound"],
     ["THE S!B3 SHALL be >= 0", { "S!A1": 3 }, "not a number"],
-    ["THE S!B6 SHALL have no errors", { "S!A1": 0 }, "precedent cell"],
-  ] as const)("%s has no template, and the reason names the rule", async (text, counterexample, why) => {
+    ["THE S!B6 SHALL have no errors", { "S!A1": 0 }, "a cell this formula reads"],
+  ] as const)("%s has no template, and the reason names the rule in plain words", async (text, counterexample, why) => {
     const loaded = await missWorkbook();
     const ruleSet = rules(loaded, [text]);
     const result = synthesizePatch(loaded.model, loaded.ledger, [report("R1", counterexample)], ruleSet);
     const reason = reasonOf(result);
     expect(reason).toContain("rule R1");
     expect(reason).toContain(why);
+    expect(reason).not.toMatch(JARGON);
     expect(reason.endsWith(".")).toBe(true);
   });
 
@@ -433,7 +436,9 @@ describe("Patch_Synthesizer misses (Req 13.13)", () => {
     const summary = run(loaded, cfg);
     expect(summary.failures.map((f) => f.ruleId)).toEqual(["R1"]);
     const reason = reasonOf(synthesizePatch(loaded.model, loaded.ledger, summary.failures, cfg.rules));
-    expect(reason).toBe("DreadSheet has no guard for rule R1 because only No_Errors and Bound rules have guard templates.");
+    expect(reason).toBe(
+      "DreadSheet has no automatic fix for rule R1 because automatic fixes cover only “never shows an error” rules and rules that keep an output above or below a number.",
+    );
   });
 
   it("returns a reason when failures are on more than one cell, or a rule is missing", async () => {
@@ -635,7 +640,11 @@ describe("Patch_Verifier rejections", () => {
     const patch = patchOf(synthesize(c));
     const error = await verifyError(c.loaded, patch, { ...c.cfg, timeLimitMs: 0 });
     expect(error.code).toBe("INTERRUPTED");
-    expect(error.message).toContain(patch.patchId);
+    expect(error.patchId).toBe(patch.patchId);
+    // Shown to the user as is: plain words, no internal patch id.
+    expect(error.message).toMatch(/^Verification stopped at the .+ time limit while .+, so the fix is not verified\./);
+    expect(error.message).not.toContain(patch.patchId);
+    expect(error.message).not.toMatch(JARGON);
   });
 });
 
@@ -746,7 +755,9 @@ describe("IRR(range) guard template", () => {
     expect(reasonOf(fact)).toBe(NO_AUTOMATIC_GUARD);
     // A guess read from a cell could hide a bad guess behind the convergence fallback, so no template.
     const guessed = synthesizePatch(loaded.model, loaded.ledger, [report("R1", { "S!A2": 0 })], rules(loaded, ["THE S!B2 SHALL have no errors"]));
-    expect(reasonOf(guessed)).toBe("No automatic guard available: no boundary condition cleared the counterexample while preserving loaded outputs.");
+    expect(reasonOf(guessed)).toBe(
+      "No automatic fix available: no simple condition prevented the failing example while keeping your current results.",
+    );
   });
 
   it("evaluates in a supplied HF_Instance and gives every input back", async () => {

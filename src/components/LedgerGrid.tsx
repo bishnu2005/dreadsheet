@@ -14,7 +14,7 @@
 import { Check, TriangleAlert } from "lucide-react";
 import { type CSSProperties, type KeyboardEvent, memo, type MouseEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CellKey, TrustLabel, WorkbookCell, WorkbookSheet } from "@/core/contracts";
-import type { CellDisplayState } from "./audit-state";
+import { type CellDisplayState, trustDisplay } from "./audit-state";
 import { columnIndex, columnLetters, formatScalar, isCellError } from "./format";
 import type { Highlight, WorkbookView } from "./types";
 
@@ -131,7 +131,7 @@ function titleOf(
   if (state !== undefined && state !== "real" && shown !== undefined) parts.push(`${STATE_TITLE[state]}: ${shown} (your value: ${real ?? ""})`);
   if (cell?.formula !== undefined) parts.push(`=${cell.formula}`);
   const entry = view.trust.get(key);
-  if (entry !== undefined && (state === undefined || state === "real")) parts.push(`${entry.label}: ${entry.reason}`);
+  if (entry !== undefined && (state === undefined || state === "real")) parts.push(`${trustDisplay(entry.label)}: ${entry.reason}`);
   if (view.inputByKey.has(key)) parts.push("Input: DreadSheet varies this number in tests");
   return parts.join("\n");
 }

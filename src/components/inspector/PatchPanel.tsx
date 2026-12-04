@@ -4,7 +4,7 @@ import { Check, Download, ListChecks, Minus, ShieldCheck, TriangleAlert, X } fro
 import type { ReactNode } from "react";
 import type { CellKey, VerificationReceipt } from "@/core/contracts";
 import type { PatchCandidate } from "@/worker/protocol";
-import { type ExportReadiness, familyCoverageText, isVerified } from "../audit-state";
+import { type ExportReadiness, familyCoverageText, isVerified, nameRules, verifyFailureText } from "../audit-state";
 import { formatCount, formatMs, formatScalar } from "../format";
 import { cellTitle } from "../labels";
 import type { ExportState, FuzzResult, PatchCoverage, VerifyState, WorkbookView } from "../types";
@@ -19,6 +19,10 @@ interface Props {
   readonly exportState: ExportState | undefined;
   readonly readiness: ExportReadiness;
   readonly busy: boolean;
+  /** What the disabled verify and download buttons are waiting for. */
+  readonly busyReason: string | undefined;
+  /** A rule's plain sentence, for engine text that names a rule by id. */
+  readonly sentenceOf: (ruleId: string) => string | undefined;
   readonly onPickSubject: (subjectKey: CellKey) => void;
   /** Scrolls the grid to a cell and marks it. */
   readonly onJump: (key: CellKey) => void;
@@ -162,8 +166,8 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
         <div className="ds-warning space-y-1 px-2 py-1.5 text-xs font-semibold">
           {remaining > 0 ? (
             <p>
-              {remaining} {remaining === 1 ? "broken rule has" : "broken rules have"} no verified fix of {remaining === 1 ? "its" : "their"} own (
-              {coverage.unpatchedRuleIds.join(", ")}).
+              {remaining} {remaining === 1 ? "broken rule has" : "broken rules have"} no verified fix of {remaining === 1 ? "its" : "their"} own:{" "}
+              {coverage.unpatchedRuleIds.map((ruleId) => `“${props.sentenceOf(ruleId) ?? ruleId}”`).join(", ")}.
             </p>
           ) : null}
           {coverage.uncoveredFamilies.map((family) => (
@@ -216,7 +220,13 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
 
       <div className="flex flex-wrap items-center gap-3">
         {toVerify > 0 ? (
-          <button type="button" onClick={props.onVerifyAll} disabled={props.busy} className={BUTTON_SECONDARY}>
+          <button
+            type="button"
+            onClick={props.onVerifyAll}
+            disabled={props.busy}
+            aria-describedby={props.busy ? "patch-busy" : undefined}
+            className={BUTTON_SECONDARY}
+          >
             <ListChecks size={14} aria-hidden />
             Verify all ({toVerify})
           </button>
@@ -225,7 +235,7 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
           type="button"
           onClick={props.onExport}
           disabled={props.busy || !readiness.ready}
-          aria-describedby={readiness.ready ? undefined : "export-blocked"}
+          aria-describedby={!readiness.ready ? "export-blocked" : props.busy ? "patch-busy" : undefined}
           className={coverage.verdict === "verified" ? BUTTON_PRIMARY : BUTTON_SECONDARY}
         >
           <Download size={14} aria-hidden />
@@ -238,26 +248,39 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
                 : "Download partially patched .xlsx"}
         </button>
       </div>
+      {/* Every disabled button here gets its reason in words: busy first, then why the download waits. */}
+      {props.busy && props.busyReason !== undefined ? (
+        <p id="patch-busy" className="text-xs font-semibold text-pencil">
+          {props.busyReason}
+        </p>
+      ) : null}
       {!readiness.ready ? (
         <p id="export-blocked" className="text-xs font-semibold text-pencil">
-          {readiness.reason}
+          Download: {readiness.reason}
         </p>
-      ) : props.busy ? (
-        <p className="text-xs font-semibold text-pencil">Wait for the current task to finish.</p>
       ) : null}
 
-      {exportState?.status === "done" ? <ExportReport state={exportState} onJump={props.onJump} /> : null}
+      {exportState?.status === "done" ? <ExportReport state={exportState} onJump={props.onJump} sentenceOf={props.sentenceOf} /> : null}
       {exportState?.status === "error" ? (
         <p role="alert" className="text-xs font-bold">
-          Not exported: {exportState.message}
+          Not exported: {nameRules(exportState.message, props.sentenceOf)}
         </p>
       ) : null}
     </section>
   );
 }
 
-function ExportReport({ state, onJump }: { readonly state: Extract<ExportState, { status: "done" }>; readonly onJump: (key: CellKey) => void }) {
+function ExportReport({
+  state,
+  onJump,
+  sentenceOf,
+}: {
+  readonly state: Extract<ExportState, { status: "done" }>;
+  readonly onJump: (key: CellKey) => void;
+  readonly sentenceOf: (ruleId: string) => string | undefined;
+}) {
   const { coverage } = state;
+  const alsoPassing = coverage.alsoPassingRuleIds.map((ruleId) => `“${sentenceOf(ruleId) ?? ruleId}”`).join(", ");
   const receipt = state.receipts[0];
   return (
     <div className={`space-y-1.5 border-2 p-2.5 text-xs ${state.fullyPatched ? "border-cool" : "ds-warning"}`}>
@@ -268,7 +291,7 @@ function ExportReport({ state, onJump }: { readonly state: Extract<ExportState, 
         DreadSheet opened the downloaded file again and re-ran the audit on it: {coverage.patched} of {coverage.failures} broken{" "}
         {coverage.failures === 1 ? "rule is" : "rules are"} fixed by a verified patch of {coverage.failures === 1 ? "its" : "their"} own.
         {coverage.alsoPassingRuleIds.length > 0
-          ? ` ${coverage.alsoPassingRuleIds.join(", ")} also ${coverage.alsoPassingRuleIds.length === 1 ? "passes" : "pass"} now, through a fix on a cell ${coverage.alsoPassingRuleIds.length === 1 ? "it reads" : "they read"}.`
+          ? ` ${alsoPassing} also ${coverage.alsoPassingRuleIds.length === 1 ? "passes" : "pass"} now, through a fix on a cell ${coverage.alsoPassingRuleIds.length === 1 ? "it reads" : "they read"}, but ${coverage.alsoPassingRuleIds.length === 1 ? "has" : "have"} no verified fix of ${coverage.alsoPassingRuleIds.length === 1 ? "its" : "their"} own.`
           : ""}
       </p>
       {coverage.familyCells > 0 ? <p className="text-ink">{familyCoverageText(coverage)}.</p> : null}
@@ -345,10 +368,8 @@ function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; re
       <section className="space-y-2">
         {title}
         <div className="border-2 border-dashed border-ink p-3 text-sm">
-          <p className="ds-condensed mb-1 text-[11px] font-bold">
-            No automatic fix · {candidate.ruleIds.length === 1 ? "rule" : "rules"} {candidate.ruleIds.join(", ")}
-          </p>
-          <p>{candidate.reason}</p>
+          <p className="ds-condensed mb-1 text-[11px] font-bold">No automatic fix</p>
+          <p>{nameRules(candidate.reason ?? "", props.sentenceOf)}</p>
         </div>
       </section>
     );
@@ -374,7 +395,7 @@ function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; re
           </p>
         </div>
       </div>
-      <p className="text-xs text-pencil">{patch.rationale}</p>
+      <p className="text-xs text-pencil">{nameRules(patch.rationale, props.sentenceOf)}</p>
       {candidate.family !== undefined && candidate.family.cells > 1 ? (
         <p className="ds-warning px-2 py-1.5 text-xs font-semibold">
           {candidate.family.range} repeats this formula in {formatCount(candidate.family.cells)} cells. This fix changes {candidate.subjectKey} only, so
@@ -389,16 +410,27 @@ function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; re
             Fix verified
           </span>
         ) : (
-          <button type="button" onClick={() => props.onVerify(candidate)} disabled={props.busy} className={BUTTON_PRIMARY}>
+          <button
+            type="button"
+            onClick={() => props.onVerify(candidate)}
+            disabled={props.busy}
+            aria-describedby={props.busy ? "verify-busy" : undefined}
+            className={BUTTON_PRIMARY}
+          >
             <ShieldCheck size={14} aria-hidden />
             {verification?.status === "running" ? "Verifying…" : "Verify fix"}
           </button>
         )}
+        {!fixed && props.busy && props.busyReason !== undefined ? (
+          <p id="verify-busy" className="self-center text-xs font-semibold text-pencil">
+            {props.busyReason}
+          </p>
+        ) : null}
       </div>
 
       {verification?.status === "error" ? (
         <p role="alert" className="text-xs font-bold">
-          Not verified: {verification.message}
+          Not verified: {nameRules(verification.message, props.sentenceOf)}
         </p>
       ) : null}
 
@@ -434,7 +466,7 @@ function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; re
             />
           </ul>
           {receipt.remainingFailure !== undefined ? (
-            <p className="font-semibold text-red-ink">{receipt.remainingFailure.errorMessage ?? `Rule ${receipt.remainingFailure.ruleId} still breaks.`}</p>
+            <p className="font-semibold text-red-ink">{verifyFailureText(receipt, props.sentenceOf)}</p>
           ) : null}
           <TechnicalDetails>
             <dt className="text-pencil">Rules checked</dt>

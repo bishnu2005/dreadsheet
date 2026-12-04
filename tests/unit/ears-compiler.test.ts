@@ -220,7 +220,7 @@ describe("compileRules: operand resolution", () => {
     const text = "WHEN Edge!B3 > 0 THE edge!d2 SHALL have no errors";
     const error = compileError(EDGE, text);
     expect(error.offset).toBe(text.indexOf("edge!d2"));
-    expect(error.message).toBe("The subject Edge!D2 cannot be fuzzed because the Trust Ledger labels it Unsupported.");
+    expect(error.message).toBe("The output Edge!D2 cannot be tested because DreadSheet does not evaluate it (Unsupported).");
   });
 
   it("rejects a defined name whose cell is Unsupported, but allows Unsupported non-subject operands (Req 7.7)", async () => {
@@ -239,7 +239,7 @@ describe("compileRules: operand resolution", () => {
       error: {
         source: text,
         offset: 4,
-        message: "The subject Dynamic (Data!B1) cannot be fuzzed because the Trust Ledger labels it Unsupported.",
+        message: "The output Dynamic (Data!B1) cannot be tested because DreadSheet does not evaluate it (Unsupported).",
       },
     });
     const allowed = compileRules(["WHEN Dynamic > 0 THE Data!C1 SHALL be >= 0"], loaded.model, loaded.ledger);

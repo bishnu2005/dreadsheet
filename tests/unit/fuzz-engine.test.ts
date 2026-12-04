@@ -307,6 +307,9 @@ describe("pre-run rejections (Req 11.7, 11.8)", () => {
     expect(error.message).toContain("R2");
     expect(error.message).toContain("S!B1");
     expect(error.message).toContain(subject);
+    // The message reaches the Logic Rules list as is: plain words.
+    expect(error.message).toContain("cannot be tested");
+    expect(error.message).not.toMatch(/fuzz/i);
     expect(spy.checkParams).toEqual([]);
     expect(snapshot(loaded)).toStrictEqual(before);
   });

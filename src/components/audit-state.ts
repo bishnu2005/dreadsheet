@@ -5,13 +5,19 @@
  *
  * Only type imports from `@/`: Vitest runs these files without the alias.
  */
-import type { CellKey, FuzzFailureReport, WorkbookWarning } from "@/core/contracts";
+import type { CellKey, FuzzFailureReport, TrustLabel, VerificationReceipt, WorkbookWarning } from "@/core/contracts";
 import type { FamilySpan, ParityWarning, PatchCandidate, RuleOutcome, UncoveredFamily } from "@/worker/protocol";
-import { formatCount } from "./format";
+import { formatCount, formatMonotonicDrop } from "./format";
 import type { InspectorTab, RuleRow, VerifyState } from "./types";
 
 function plural(count: number, one: string, many = `${one}s`): string {
   return count === 1 ? one : many;
+}
+
+/** "A", "A and B", "A, B, and C". */
+function joinWords(items: readonly string[]): string {
+  if (items.length <= 2) return items.join(" and ");
+  return `${items.slice(0, -1).join(", ")}, and ${items[items.length - 1]}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -304,12 +310,33 @@ export function replayStepMs(steps: number): number {
   return Math.min(REPLAY_STEP_MS, Math.floor(REPLAY_TOTAL_MS / (steps - 1)));
 }
 
+export interface BusyInput {
+  readonly workerDown: boolean;
+  /** File name being read, if any. */
+  readonly loading: string | undefined;
+  readonly running: boolean;
+  readonly cancelling: boolean;
+  readonly verifying: boolean;
+  readonly exporting: boolean;
+}
+
+/** What every control disabled "while busy" is waiting for, in plain words; `undefined` when nothing runs. */
+export function busyReason(input: BusyInput): string | undefined {
+  if (input.workerDown) return "DreadSheet's background worker stopped. Reload the page to continue.";
+  if (input.loading !== undefined) return `Wait for ${input.loading} to finish opening.`;
+  if (input.running) return input.cancelling ? "Wait: the audit stops after the current rule." : "Wait for the audit to finish, or press Stop.";
+  if (input.verifying) return "Wait for the fix being verified to finish.";
+  if (input.exporting) return "Wait for the patched file to finish writing.";
+  return undefined;
+}
+
 export interface AuditBlockInput {
   readonly hasWorkbook: boolean;
   readonly formulaCount: number;
   readonly enabledRules: number;
   readonly seedValid: boolean;
-  readonly busy: boolean;
+  /** `busyReason(...)`: set while another task runs. */
+  readonly busyReason: string | undefined;
 }
 
 /** Why Start audit is disabled, in plain words; `undefined` when it is enabled. */
@@ -318,8 +345,67 @@ export function auditBlockedReason(input: AuditBlockInput): string | undefined {
   if (input.formulaCount === 0) return "No formulas in this workbook to test";
   if (input.enabledRules === 0) return "No rules selected. Add or tick a rule in Logic Rules";
   if (!input.seedValid) return "The test ID must be a whole number (Technical details)";
-  if (input.busy) return "Wait for the current task to finish";
-  return undefined;
+  return input.busyReason;
+}
+
+// ---------------------------------------------------------------------------
+// Plain language for engine text
+// ---------------------------------------------------------------------------
+
+/** "rule I2", "rules I1 and I2", "Rule R1", "rules I1, I2, and I3": ids only right after the word "rule". */
+const RULE_LIST = /\b[Rr]ules? ((?:[IR]\d+)(?:(?:, and |, | and )(?:[IR]\d+))*)\b/g;
+
+/**
+ * Engine and worker messages name rules by id (`rule I2`); on screen each id
+ * becomes the rule's plain sentence in quotes. A cell address that looks like
+ * an id (`S!R2`) is never touched, nor is a list with an unknown id.
+ */
+export function nameRules(text: string, sentenceOf: (ruleId: string) => string | undefined): string {
+  return text.replace(RULE_LIST, (match: string, list: string) => {
+    const parts = list.split(/(, and |, | and )/);
+    const named = parts.map((part, i) => {
+      if (i % 2 === 1) return part;
+      const sentence = sentenceOf(part);
+      return sentence === undefined ? undefined : `“${sentence}”`;
+    });
+    return named.some((part) => part === undefined) ? match : named.join("");
+  });
+}
+
+const TRUST_DISPLAY: Readonly<Record<TrustLabel, string>> = {
+  Verified: "Verified",
+  Divergent: "Divergent",
+  Unsupported: "Unsupported",
+  "No oracle": "No Excel value",
+};
+
+/** The Trust Ledger label as the grid and the toolbar show it. */
+export function trustDisplay(label: TrustLabel): string {
+  return TRUST_DISPLAY[label];
+}
+
+/** How many changed cells a sentence lists before summarizing. */
+const MAX_LISTED = 3;
+
+/**
+ * Why a verification did not pass, in plain words: the rule the fixed formula
+ * still breaks (with both points of a "never drops" rule), or the cells whose
+ * current values the fix would change. `undefined` when the receipt passed.
+ */
+export function verifyFailureText(receipt: VerificationReceipt, sentenceOf: (ruleId: string) => string | undefined): string | undefined {
+  const failure = receipt.remainingFailure;
+  if (failure === undefined) return undefined;
+  // The Preservation_Property report starts with "Patch <id> changes" (patch-verifier.ts).
+  if (failure.errorMessage?.startsWith(`Patch ${receipt.patchId} changes`) === true) {
+    const cells = Object.keys(failure.observed);
+    const shown = cells.slice(0, MAX_LISTED);
+    const more = cells.length - shown.length;
+    return `The fixed formula changes your current results in ${joinWords(more > 0 ? [...shown, `${formatCount(more)} more cells`] : shown)}.`;
+  }
+  const rule = sentenceOf(failure.ruleId);
+  const name = rule === undefined ? `rule ${failure.ruleId}` : `“${rule}”`;
+  const drop = failure.monotonicPair === undefined ? "" : `: ${formatMonotonicDrop(failure.monotonicPair)}`;
+  return `The fixed formula still breaks ${name}${drop}.`;
 }
 
 const PROMINENT_CODES: ReadonlySet<WorkbookWarning["code"]> = new Set(["VBA_PRESENT", "DATE_1904", "PIVOT_PRESENT"]);

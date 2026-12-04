@@ -161,8 +161,9 @@ function isSafeSeed(seed: unknown): seed is number {
   return typeof seed === "number" && Number.isSafeInteger(seed);
 }
 
+/** "rule I1", "rules I1 and I2", "rules I1, I2, and I3": the UI swaps each id for the rule's sentence. */
 function listed(ruleIds: readonly string[]): string {
-  return ruleIds.length <= 1 ? `rule ${ruleIds.join("")}` : `rules ${ruleIds.join(", ")}`;
+  return `${ruleIds.length === 1 ? "rule" : "rules"} ${joinList(ruleIds)}`;
 }
 
 function joinList(items: readonly string[]): string {
@@ -360,7 +361,7 @@ export class Session {
       for (const [index, rule] of toRun.entries()) {
         hooks.onProgress?.({ runsCompleted, numRuns: plannedRuns, rulesDone: index, ruleCount: toRun.length, nextRuleId: rule.ast.id });
         await hooks.yieldControl?.();
-        if (hooks.isCancelled?.() === true) throw new SessionError("CANCELLED", `Fuzz ${jobId} was cancelled after ${index} of ${toRun.length} rules.`);
+        if (hooks.isCancelled?.() === true) throw new SessionError("CANCELLED", `The audit was stopped after ${index} of ${toRun.length} rules.`);
 
         let scoped = open.get(rule.subjectKey);
         if (scoped === undefined) {
@@ -516,10 +517,12 @@ export class Session {
     const started = now();
     const audit = this.audit;
     if (audit === undefined) throw new SessionError("PATCH_NOT_VERIFIED", "Run an audit and verify a fix before exporting.");
-    if (patchIds.length === 0) throw new SessionError("PATCH_NOT_VERIFIED", "No verified patch was selected for export.");
+    if (patchIds.length === 0) throw new SessionError("PATCH_NOT_VERIFIED", "No verified fix was selected for the download.");
     const patches = patchIds.map((patchId) => {
       const entry = this.verified.get(patchId);
-      if (entry === undefined) throw new SessionError("PATCH_NOT_VERIFIED", `Patch ${patchId} has no verification receipt in this session.`);
+      if (entry === undefined) {
+        throw new SessionError("PATCH_NOT_VERIFIED", "A selected fix was not verified in this audit. Verify it again before downloading.");
+      }
       return entry;
     });
     const written = await exportPatched(loaded.bytes, loaded.result.model, patches);
@@ -527,7 +530,7 @@ export class Session {
 
     const reloaded = await loadWorkbook(written.bytes, loaded.fileName);
     if (isLoadError(reloaded)) {
-      throw new SessionError("ENGINE_FAILED", `The patched workbook did not load again (${reloaded.code}): ${reloaded.message}`);
+      throw new SessionError("ENGINE_FAILED", `The patched workbook could not be opened again for the check: ${reloaded.message}`);
     }
     // A rule counts as patched only through a verified patch of its own (the receipt's checked rules).
     const ownPatched = new Set(patches.flatMap((entry) => entry.receipt.ruleIdsChecked));
@@ -590,7 +593,7 @@ export class Session {
           open.delete(rule.subjectKey);
         }
         if (isFuzzPreError(summary)) {
-          throw new SessionError("ENGINE_FAILED", `Rule ${rule.ast.id} could not be fuzzed on the patched workbook: ${summary.message}`);
+          throw new SessionError("ENGINE_FAILED", `Rule ${rule.ast.id} could not be re-tested on the patched workbook: ${summary.message}`);
         }
         this.tally(audit, rule, summary, ownPatched, { failed, patchedRuleIds, unpatchedRuleIds, alsoPassingRuleIds, regressions });
       }
@@ -654,7 +657,7 @@ export class Session {
     if (regressions.length > 0) {
       throw new SessionError(
         "PATCH_NOT_VERIFIED",
-        `The verified patches break ${listed(regressions)} when written together, so the workbook was not exported.`,
+        `Applied together, the verified fixes break ${listed(regressions)}, so the workbook was not exported.`,
       );
     }
 
@@ -677,7 +680,7 @@ export class Session {
     if (changed.length > 0 && this.passesAsLoaded(audit)) {
       throw new SessionError(
         "PATCH_NOT_VERIFIED",
-        `The patched workbook changes the loaded value of ${changed.slice(0, 3).join(", ")}` +
+        `The patched workbook changes your current value of ${changed.slice(0, 3).join(", ")}` +
           `${changed.length > 3 ? ` and ${changed.length - 3} more cells` : ""}, so it was not exported.`,
       );
     }

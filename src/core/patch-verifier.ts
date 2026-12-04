@@ -92,7 +92,7 @@ export const VERIFY_NUM_RUNS = 200;
 
 /** Reason when no guard template clears a failure (one sentence, shown as is). */
 export const NO_AUTOMATIC_GUARD =
-  "No automatic guard available: no boundary condition cleared the counterexample while preserving loaded outputs.";
+  "No automatic fix available: no simple condition prevented the failing example while keeping your current results.";
 
 /**
  * ExcelJS 4.4 exposes no runtime version. `package.json` pins `exceljs` to
@@ -568,7 +568,7 @@ class Analyzer {
     this.scratch.use(counterexample);
     const value = this.scratch.value(this.subject.key);
     if (!isCellError(value)) {
-      return miss(`${this.subject.label} is ${formatScalar(value)} under the counterexample, not an error`);
+      return miss(`${this.subject.label} is ${formatScalar(value)} with the failing test values, not an error`);
     }
     return this.errorGuard(value.code, counterexample);
   }
@@ -579,13 +579,13 @@ class Analyzer {
     if (isCellError(value)) return this.errorGuard(value.code, counterexample);
     if (this.subject.divisor !== undefined && op === ">=" && bound === 0) return this.divisorGuard(counterexample);
     if (numeric(value) === undefined) {
-      return miss(`${this.subject.label} is ${formatScalar(value)} under the counterexample, not a number`);
+      return miss(`${this.subject.label} is ${formatScalar(value)} with the failing test values, not a number`);
     }
     if (op === ">=") return { kind: "clamp", fn: "MAX", bound };
     if (op === "<=") return { kind: "clamp", fn: "MIN", bound };
     if (op === ">" || op === "<") {
       return miss(
-        `a MAX or MIN clamp can hold ${this.subject.label} at ${formatNumber(bound)} ` +
+        `capping ${this.subject.label} with MAX or MIN can keep it at ${formatNumber(bound)} ` +
           `but not strictly beyond it, as "${op} ${formatNumber(bound)}" requires`,
       );
     }
@@ -597,7 +597,7 @@ class Analyzer {
       return this.subject.divisor !== undefined ? this.divisorGuard(counterexample) : this.zeroDivisorGuard(counterexample);
     }
     if (code === "#NUM!") return this.argumentGuard(counterexample);
-    return miss(`${this.subject.label} is ${code} under the counterexample, and only #DIV/0! and #NUM! have guard templates`);
+    return miss(`${this.subject.label} is ${code} with the failing test values, and automatic fixes cover only #DIV/0! and #NUM!`);
   }
 
   /** Requirement 13.3, 13.4: `IF(<divisor><=0,...)` on a Non_Negative_Division_Subject. */
@@ -609,7 +609,7 @@ class Analyzer {
     const number = numeric(value);
     const text = this.text(divisor);
     if (number === undefined || number > 0) {
-      return miss(`its divisor ${text} is ${formatScalar(value)} under the counterexample, so a guard on ${text}<=0 would not change the result`);
+      return miss(`its divisor ${text} is ${formatScalar(value)} with the failing test values, so a check for ${text}<=0 would not change the result`);
     }
     return { kind: "guard", condition: `${this.operandText(divisor)}<=0`, because: `instead of dividing by a zero or negative ${text}` };
   }
@@ -626,8 +626,8 @@ class Analyzer {
       }
     }
     return miss(
-      `${this.subject.label} is #DIV/0! under the counterexample but no divisor written in its formula is 0 there, ` +
-        "so the division by zero happens in a precedent cell",
+      `${this.subject.label} is #DIV/0! with the failing test values but no divisor written in its formula is 0 there, ` +
+        "so the division by zero happens in a cell this formula reads; fix that cell instead",
     );
   }
 
@@ -693,11 +693,14 @@ class Analyzer {
       }
       return {
         kind: "miss",
-        why: `${call.name} returns #NUM! under the counterexample and no argument guard clears it`,
+        why: `${call.name} returns #NUM! with the failing test values and no check on its arguments prevents it`,
         sentence: NO_AUTOMATIC_GUARD,
       };
     }
-    return miss(`${this.subject.label} is #NUM! under the counterexample, but no function call written in its formula raises it`);
+    return miss(
+      `${this.subject.label} is #NUM! with the failing test values, but no function written in its formula raises it, ` +
+        "so the error comes from a cell this formula reads",
+    );
   }
 }
 
@@ -835,11 +838,11 @@ export function synthesizePatch(
   options: SynthesisOptions = {},
 ): SynthesisResult {
   const ruleIds = [...new Set(failures.map((failure) => failure.ruleId))];
-  const cannot = (why: string): SynthesisResult => ({ reason: `DreadSheet cannot patch ${rulesPhrase(ruleIds)} because ${why}.` });
-  if (failures.length === 0) return { reason: "DreadSheet has no failing rule to patch." };
+  const cannot = (why: string): SynthesisResult => ({ reason: `DreadSheet cannot fix ${rulesPhrase(ruleIds)} because ${why}.` });
+  if (failures.length === 0) return { reason: "DreadSheet has no failing rule to fix." };
   const fallbackValue: unknown = guardFallback ?? 0;
   if (typeof fallbackValue !== "number" || !Number.isFinite(fallbackValue)) {
-    return cannot(`the guard fallback must be a finite number, not ${String(fallbackValue)}`);
+    return cannot(`the fallback value must be a finite number, not ${String(fallbackValue)}`);
   }
   const fallback = formatNumber(fallbackValue);
 
@@ -854,7 +857,7 @@ export function synthesizePatch(
     const key = operandKey(model, rule.subject);
     if (key === undefined) return cannot(`the subject of rule ${rule.id} is not a cell of the workbook`);
     if (subjectKey !== undefined && key !== subjectKey) {
-      return cannot(`the failures are on more than one cell (${subjectKey} and ${key}); patch one cell at a time`);
+      return cannot(`the failures are on more than one cell (${subjectKey} and ${key}); fix one cell at a time`);
     }
     subjectKey = key;
     subjectOperand ??= rule.subject;
@@ -870,7 +873,7 @@ export function synthesizePatch(
     for (const key of Object.keys(failure.counterexample) as CellKey[]) {
       const input = cells.get(key);
       if (input === undefined || input.formula !== undefined) {
-        return cannot(`the counterexample of rule ${failure.ruleId} sets ${key}, which is not a value cell of the workbook`);
+        return cannot(`the failing example of rule ${failure.ruleId} sets ${key}, which is not a value cell of the workbook`);
       }
     }
   }
@@ -895,7 +898,7 @@ export function synthesizePatch(
   const scratch = new Scratch(hf, cells);
   try {
     const sheet = hf.getSheetId(cell.ref.sheet);
-    if (sheet === undefined) return cannot(`sheet ${cell.ref.sheet} is missing from the HF_Instance`);
+    if (sheet === undefined) return cannot(`sheet ${cell.ref.sheet} is missing from the formula engine`);
     const analyzer = new Analyzer(scratch, { key: subjectKey, label, cell: { ...cell, formula }, sheet, root, divisor });
     const plan = new PatchPlan();
     for (const failure of failures) {
@@ -907,15 +910,15 @@ export function synthesizePatch(
           ? analyzer.noErrors(failure.counterexample)
           : shape.kind === "bound"
             ? analyzer.bound(shape.op, shape.value, failure.counterexample)
-            : miss("only No_Errors and Bound rules have guard templates");
+            : miss("automatic fixes cover only “never shows an error” rules and rules that keep an output above or below a number");
       if (outcome.kind === "miss") {
-        return { reason: outcome.sentence ?? `DreadSheet has no guard for rule ${rule.id} because ${outcome.why}.` };
+        return { reason: outcome.sentence ?? `DreadSheet has no automatic fix for rule ${rule.id} because ${outcome.why}.` };
       }
       plan.add(outcome, rule.id);
     }
     const afterFormula = plan.formula(formula, fallback);
     if (!acceptedByEngine(scratch, afterFormula, sheet)) {
-      return cannot(`HyperFormula rejects the guarded formula ${afterFormula}`);
+      return cannot(`the formula engine rejects the fixed formula ${afterFormula}`);
     }
     return {
       patch: {
@@ -1170,7 +1173,7 @@ function checkPreservation(
       return verifyError(
         patch.patchId,
         "INTERRUPTED",
-        `The ${before.timeLimitMs} ms time limit stopped the preservation check of patch ${patch.patchId}, so it is not verified.`,
+        interruptedMessage(before.timeLimitMs, "checking that your current results stay the same"),
       );
     }
   } finally {
@@ -1186,12 +1189,21 @@ function checkPreservation(
   return { holds: false, failure: changedReport(loadedAssignment(original, config), loadedChanges, "in the workbook as loaded,", run) };
 }
 
-function interrupted(patch: PatchProposal, config: FuzzJobConfig, stage: string): PatchVerifyError {
-  return verifyError(
-    patch.patchId,
-    "INTERRUPTED",
-    `The ${config.timeLimitMs} ms time limit stopped ${stage} for patch ${patch.patchId}, so it is not verified.`,
+/** "2.5 s" or "500 ms": the time limit as the user reads it. */
+function limitText(timeLimitMs: number): string {
+  return timeLimitMs >= 1000 ? `${Number((timeLimitMs / 1000).toFixed(2))} s` : `${timeLimitMs} ms`;
+}
+
+/** Shown to the user as is, so it names no internal id; the error's `patchId` carries the patch. */
+function interruptedMessage(timeLimitMs: number, stage: string): string {
+  return (
+    `Verification stopped at the ${limitText(timeLimitMs)} time limit while ${stage}, so the fix is not verified. ` +
+    "Large workbooks can need more time than DreadSheet allows."
   );
+}
+
+function interrupted(patch: PatchProposal, config: FuzzJobConfig, stage: string): PatchVerifyError {
+  return verifyError(patch.patchId, "INTERRUPTED", interruptedMessage(config.timeLimitMs, stage));
 }
 
 function runVerification(
@@ -1205,7 +1217,7 @@ function runVerification(
   // The same job on the original workbook recovers each shrunk counterexample and its Replay_Token.
   const baseline = runFuzzJob(original.model, original.hf, original.ledger, config, now);
   if (isFuzzPreError(baseline)) return fromPreError(patch.patchId, baseline);
-  if (baseline.interrupted) return interrupted(patch, config, "the fuzz job on the original workbook");
+  if (baseline.interrupted) return interrupted(patch, config, "re-running the audit on your original workbook");
 
   // As many fresh runs as the job itself (at least VERIFY_NUM_RUNS): a re-audit with the same
   // seed, inputs, and rules makes exactly these runs, so it cannot find a break this check missed.
@@ -1238,7 +1250,7 @@ function runVerification(
   const fresh = runFuzzJob(patched.model, patched.hf, patched.ledger, { ...config, numRuns: freshRuns }, now);
   if (isFuzzPreError(fresh)) return fromPreError(patch.patchId, fresh);
   if (fresh.failures.length > 0) return receipt(false, fresh.failures[0]);
-  if (fresh.interrupted) return interrupted(patch, config, "the fresh runs on the patched workbook");
+  if (fresh.interrupted) return interrupted(patch, config, "running new tests on the fixed workbook");
 
   // Preservation_Property: VERIFY_NUM_RUNS seeded assignments, then the workbook as loaded.
   const preservation = checkPreservation(original, patched, patch, target, { ...config, numRuns: VERIFY_NUM_RUNS });
@@ -1272,12 +1284,12 @@ export async function verifyPatch(
       built.push(rebuild(model));
       built.push(rebuild(patchedModel));
     } catch (error) {
-      return verifyError(patch.patchId, "ENGINE_FAILED", `HyperFormula could not rebuild the workbook: ${errorText(error)}`);
+      return verifyError(patch.patchId, "ENGINE_FAILED", `The formula engine could not rebuild the workbook: ${errorText(error)}`);
     }
     const [original, patched] = built;
     if (!patched.hf.validateFormula(`=${engineFormula(patch.afterFormula)}`)) {
       const key = cellKey(target.cell);
-      return verifyError(patch.patchId, "INVALID_PATCH", `HyperFormula cannot parse ${patch.afterFormula} for ${key}.`, key);
+      return verifyError(patch.patchId, "INVALID_PATCH", `The formula engine cannot parse the fixed formula ${patch.afterFormula} for ${key}.`, key);
     }
     return runVerification(original, patched, patch, target.cell, config, now);
   } finally {

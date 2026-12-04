@@ -162,6 +162,7 @@ export default function ScanPanel({ view, focus, intentional, onFocus, onToggleI
                 <button
                   type="button"
                   disabled={warning.cell === undefined}
+                  title={warning.cell === undefined ? "This warning is about the whole file, not one cell, so there is nothing to show in the grid." : "Show this cell in the grid"}
                   onClick={() => {
                     if (warning.cell !== undefined) onSelectCell(refKey(warning.cell));
                   }}

@@ -51,6 +51,19 @@ dependencies. `tests/properties/` has 0 diff lines; `UNLOCK_PROPERTIES` was neve
 - Open for the user: `design-system.md` still bans the landing page and lists the old palette (now also
   the `cool` token); formula families are counted, not auto-guarded; IRR non-convergence (no plugin yet);
   2.5 s rule/verify limit on large models; browser check not run (prompt ruled out CDP scripts).
+- Follow-up commit (user asked for gaps 2 and 3, TDD again, red run: 19 failures):
+  - Plain language at the source: verifier reasons/messages ("with the failing test values", "a cell this
+    formula reads", "No automatic fix available: ...", interrupted messages name the stage and no patch
+    id), fuzz-engine and compiler 7.7 messages ("cannot be tested"), session export/cancel messages.
+    UI: `nameRules` swaps "rule I2" for the rule's sentence (never a cell address like `S!R2`),
+    `verifyFailureText` replaces raw `errorMessage`, `trustDisplay` shows "No oracle" as "No Excel value",
+    rule ids moved to hover on the Logic Rules list. Unit tests updated: 2 compiler, 4 verifier, 1 fuzz.
+  - Disabled controls: `busyReason` gives the specific wait reason; shown next to Upload/Start audit
+    (one toolbar line), rule checkboxes/remove, Verify fix/Verify all/Download, the test ID field; titles on
+    step buttons and cell-less warnings; visible note for the fixed input selector.
+  - Gap 1 stays open by decision: P3 requires `NO_SUCH_FUNCTION()` + saved value = Divergent.
+  - Verified: typecheck, lint 0, test 538/538, test:props 12/12, test:hooks 34/34, build, stub 60/60; a
+    temporary Node scan of 37 real reason/verify/outcome texts from 6 audit workbooks found 0 jargon hits.
 
 ## Scale limits, windowed grid, IRR patches ([fix-scale-patch])
 

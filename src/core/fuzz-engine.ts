@@ -402,24 +402,24 @@ function prepareInput(index: WorkbookIndex, hf: HfInstance, input: FuzzInput, se
   const name = at?.key ?? describeRef(ref);
   const cell = at === undefined ? undefined : index.cell(at.key);
   if (at === undefined || cell === undefined) {
-    reject("INPUT_NOT_FOUND", `Fuzz input ${name} is not a cell with a value in the workbook.`, {
+    reject("INPUT_NOT_FOUND", `Input ${name} is not a cell with a value in the workbook.`, {
       ...(at === undefined ? {} : { cell: at.key }),
     });
   }
   if (cell.formula !== undefined) {
-    const message = `Fuzz input ${at.key} holds the formula ${cell.formula}; only value cells can be fuzzed.`;
+    const message = `Input ${at.key} holds the formula ${cell.formula}; only cells that hold a value can be varied.`;
     reject("INPUT_IS_FORMULA", message, { cell: at.key });
   }
   if (cell.readError !== undefined) {
-    reject("INPUT_UNREADABLE", `Fuzz input ${at.key} could not be read from the file: ${cell.readError}`, {
+    reject("INPUT_UNREADABLE", `Input ${at.key} could not be read from the file: ${cell.readError}`, {
       cell: at.key,
     });
   }
-  if (seen.has(at.key)) reject("INVALID_CONFIG", `Fuzz input ${at.key} is listed more than once.`, { cell: at.key });
+  if (seen.has(at.key)) reject("INVALID_CONFIG", `Input ${at.key} is listed more than once.`, { cell: at.key });
   seen.add(at.key);
   const arbitrary = buildArbitrary(input.domain);
   if (isDomainError(arbitrary)) {
-    reject("INVALID_DOMAIN", `Fuzz input ${at.key}: ${arbitrary.message}`, { cell: at.key });
+    reject("INVALID_DOMAIN", `Input ${at.key}: ${arbitrary.message}`, { cell: at.key });
   }
   return { cell: at, arbitrary, original: hf.getCellSerialized(at.address) };
 }
@@ -510,7 +510,7 @@ class RulePreparer {
       varied.kind === "cell" ? this.inputs.find((candidate) => candidate.cell.key === varied.cell.key) : undefined;
     if (varied.kind !== "cell" || input === undefined) {
       const name = varied.kind === "cell" ? varied.cell.key : "a literal";
-      return this.fail(`varies ${name}, which is not one of the fuzz inputs`);
+      return this.fail(`varies ${name}, which is not one of the inputs DreadSheet varies for this rule`);
     }
     return { kind: "monotonic", subject: this.operand(predicate.subject), input };
   }
@@ -581,7 +581,7 @@ function prepareRule(index: WorkbookIndex, inputs: readonly PreparedInput[], ast
       cell.key === subject.key
         ? `its subject ${subject.key} is labeled Unsupported`
         : `its subject ${subject.key} depends on the Unsupported cell ${cell.key}`;
-    reject("UNSUPPORTED_PRECEDENT", `Rule ${ruleId} cannot be fuzzed because ${why}.`, { ruleId, cell: cell.key });
+    reject("UNSUPPORTED_PRECEDENT", `Rule ${ruleId} cannot be tested because ${why}.`, { ruleId, cell: cell.key });
   }
 
   const trigger = ast.trigger === undefined ? undefined : preparer.check(ast.trigger);

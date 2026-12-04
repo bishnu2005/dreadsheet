@@ -2,7 +2,7 @@
 
 import { ArrowDown, Check, ChevronLeft, ChevronRight, Pause, Play, Square, TriangleAlert } from "lucide-react";
 import type { CellKey, CellScalar, FuzzFailureReport } from "@/core/contracts";
-import type { AuditVerdict } from "../audit-state";
+import { type AuditVerdict, nameRules } from "../audit-state";
 import { formatCount, formatMonotonicDrop, formatMs, formatScalar } from "../format";
 import { cellName, cellTitle, describeRule } from "../labels";
 import type { FuzzResult, RuleRow, RunState, WorkbookView } from "../types";
@@ -27,6 +27,8 @@ interface Props {
   readonly playing: boolean;
   readonly canAudit: boolean;
   readonly auditBlocked: string | undefined;
+  /** A rule's plain sentence, for engine text that names a rule by id. */
+  readonly sentenceOf: (ruleId: string) => string | undefined;
   readonly onAudit: () => void;
   readonly onCancel: () => void;
   readonly onFocusFailure: (ruleId: string) => void;
@@ -77,7 +79,7 @@ function Progress({ run, onCancel }: { readonly run: RunState; readonly onCancel
 }
 
 /** Rules that did not finish, with the reason for each. */
-function Unchecked({ view, result, rules }: Pick<Props, "view" | "rules"> & { readonly result: FuzzResult }) {
+function Unchecked({ view, result, rules, sentenceOf }: Pick<Props, "view" | "rules" | "sentenceOf"> & { readonly result: FuzzResult }) {
   const rows = result.outcomes.filter((outcome) => outcome.kind === "skipped" || outcome.kind === "rejected" || outcome.kind === "interrupted");
   if (rows.length === 0) return null;
   const ruleById = new Map(rules.map((row) => [row.spec.id, row]));
@@ -89,7 +91,7 @@ function Unchecked({ view, result, rules }: Pick<Props, "view" | "rules"> & { re
         const why =
           outcome.kind === "interrupted"
             ? `Timed out after ${formatCount(outcome.runsCompleted)} tests (2.5 s per rule), so it is not a pass.`
-            : outcome.message;
+            : nameRules(outcome.message, sentenceOf);
         return (
           <li key={outcome.ruleId} className="border-l-2 border-amber pl-2">
             <span className="font-bold">{sentence}</span> <span className="text-pencil">{why}</span>
@@ -168,7 +170,7 @@ export default function TriggerPanel(props: Props) {
             {verdict.passed > 0 ? `${formatCount(verdict.passed)} held. ` : ""}A rule that did not finish is not a pass.
           </p>
         </div>
-        <Unchecked view={view} result={result} rules={props.rules} />
+        <Unchecked view={view} result={result} rules={props.rules} sentenceOf={props.sentenceOf} />
       </div>
     );
   }
@@ -218,7 +220,7 @@ export default function TriggerPanel(props: Props) {
       {verdict.unchecked > 0 ? (
         <section className="space-y-1.5">
           <h3 className={HEADING}>Couldn&apos;t check</h3>
-          <Unchecked view={view} result={result} rules={props.rules} />
+          <Unchecked view={view} result={result} rules={props.rules} sentenceOf={props.sentenceOf} />
         </section>
       ) : null}
     </div>
@@ -311,13 +313,27 @@ function Replay(props: Props & { readonly failure: FuzzFailureReport }) {
           ))
         ) : (
           <>
-            <button type="button" onClick={() => props.onStep(step - 1)} disabled={step === 0} aria-label="Previous step" className={BUTTON_SMALL}>
+            <button
+              type="button"
+              onClick={() => props.onStep(step - 1)}
+              disabled={step === 0}
+              aria-label="Previous step"
+              title={step === 0 ? "Already at the first step" : "Previous step"}
+              className={BUTTON_SMALL}
+            >
               <ChevronLeft size={14} aria-hidden />
             </button>
             <span className="border-2 border-ink bg-lime px-2 py-1 text-[11px] font-bold uppercase tabular-nums">
               {atMinimum ? "Smallest example" : `Step ${step + 1} of ${trace.length}`}
             </span>
-            <button type="button" onClick={() => props.onStep(step + 1)} disabled={atMinimum} aria-label="Next step" className={BUTTON_SMALL}>
+            <button
+              type="button"
+              onClick={() => props.onStep(step + 1)}
+              disabled={atMinimum}
+              aria-label="Next step"
+              title={atMinimum ? "Already at the smallest example" : "Next step"}
+              className={BUTTON_SMALL}
+            >
               <ChevronRight size={14} aria-hidden />
             </button>
             {atMinimum ? null : (

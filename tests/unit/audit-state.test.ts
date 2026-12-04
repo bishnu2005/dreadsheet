@@ -8,14 +8,18 @@ import {
   auditBlockedReason,
   auditSnapshot,
   auditVerdict,
+  busyReason,
   cellDisplayState,
   exportReadiness,
   familyCoverageText,
   isStale,
+  nameRules,
   narrateState,
   patchCoverage,
   prominentNotices,
   replayStepMs,
+  trustDisplay,
+  verifyFailureText,
 } from "../../src/components/audit-state";
 import type { RuleRow, VerifyState } from "../../src/components/types";
 import type { PatchCandidate, RuleOutcome } from "../../src/worker/protocol";
@@ -282,6 +286,68 @@ describe("narrateState", () => {
   });
 });
 
+describe("plain language", () => {
+  const sentences: Readonly<Record<string, string>> = {
+    I1: "Runway B5 never shows an error",
+    I2: "Cash per head B7 never shows an error",
+    I3: "Take-home B5 never drops when Gross income B2 rises",
+  };
+  const sentenceOf = (ruleId: string): string | undefined => sentences[ruleId];
+
+  it("names rules by their sentence instead of their id", () => {
+    expect(nameRules("DreadSheet has no automatic fix for rule I2 because B7 is #DIV/0! with the failing test values.", sentenceOf)).toBe(
+      "DreadSheet has no automatic fix for “Cash per head B7 never shows an error” because B7 is #DIV/0! with the failing test values.",
+    );
+    expect(nameRules("Return 0 when B4=0 instead of dividing by zero (rules I1 and I2).", sentenceOf)).toBe(
+      "Return 0 when B4=0 instead of dividing by zero (“Runway B5 never shows an error” and “Cash per head B7 never shows an error”).",
+    );
+    expect(nameRules("Applied together, the verified fixes break rules I1, I2, and I3, so the workbook was not exported.", sentenceOf)).toBe(
+      "Applied together, the verified fixes break “Runway B5 never shows an error”, “Cash per head B7 never shows an error”, and “Take-home B5 never drops when Gross income B2 rises”, so the workbook was not exported.",
+    );
+    expect(nameRules("Rule I1 cannot be tested because its subject Runway!B5 depends on the Unsupported cell Runway!B2.", sentenceOf)).toBe(
+      "“Runway B5 never shows an error” cannot be tested because its subject Runway!B5 depends on the Unsupported cell Runway!B2.",
+    );
+  });
+
+  it("leaves cell addresses that look like rule ids, and unknown rule ids, alone", () => {
+    const text = "S!R2 and Sheet!I1 feed the output; rule R9 was removed.";
+    expect(nameRules(text, sentenceOf)).toBe(text);
+  });
+
+  it("shows the No oracle label in plain words and keeps the other labels", () => {
+    expect(trustDisplay("No oracle")).toBe("No Excel value");
+    expect(trustDisplay("Verified")).toBe("Verified");
+    expect(trustDisplay("Divergent")).toBe("Divergent");
+    expect(trustDisplay("Unsupported")).toBe("Unsupported");
+  });
+
+  it("explains a failed verification without engine wording", () => {
+    const base = receipt("p1", false);
+    const stillBreaks = { ...base, remainingFailure: { ...failureOf("I1", "Runway!B5"), errorMessage: 'Rule I1 failed: "THE RunwayMonths SHALL have no errors".' } };
+    expect(verifyFailureText(stillBreaks, sentenceOf)).toBe("The fixed formula still breaks “Runway B5 never shows an error”.");
+    const drop = {
+      ...base,
+      remainingFailure: {
+        ...failureOf("I3", "Tax!B5"),
+        monotonicPair: { input: "Tax!B2" as const, inputBefore: 38_890, inputAfter: 50_001, subject: "Tax!B5" as const, subjectBefore: 35_001, subjectAfter: 35_000.7 },
+      },
+    };
+    expect(verifyFailureText(drop, sentenceOf)).toBe(
+      "The fixed formula still breaks “Take-home B5 never drops when Gross income B2 rises”: Input: 38,890 → 50,001 · Output dropped: 35,001 → 35,000.70.",
+    );
+    const changes = {
+      ...base,
+      remainingFailure: {
+        ...failureOf("I1", "Runway!B5"),
+        observed: { "Runway!B5": 0, "Runway!B9": 3 },
+        errorMessage: "Patch p1 changes Runway!B5 (8 -> 0) and Runway!B9 (4 -> 3) on an assignment where the original passes.",
+      },
+    };
+    expect(verifyFailureText(changes, sentenceOf)).toBe("The fixed formula changes your current results in Runway!B5 and Runway!B9.");
+    expect(verifyFailureText(receipt("p1"), sentenceOf)).toBeUndefined();
+  });
+});
+
 describe("small UI rules", () => {
   it("caps the whole shrink replay at about 2.5 s", () => {
     expect(replayStepMs(1)).toBe(0);
@@ -290,12 +356,26 @@ describe("small UI rules", () => {
   });
 
   it("explains every reason Start audit is disabled", () => {
-    expect(auditBlockedReason({ hasWorkbook: false, formulaCount: 0, enabledRules: 0, seedValid: true, busy: false })).toBe("Open a workbook first");
-    expect(auditBlockedReason({ hasWorkbook: true, formulaCount: 0, enabledRules: 0, seedValid: true, busy: false })).toBe("No formulas in this workbook to test");
-    expect(auditBlockedReason({ hasWorkbook: true, formulaCount: 4, enabledRules: 0, seedValid: true, busy: false })).toBe("No rules selected. Add or tick a rule in Logic Rules");
-    expect(auditBlockedReason({ hasWorkbook: true, formulaCount: 4, enabledRules: 2, seedValid: false, busy: false })).toBe("The test ID must be a whole number (Technical details)");
-    expect(auditBlockedReason({ hasWorkbook: true, formulaCount: 4, enabledRules: 2, seedValid: true, busy: true })).toBe("Wait for the current task to finish");
-    expect(auditBlockedReason({ hasWorkbook: true, formulaCount: 4, enabledRules: 2, seedValid: true, busy: false })).toBeUndefined();
+    const free = { busyReason: undefined };
+    expect(auditBlockedReason({ hasWorkbook: false, formulaCount: 0, enabledRules: 0, seedValid: true, ...free })).toBe("Open a workbook first");
+    expect(auditBlockedReason({ hasWorkbook: true, formulaCount: 0, enabledRules: 0, seedValid: true, ...free })).toBe("No formulas in this workbook to test");
+    expect(auditBlockedReason({ hasWorkbook: true, formulaCount: 4, enabledRules: 0, seedValid: true, ...free })).toBe("No rules selected. Add or tick a rule in Logic Rules");
+    expect(auditBlockedReason({ hasWorkbook: true, formulaCount: 4, enabledRules: 2, seedValid: false, ...free })).toBe("The test ID must be a whole number (Technical details)");
+    expect(auditBlockedReason({ hasWorkbook: true, formulaCount: 4, enabledRules: 2, seedValid: true, busyReason: "Wait for the fix being verified to finish." })).toBe(
+      "Wait for the fix being verified to finish.",
+    );
+    expect(auditBlockedReason({ hasWorkbook: true, formulaCount: 4, enabledRules: 2, seedValid: true, ...free })).toBeUndefined();
+  });
+
+  it("says what a disabled control is waiting for", () => {
+    const idle = { workerDown: false, loading: undefined, running: false, cancelling: false, verifying: false, exporting: false };
+    expect(busyReason(idle)).toBeUndefined();
+    expect(busyReason({ ...idle, loading: "budget.xlsx" })).toBe("Wait for budget.xlsx to finish opening.");
+    expect(busyReason({ ...idle, running: true })).toBe("Wait for the audit to finish, or press Stop.");
+    expect(busyReason({ ...idle, running: true, cancelling: true })).toBe("Wait: the audit stops after the current rule.");
+    expect(busyReason({ ...idle, verifying: true })).toBe("Wait for the fix being verified to finish.");
+    expect(busyReason({ ...idle, exporting: true })).toBe("Wait for the patched file to finish writing.");
+    expect(busyReason({ ...idle, workerDown: true, running: true })).toBe("DreadSheet's background worker stopped. Reload the page to continue.");
   });
 
   it("lifts macro, 1904-date, and pivot warnings out of the collapsed list", () => {

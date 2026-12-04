@@ -5,6 +5,7 @@ import { useMemo, useState } from "react";
 import type { CellKey } from "@/core/contracts";
 import type { CompiledRule, RuleOutcome } from "@/worker/protocol";
 import { cellOperand, expandRange, formatCount, splitKey } from "../format";
+import { nameRules } from "../audit-state";
 import { cellTitle, describeRule } from "../labels";
 import type { FuzzResult, RuleRow, WorkbookView } from "../types";
 import { BUTTON_PRIMARY, BUTTON_SMALL, FIELD, HEADING } from "./ui";
@@ -15,6 +16,10 @@ interface Props {
   readonly result: FuzzResult | undefined;
   readonly selected: CellKey | undefined;
   readonly busy: boolean;
+  /** What the locked rule controls are waiting for. */
+  readonly busyReason: string | undefined;
+  /** A rule's plain sentence, for engine text that names a rule by id. */
+  readonly sentenceOf: (ruleId: string) => string | undefined;
   readonly focusedRuleId: string | undefined;
   readonly onAdd: (text: string) => Promise<CompiledRule | undefined>;
   readonly onToggle: (id: string) => void;
@@ -57,10 +62,10 @@ function Status({ outcome, onOpen }: { readonly outcome: RuleOutcome | undefined
 }
 
 /** Why a rule did not finish, shown under it rather than only in a tooltip. */
-function reasonOf(outcome: RuleOutcome | undefined): string | undefined {
+function reasonOf(outcome: RuleOutcome | undefined, sentenceOf: (ruleId: string) => string | undefined): string | undefined {
   if (outcome === undefined) return undefined;
   if (outcome.kind === "interrupted") return `Timed out after ${formatCount(outcome.runsCompleted)} tests (2.5 s per rule). Not a pass.`;
-  if (outcome.kind === "rejected" || outcome.kind === "skipped") return outcome.message;
+  if (outcome.kind === "rejected" || outcome.kind === "skipped") return nameRules(outcome.message, sentenceOf);
   return undefined;
 }
 
@@ -70,6 +75,11 @@ export default function RulesPanel(props: Props) {
     <div className="space-y-5">
       <section>
         <h3 className={`${HEADING} mb-1.5`}>Active rules · {rules.filter((row) => row.enabled).length}</h3>
+        {props.busy && props.busyReason !== undefined && rules.length > 0 ? (
+          <p id="rules-locked" className="mb-1.5 text-xs font-semibold text-pencil">
+            Rules can&apos;t be switched or removed right now. {props.busyReason}
+          </p>
+        ) : null}
         {rules.length === 0 ? (
           <p className="text-sm font-semibold">No rules yet. Add one below.</p>
         ) : (
@@ -88,7 +98,9 @@ export default function RulesPanel(props: Props) {
                     checked={row.enabled}
                     disabled={props.busy || !row.compiled.ok}
                     onChange={() => props.onToggle(row.spec.id)}
-                    aria-label={`Include rule ${row.spec.id}`}
+                    aria-label={`Include the rule “${sentence}”`}
+                    title={!row.compiled.ok ? "This rule does not compile, so it cannot be included." : props.busy ? props.busyReason : undefined}
+                    aria-describedby={props.busy ? "rules-locked" : undefined}
                     className="mt-1 size-4 shrink-0 accent-ink"
                   />
                   <div className={`min-w-0 flex-1 ${row.enabled ? "" : "text-pencil"}`}>
@@ -106,10 +118,13 @@ export default function RulesPanel(props: Props) {
                         {sentence}
                       </p>
                     )}
-                    <p className="text-[11px] text-pencil tabular-nums">
-                      {row.spec.id} · {row.spec.origin === "inferred" ? "suggested" : "yours"}
+                    {/* The rule id stays available on hover, for the technical details elsewhere. */}
+                    <p className="text-[11px] text-pencil" title={`Rule ${row.spec.id}`}>
+                      {row.spec.origin === "inferred" ? "Suggested" : "Yours"}
                     </p>
-                    {reasonOf(outcome) !== undefined ? <p className="mt-0.5 text-[11px] leading-snug text-ink">{reasonOf(outcome)}</p> : null}
+                    {reasonOf(outcome, props.sentenceOf) !== undefined ? (
+                      <p className="mt-0.5 text-[11px] leading-snug text-ink">{reasonOf(outcome, props.sentenceOf)}</p>
+                    ) : null}
                   </div>
                   <Status outcome={outcome} onOpen={() => props.onFocusFailure(row.spec.id)} />
                   {row.spec.origin === "analyst" ? (
@@ -117,7 +132,9 @@ export default function RulesPanel(props: Props) {
                       type="button"
                       onClick={() => props.onRemove(row.spec.id)}
                       disabled={props.busy}
-                      aria-label={`Remove rule ${row.spec.id}`}
+                      title={props.busy ? props.busyReason : "Remove this rule"}
+                      aria-describedby={props.busy ? "rules-locked" : undefined}
+                      aria-label={`Remove the rule “${sentence}”`}
                       className="nb-focus shrink-0 p-0.5 hover:bg-lime disabled:opacity-40"
                     >
                       <X size={16} aria-hidden />
@@ -261,6 +278,7 @@ function RuleBuilder({
           value={kind === "monotonic" ? input : ANY_INPUT}
           disabled={kind !== "monotonic"}
           title={kind === "monotonic" ? undefined : "The audit varies every input that feeds the output."}
+          aria-describedby={kind === "monotonic" ? undefined : "input-fixed"}
           onChange={(event) => setInput(event.target.value)}
           className={`${FIELD} max-w-[12rem]`}
         >
@@ -275,6 +293,12 @@ function RuleBuilder({
         </select>
         <span>{kind === "monotonic" ? "rises," : "changes,"}</span>
       </div>
+      {kind !== "monotonic" ? (
+        <p id="input-fixed" className="-mt-1 text-[11px] text-pencil">
+          The input is fixed to “any input” for this kind of rule: the audit varies every input that feeds the output. Pick “not
+          decrease” to choose one.
+        </p>
+      ) : null}
 
       <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold">
         <select aria-label="Output" value={output} onChange={(event) => setOutput(event.target.value as CellKey)} className={`${FIELD} max-w-[13rem]`}>
@@ -343,6 +367,8 @@ function RuleBuilder({
           <span className="text-xs text-pencil">{problem}</span>
         ) : busy ? (
           <span className="text-xs text-pencil">Wait for the current task to finish.</span>
+        ) : pending ? (
+          <span className="text-xs text-pencil">Checking the rule…</span>
         ) : null}
       </div>
       {message !== undefined ? (
