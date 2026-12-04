@@ -10,7 +10,7 @@ interface Props {
 
 export default function SheetTabs({ sheets, active, marked, onSelect }: Props) {
   return (
-    <nav aria-label="Sheets" className="flex h-8 shrink-0 items-stretch overflow-x-auto border-t border-rule text-sm">
+    <nav aria-label="Sheets" className="flex h-9 shrink-0 items-stretch overflow-x-auto border-t-2 border-ink text-sm">
       {sheets.map((sheet) => {
         const isActive = sheet === active;
         return (
@@ -19,11 +19,11 @@ export default function SheetTabs({ sheets, active, marked, onSelect }: Props) {
             type="button"
             aria-current={isActive ? "page" : undefined}
             onClick={() => onSelect(sheet)}
-            className={`flex shrink-0 items-center gap-1.5 border-r border-rule px-3 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ink ${
-              isActive ? "-mt-px border-t-2 border-t-ink bg-paper font-semibold" : "text-pencil hover:text-ink"
+            className={`nb-focus flex shrink-0 items-center gap-1.5 border-r-2 border-ink px-4 font-semibold ${
+              isActive ? "bg-lime" : "text-pencil hover:bg-lime/40 hover:text-ink"
             }`}
           >
-            {marked.has(sheet) ? <span aria-label="has failing cells" className="inline-block size-1.5 bg-red-ink" /> : null}
+            {marked.has(sheet) ? <span aria-label="has failing cells" className="inline-block size-2 border border-ink bg-red-ink" /> : null}
             {sheet}
           </button>
         );

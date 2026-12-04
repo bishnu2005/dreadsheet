@@ -211,6 +211,9 @@ export default function LedgerGrid({ sheet, view, selected, onSelect, highlight,
   const rowNumbers = Array.from({ length: layout.rows }, (_, i) => i + 1);
   const colIndexes = Array.from({ length: layout.cols }, (_, i) => i);
   const truncated = layout.usedRows > layout.rows || layout.usedCols > layout.cols;
+  const bang = selected?.lastIndexOf("!") ?? -1;
+  const selectedAt =
+    selected !== undefined && selected.slice(0, bang) === sheet.name ? parseA1(selected.slice(bang + 1)) : undefined;
 
   return (
     <div
@@ -234,7 +237,9 @@ export default function LedgerGrid({ sheet, view, selected, onSelect, highlight,
               <th
                 key={col}
                 scope="col"
-                className="ds-condensed sticky top-0 z-10 h-6 border border-grid bg-paper text-[11px] font-semibold text-pencil"
+                className={`ds-condensed sticky top-0 z-10 h-6 border border-grid text-[11px] font-semibold ${
+                  selectedAt?.col === col + 1 ? "bg-lime text-ink" : "bg-paper text-pencil"
+                }`}
               >
                 {columnLetters(col)}
               </th>
@@ -246,7 +251,9 @@ export default function LedgerGrid({ sheet, view, selected, onSelect, highlight,
             <tr key={row}>
               <th
                 scope="row"
-                className="ds-condensed sticky left-0 z-10 h-6 border border-grid bg-paper px-1 text-right text-[11px] font-semibold text-pencil tabular-nums"
+                className={`ds-condensed sticky left-0 z-10 h-6 border border-grid px-1 text-right text-[11px] font-semibold tabular-nums ${
+                  selectedAt?.row === row ? "bg-lime text-ink" : "bg-paper text-pencil"
+                }`}
               >
                 {row}
               </th>

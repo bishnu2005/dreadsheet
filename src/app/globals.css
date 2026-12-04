@@ -1,15 +1,21 @@
 @import "tailwindcss";
 
-/* "In the red" accountant ledger tokens. See .kiro/steering/design-system.md. */
+/*
+ * DreadSheet: neo-brutalist Excel ledger.
+ * Ink borders and hard offset shadows on paper, 1px gridlines inside sheets,
+ * lime for selection, red ink for failures only, amber hatching for Unsupported.
+ */
 @theme inline {
   --color-paper: #eef1e8;
   --color-grid: #d4d9cc;
-  --color-rule: #b9cbb4;
   --color-ink: #181a17;
   --color-pencil: #5e655a;
+  --color-lime: #b7e479;
   --color-red-ink: #b0141e;
   --color-red-wash: #fcebec;
   --color-amber: #b86b00;
+  --shadow-brutal: 4px 4px 0 #181a17;
+  --shadow-brutal-sm: 2px 2px 0 #181a17;
   --font-sans: var(--font-archivo);
 }
 
@@ -25,54 +31,118 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-/* Condensed uppercase column headers. */
-.ds-condensed {
-  font-stretch: 75%;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+@layer components {
+  /* Bold condensed uppercase display type. */
+  .ds-display {
+    font-weight: 850;
+    font-stretch: 75%;
+    text-transform: uppercase;
+    letter-spacing: 0.01em;
+  }
+
+  .ds-condensed {
+    font-stretch: 75%;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  /* Neo-brutalist tile: 2px ink border, 4px hard offset shadow, presses in on click. */
+  .nb {
+    border: 2px solid var(--color-ink);
+    box-shadow: var(--shadow-brutal);
+  }
+
+  .nb-btn {
+    border: 2px solid var(--color-ink);
+    box-shadow: var(--shadow-brutal);
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+  }
+
+  .nb-btn:active:not(:disabled) {
+    transform: translate(2px, 2px);
+    box-shadow: var(--shadow-brutal-sm);
+  }
+
+  .nb-btn:disabled {
+    cursor: not-allowed;
+    box-shadow: none;
+    opacity: 0.5;
+  }
+
+  .nb-btn:focus-visible,
+  .nb-focus:focus-visible {
+    outline: 2px solid var(--color-ink);
+    outline-offset: 3px;
+  }
+
+  /* Amber diagonal hatching (never a solid fill). */
+  .ds-hatch-unsupported {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='6'%3E%3Cpath d='M-1 1l2-2M0 6l6-6M5 7l2-2' stroke='%23b86b00' stroke-opacity='0.6' stroke-width='1'/%3E%3C/svg%3E");
+  }
+
+  .ds-hatch-divergent {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8'%3E%3Cpath d='M-1 7l2 2M0 0l8 8M7 -1l2 2' stroke='%23b86b00' stroke-opacity='0.45' stroke-width='1'/%3E%3C/svg%3E");
+  }
+
+  /* Dashed border on fuzzable input cells. */
+  .ds-input {
+    outline: 1px dashed var(--color-ink);
+    outline-offset: -3px;
+  }
+
+  /* Selected cell: lime with ink text; keeps the red chain visible when both apply. */
+  .ds-selected {
+    outline: 2px solid var(--color-ink);
+    outline-offset: -2px;
+  }
+
+  .ds-selected:not(.ds-bleed):not(.ds-chain-muted) {
+    background-color: var(--color-lime);
+    color: var(--color-ink);
+  }
+
+  .ds-chain-muted {
+    background-color: color-mix(in srgb, var(--color-pencil) 12%, transparent);
+    color: var(--color-pencil);
+  }
 }
 
-/* Amber diagonal hatching (never a solid fill). */
-.ds-hatch-unsupported {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='6'%3E%3Cpath d='M-1 1l2-2M0 6l6-6M5 7l2-2' stroke='%23b86b00' stroke-opacity='0.55' stroke-width='1'/%3E%3C/svg%3E");
+/* ---------------------------------------------------------------------------
+ * Workspace grid: red-ink blast along the precedent chain, input flicker while auditing.
+ * ------------------------------------------------------------------------- */
+
+@keyframes ds-bleed {
+  0% {
+    background-color: transparent;
+    color: var(--color-ink);
+    box-shadow: inset 0 0 0 0 var(--color-red-ink);
+  }
+  45% {
+    background-color: var(--color-red-ink);
+    color: var(--color-paper);
+    box-shadow: inset 0 0 0 2px var(--color-red-ink);
+  }
+  100% {
+    background-color: var(--color-red-wash);
+    color: var(--color-red-ink);
+    box-shadow: inset 0 0 0 2px var(--color-red-ink);
+  }
 }
 
-.ds-hatch-divergent {
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8'%3E%3Cpath d='M-1 7l2 2M0 0l8 8M7 -1l2 2' stroke='%23b86b00' stroke-opacity='0.4' stroke-width='1'/%3E%3C/svg%3E");
+.ds-bleed {
+  animation: ds-bleed 0.42s ease-out both;
+  animation-delay: calc(var(--ds-chain-step, 0) * 110ms);
 }
 
-/* Dashed border on fuzzable input cells. */
-.ds-input {
-  outline: 1px dashed var(--color-ink);
-  outline-offset: -3px;
-}
-
-/* Selected cell: ink, never red. Wins over the dashed input outline. */
-.ds-selected {
-  outline: 2px solid var(--color-ink);
-  outline-offset: -2px;
-}
-
-/* Static red ink for the failing chain; the bleed animation leads up to it. */
-.ds-chain {
-  background-color: var(--color-red-wash);
-  color: var(--color-red-ink);
-  box-shadow: inset 0 0 0 1px var(--color-red-ink);
-}
-
-.ds-chain-muted {
-  background-color: color-mix(in srgb, var(--color-pencil) 10%, transparent);
-  color: var(--color-pencil);
-}
-
-/* Animation 1 of 3: input cells flicker while fuzzing runs. */
 @keyframes ds-flicker {
   0%,
   100% {
     background-color: transparent;
   }
   50% {
-    background-color: color-mix(in srgb, var(--color-ink) 9%, transparent);
+    background-color: color-mix(in srgb, var(--color-lime) 70%, transparent);
   }
 }
 
@@ -81,26 +151,283 @@ body {
   animation-delay: calc(var(--ds-flicker-offset, 0) * 70ms);
 }
 
-/* Animation 2 of 3: red ink spreads along the precedent chain to the failing cell. */
-@keyframes ds-bleed {
+/* ---------------------------------------------------------------------------
+ * Landing -> workspace: cells fill in diagonally, then clear to reveal the workspace.
+ * ------------------------------------------------------------------------- */
+
+@keyframes ds-cascade {
+  0% {
+    background-color: var(--color-paper);
+    opacity: 1;
+    transform: scale(1);
+  }
+  40% {
+    background-color: var(--color-lime);
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    background-color: var(--color-lime);
+    opacity: 0;
+    transform: scale(0.82);
+  }
+}
+
+.ds-cascade-tile {
+  border-right: 1px solid var(--color-grid);
+  border-bottom: 1px solid var(--color-grid);
+  animation: ds-cascade 0.24s ease-in both;
+  animation-delay: calc(var(--ds-diag, 0) * 0.21s);
+}
+
+/* ---------------------------------------------------------------------------
+ * Landing: selection outline, capability reticle, tooltip card, fx preview pulse.
+ * ------------------------------------------------------------------------- */
+
+.ds-hover-outline {
+  transition:
+    transform 70ms linear,
+    width 70ms linear,
+    height 70ms linear;
+}
+
+@keyframes ds-reticle-in {
   from {
-    background-color: transparent;
-    color: var(--color-ink);
-    box-shadow: inset 0 0 0 0 var(--color-red-ink);
+    opacity: 0;
+    transform: scale(1.06);
   }
   to {
-    background-color: var(--color-red-wash);
-    color: var(--color-red-ink);
-    box-shadow: inset 0 0 0 1px var(--color-red-ink);
+    opacity: 1;
+    transform: scale(1);
   }
 }
 
-.ds-bleed {
-  animation: ds-bleed 0.36s ease-out both;
-  animation-delay: calc(var(--ds-chain-step, 0) * 110ms);
+.ds-reticle {
+  animation: ds-reticle-in 0.14s ease-out both;
 }
 
-/* Animation 3 of 3 (shrink replay) is the stepper's timed walk through ShrinkStep[]; autoplay is hidden below. */
+@keyframes ds-tip-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.ds-tip {
+  animation: ds-tip-in 0.14s ease-out both;
+}
+
+@keyframes ds-fx-pulse {
+  0% {
+    background-color: transparent;
+  }
+  35% {
+    background-color: var(--color-lime);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.ds-fx-pulse {
+  animation: ds-fx-pulse 0.6s ease-out both;
+}
+
+/* ---------------------------------------------------------------------------
+ * "How it works" illustration: 6 s loop in four phases.
+ * P1 as loaded, P2 an input is fuzzed, P3 a fuzzed 0 breaks the output, P4 the guard holds.
+ * ------------------------------------------------------------------------- */
+
+@keyframes hiw-p1 {
+  0%,
+  24.9% {
+    opacity: 1;
+  }
+  25%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes hiw-p2 {
+  0%,
+  24.9% {
+    opacity: 0;
+  }
+  25%,
+  49.9% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes hiw-p3-4 {
+  0%,
+  49.9% {
+    opacity: 0;
+  }
+  50%,
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes hiw-p3 {
+  0%,
+  49.9% {
+    opacity: 0;
+  }
+  50%,
+  74.9% {
+    opacity: 1;
+  }
+  75%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes hiw-p1-3 {
+  0%,
+  74.9% {
+    opacity: 1;
+  }
+  75%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes hiw-p4 {
+  0%,
+  74.9% {
+    opacity: 0;
+  }
+  75%,
+  100% {
+    opacity: 1;
+  }
+}
+
+@keyframes hiw-break {
+  0%,
+  49.9% {
+    background-color: transparent;
+    box-shadow: inset 0 0 0 0 var(--color-red-ink);
+  }
+  50%,
+  74.9% {
+    background-color: var(--color-red-wash);
+    box-shadow: inset 0 0 0 2px var(--color-red-ink);
+  }
+  75%,
+  100% {
+    background-color: var(--color-lime);
+    box-shadow: inset 0 0 0 2px var(--color-ink);
+  }
+}
+
+@keyframes hiw-fuzz {
+  0%,
+  24.9% {
+    background-color: transparent;
+  }
+  25%,
+  74.9% {
+    background-color: var(--color-lime);
+  }
+  75%,
+  100% {
+    background-color: transparent;
+  }
+}
+
+.hiw-p1 {
+  animation: hiw-p1 6s infinite;
+}
+.hiw-p2 {
+  animation: hiw-p2 6s infinite;
+}
+.hiw-p3-4 {
+  animation: hiw-p3-4 6s infinite;
+}
+.hiw-p3 {
+  animation: hiw-p3 6s infinite;
+}
+.hiw-p1-3 {
+  animation: hiw-p1-3 6s infinite;
+}
+.hiw-p4 {
+  animation: hiw-p4 6s infinite;
+}
+.hiw-break {
+  animation: hiw-break 6s infinite;
+}
+.hiw-fuzz {
+  animation: hiw-fuzz 6s infinite;
+}
+
+/* Step captions light up in turn: fuzz (25-50%), break (50-75%), guard (75-100%). */
+@keyframes hiw-cap-fuzz {
+  0%,
+  24.9%,
+  50%,
+  100% {
+    background-color: transparent;
+  }
+  25%,
+  49.9% {
+    background-color: var(--color-lime);
+  }
+}
+
+@keyframes hiw-cap-break {
+  0%,
+  49.9%,
+  75%,
+  100% {
+    background-color: transparent;
+    color: inherit;
+  }
+  50%,
+  74.9% {
+    background-color: var(--color-red-ink);
+    color: var(--color-paper);
+  }
+}
+
+@keyframes hiw-cap-guard {
+  0%,
+  74.9% {
+    background-color: transparent;
+  }
+  75%,
+  100% {
+    background-color: var(--color-lime);
+  }
+}
+
+.hiw-cap-fuzz {
+  animation: hiw-cap-fuzz 6s infinite;
+}
+.hiw-cap-break {
+  animation: hiw-cap-break 6s infinite;
+}
+.hiw-cap-guard {
+  animation: hiw-cap-guard 6s infinite;
+}
+
+/* ---------------------------------------------------------------------------
+ * Reduced motion: every animation has a static end state.
+ * ------------------------------------------------------------------------- */
+
 @media (prefers-reduced-motion: reduce) {
   .ds-flicker {
     animation: none;
@@ -111,7 +438,49 @@ body {
     animation: none;
     background-color: var(--color-red-wash);
     color: var(--color-red-ink);
-    box-shadow: inset 0 0 0 1px var(--color-red-ink);
+    box-shadow: inset 0 0 0 2px var(--color-red-ink);
+  }
+
+  .ds-cascade-tile {
+    display: none;
+  }
+
+  .ds-hover-outline {
+    transition: none;
+  }
+
+  .ds-reticle,
+  .ds-tip,
+  .ds-fx-pulse {
+    animation: none;
+  }
+
+  /* The illustration freezes on its last phase: the guarded fix. */
+  .hiw-p1,
+  .hiw-p2,
+  .hiw-p3,
+  .hiw-p1-3 {
+    animation: none;
+    opacity: 0;
+  }
+
+  .hiw-p3-4,
+  .hiw-p4 {
+    animation: none;
+    opacity: 1;
+  }
+
+  .hiw-break {
+    animation: none;
+    background-color: var(--color-lime);
+    box-shadow: inset 0 0 0 2px var(--color-ink);
+  }
+
+  .hiw-fuzz,
+  .hiw-cap-fuzz,
+  .hiw-cap-break,
+  .hiw-cap-guard {
+    animation: none;
   }
 
   .ds-motion-only {

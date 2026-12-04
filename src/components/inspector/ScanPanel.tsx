@@ -1,0 +1,170 @@
+"use client";
+
+import type { ReactNode } from "react";
+import type { CellKey } from "@/core/contracts";
+import { expandRange, formatCount } from "../format";
+import type { Focus, WorkbookView } from "../types";
+import { HEADING } from "./ui";
+
+interface Props {
+  readonly view: WorkbookView;
+  readonly focus: Focus | undefined;
+  readonly intentional: ReadonlySet<string>;
+  readonly onFocus: (focus: Focus & { kind: "scan" }) => void;
+  readonly onToggleIntentional: (id: string) => void;
+  /** Load warnings only move the selection; they are not failures, so they get no red. */
+  readonly onSelectCell: (key: CellKey) => void;
+}
+
+function refKey(ref: { readonly sheet: string; readonly address: string }): CellKey {
+  return `${ref.sheet}!${ref.address}`;
+}
+
+function CountTile({ label, count }: { readonly label: string; readonly count: number }) {
+  return (
+    <div className={`border-2 border-ink px-3 py-2 ${count > 0 ? "bg-red-wash" : "bg-paper"}`}>
+      <p className={`ds-display text-2xl leading-none tabular-nums ${count > 0 ? "text-red-ink" : ""}`}>{formatCount(count)}</p>
+      <p className="ds-condensed mt-1 text-[10px] font-bold">{label}</p>
+    </div>
+  );
+}
+
+function Group({ title, children }: { readonly title: string; readonly children: ReactNode }) {
+  return (
+    <section>
+      <h3 className={`${HEADING} mb-1.5`}>{title}</h3>
+      <ul className="space-y-2">{children}</ul>
+    </section>
+  );
+}
+
+const ITEM = "nb-focus block w-full border-2 border-ink px-3 py-2 text-left text-sm";
+
+export default function ScanPanel({ view, focus, intentional, onFocus, onToggleIntentional, onSelectCell }: Props) {
+  const { scan } = view;
+  const activeId = focus?.kind === "scan" ? focus.id : undefined;
+  const total = scan.counts.loops + scan.counts.mergedTraps + scan.counts.lostLeadingZeros;
+  const warnings = view.model.warnings;
+  const itemClass = (id: string) => `${ITEM} ${activeId === id ? "bg-lime" : "bg-paper hover:bg-lime/30"}`;
+
+  return (
+    <div className="space-y-5">
+      <div className="grid grid-cols-3 gap-2">
+        <CountTile label="Circular loops" count={scan.counts.loops} />
+        <CountTile label="Merged traps" count={scan.counts.mergedTraps} />
+        <CountTile label="Lost zeros" count={scan.counts.lostLeadingZeros} />
+      </div>
+
+      {total === 0 ? (
+        <p className="text-sm font-semibold">
+          No structural issues in {view.model.sheets.length} {view.model.sheets.length === 1 ? "sheet" : "sheets"}.
+        </p>
+      ) : null}
+
+      {scan.loops.length > 0 ? (
+        <Group title="Circular loops">
+          {scan.loops.map((loop) => {
+            const muted = intentional.has(loop.id);
+            return (
+              <li key={loop.id} className={muted ? "opacity-50" : undefined}>
+                <button
+                  type="button"
+                  onClick={() => onFocus({ kind: "scan", id: loop.id, title: loop.chainText, cells: loop.cells.map(refKey) })}
+                  className={itemClass(loop.id)}
+                >
+                  <span className={`block font-semibold ${muted ? "text-pencil line-through" : "text-red-ink"}`}>{loop.chainText}</span>
+                </button>
+                <div className="flex items-center gap-2 border-x-2 border-b-2 border-ink px-3 py-1.5 text-xs">
+                  {loop.isPossibleLoop ? (
+                    <span
+                      className="border-2 border-dashed border-ink px-1.5 font-bold uppercase"
+                      title="A member formula calls IF, IFS, IFERROR, or SWITCH, so the loop may be a guarded iteration."
+                    >
+                      Possible loop
+                    </span>
+                  ) : null}
+                  <label className="flex cursor-pointer items-center gap-1.5 font-bold uppercase">
+                    <input type="checkbox" checked={muted} onChange={() => onToggleIntentional(loop.id)} className="size-3.5 accent-ink" />
+                    Intentional
+                  </label>
+                  <span className="ml-auto tabular-nums">{loop.cells.length} cells</span>
+                </div>
+              </li>
+            );
+          })}
+        </Group>
+      ) : null}
+
+      {scan.mergedTraps.length > 0 ? (
+        <Group title="Merged-cell traps">
+          {scan.mergedTraps.map((trap) => (
+            <li key={trap.id}>
+              <button
+                type="button"
+                title={trap.tip}
+                onClick={() =>
+                  onFocus({
+                    kind: "scan",
+                    id: trap.id,
+                    title: `${trap.sheet}!${trap.range}`,
+                    cells: expandRange(trap.range).map((address): CellKey => `${trap.sheet}!${address}`),
+                  })
+                }
+                className={itemClass(trap.id)}
+              >
+                <span className="font-semibold text-red-ink tabular-nums">
+                  {trap.sheet}!{trap.range}
+                </span>
+                <span className="text-pencil"> · in the table under row {trap.headerRow}</span>
+              </button>
+            </li>
+          ))}
+        </Group>
+      ) : null}
+
+      {scan.lostLeadingZeros.length > 0 ? (
+        <Group title="Lost leading zeros">
+          {scan.lostLeadingZeros.map((finding) => (
+            <li key={finding.id}>
+              <button
+                type="button"
+                title={finding.reason}
+                onClick={() =>
+                  onFocus({ kind: "scan", id: finding.id, title: `${finding.sheet}!${finding.column}`, cells: finding.affectedCells.map(refKey) })
+                }
+                className={itemClass(finding.id)}
+              >
+                <span className="font-semibold text-red-ink">
+                  {finding.sheet}!{finding.column} “{finding.header}”
+                </span>
+                <span className="text-pencil tabular-nums"> · {finding.affectedCells.length} cells</span>
+              </button>
+            </li>
+          ))}
+        </Group>
+      ) : null}
+
+      {warnings.length > 0 ? (
+        <details>
+          <summary className={`${HEADING} cursor-pointer select-none`}>Load warnings · {warnings.length}</summary>
+          <ul className="mt-2 space-y-1 text-xs">
+            {warnings.map((warning, i) => (
+              <li key={`${warning.code}-${i}`}>
+                <button
+                  type="button"
+                  disabled={warning.cell === undefined}
+                  onClick={() => {
+                    if (warning.cell !== undefined) onSelectCell(refKey(warning.cell));
+                  }}
+                  className="nb-focus w-full border-l-2 border-ink py-0.5 pl-2 text-left enabled:hover:bg-lime/30"
+                >
+                  <span className="font-bold">{warning.code}</span> {warning.message}
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+    </div>
+  );
+}

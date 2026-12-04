@@ -1,0 +1,304 @@
+"use client";
+
+import { Check, Plus, X } from "lucide-react";
+import { useState } from "react";
+import type { CellKey } from "@/core/contracts";
+import type { CompiledRule, RuleOutcome } from "@/worker/protocol";
+import { cellOperand, expandRange, formatCount, splitKey } from "../format";
+import { cellTitle, describeRule } from "../labels";
+import type { FuzzResult, RuleRow, WorkbookView } from "../types";
+import { BUTTON_PRIMARY, BUTTON_SMALL, FIELD, HEADING } from "./ui";
+
+interface Props {
+  readonly view: WorkbookView;
+  readonly rules: readonly RuleRow[];
+  readonly result: FuzzResult | undefined;
+  readonly selected: CellKey | undefined;
+  readonly busy: boolean;
+  readonly focusedRuleId: string | undefined;
+  readonly onAdd: (text: string) => Promise<CompiledRule | undefined>;
+  readonly onToggle: (id: string) => void;
+  readonly onRemove: (id: string) => void;
+  readonly onFocusFailure: (ruleId: string) => void;
+}
+
+function Status({ outcome, onOpen }: { readonly outcome: RuleOutcome | undefined; readonly onOpen: () => void }) {
+  const base = "shrink-0 border-2 border-ink px-1.5 text-[11px] leading-5 font-bold uppercase";
+  if (outcome === undefined) return null;
+  switch (outcome.kind) {
+    case "passed":
+      return (
+        <span className={`${base} inline-flex items-center gap-1 bg-paper`} title={`${formatCount(outcome.runsCompleted)} runs`}>
+          <Check size={12} aria-hidden /> Holds
+        </span>
+      );
+    case "failed":
+      return (
+        <button type="button" onClick={onOpen} className={`${base} nb-focus bg-red-ink text-paper hover:bg-ink`}>
+          Breaks
+        </button>
+      );
+    case "interrupted":
+      return (
+        <span className={`${base} border-dashed`} title={`Stopped by the time limit after ${formatCount(outcome.runsCompleted)} runs`}>
+          Timed out
+        </span>
+      );
+    case "rejected":
+    case "skipped":
+      return (
+        <span className={`${base} border-dashed text-pencil`} title={outcome.message}>
+          Not tested
+        </span>
+      );
+  }
+}
+
+export default function RulesPanel(props: Props) {
+  const { view, rules, result } = props;
+  return (
+    <div className="space-y-5">
+      <section>
+        <h3 className={`${HEADING} mb-1.5`}>Active rules · {rules.filter((row) => row.enabled).length}</h3>
+        {rules.length === 0 ? (
+          <p className="text-sm font-semibold">No rules yet. Add one below.</p>
+        ) : (
+          <ul className="divide-y divide-grid border-y-2 border-ink">
+            {rules.map((row) => {
+              const outcome = result?.outcomes.find((candidate) => candidate.ruleId === row.spec.id);
+              const broken = outcome?.kind === "failed";
+              const focused = props.focusedRuleId === row.spec.id;
+              return (
+                <li key={row.spec.id} className={`flex items-start gap-2 py-2 ${focused ? "bg-red-wash" : ""}`}>
+                  <input
+                    type="checkbox"
+                    checked={row.enabled}
+                    disabled={props.busy || !row.compiled.ok}
+                    onChange={() => props.onToggle(row.spec.id)}
+                    aria-label={`Include rule ${row.spec.id}`}
+                    className="mt-1 size-4 shrink-0 accent-ink"
+                  />
+                  <div className={`min-w-0 flex-1 ${row.enabled ? "" : "text-pencil"}`}>
+                    <p
+                      className={`text-sm leading-snug font-semibold ${broken ? "text-red-ink" : ""}`}
+                      title={row.compiled.ok ? row.compiled.canonical : row.spec.text}
+                    >
+                      {row.compiled.ok ? describeRule(view, row.compiled.ast) : row.spec.text}
+                    </p>
+                    <p className="text-[11px] text-pencil tabular-nums">
+                      {row.spec.id} · {row.spec.origin === "inferred" ? "suggested" : "yours"}
+                    </p>
+                  </div>
+                  <Status outcome={outcome} onOpen={() => props.onFocusFailure(row.spec.id)} />
+                  {row.spec.origin === "analyst" ? (
+                    <button
+                      type="button"
+                      onClick={() => props.onRemove(row.spec.id)}
+                      disabled={props.busy}
+                      aria-label={`Remove rule ${row.spec.id}`}
+                      className="nb-focus shrink-0 p-0.5 hover:bg-lime disabled:opacity-40"
+                    >
+                      <X size={16} aria-hidden />
+                    </button>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </section>
+      <RuleBuilder key={view.model.sha256} view={view} rules={rules} selected={props.selected} busy={props.busy} onAdd={props.onAdd} />
+    </div>
+  );
+}
+
+type Kind = "noError" | "bound" | "monotonic" | "sum";
+
+const KINDS: readonly { readonly kind: Kind; readonly label: string }[] = [
+  { kind: "noError", label: "not show an error" },
+  { kind: "bound", label: "not drop below" },
+  { kind: "monotonic", label: "not decrease" },
+  { kind: "sum", label: "equal the sum of" },
+];
+
+const ANY_INPUT = "";
+
+function RuleBuilder({
+  view,
+  rules,
+  selected,
+  busy,
+  onAdd,
+}: {
+  readonly view: WorkbookView;
+  readonly rules: readonly RuleRow[];
+  readonly selected: CellKey | undefined;
+  readonly busy: boolean;
+  readonly onAdd: (text: string) => Promise<CompiledRule | undefined>;
+}) {
+  const outputs = [...view.cells.entries()]
+    .filter(([key, cell]) => cell.formula !== undefined && view.trust.get(key)?.label !== "Unsupported")
+    .map(([key]) => key);
+  const firstSubject = rules.map((row) => (row.compiled.ok ? row.compiled.subjectKey : undefined)).find((key) => key !== undefined);
+  const [output, setOutput] = useState<CellKey | "">(firstSubject ?? outputs[0] ?? "");
+  const [input, setInput] = useState<string>(ANY_INPUT);
+  const [kind, setKind] = useState<Kind>("noError");
+  const [bound, setBound] = useState("0");
+  const [range, setRange] = useState("");
+  const [condition, setCondition] = useState<string>();
+  const [message, setMessage] = useState<string>();
+  const [pending, setPending] = useState(false);
+
+  const operand = (key: CellKey): string => view.names.get(key) ?? cellOperand(key);
+  const selectedOutput = selected !== undefined && selected !== output && outputs.includes(selected) ? selected : undefined;
+
+  let body: string | undefined;
+  let problem: string | undefined;
+  switch (kind) {
+    case "noError":
+      body = "have no errors";
+      break;
+    case "bound":
+      if (!/^-?\d+(?:\.\d+)?$/.test(bound.trim())) problem = "The lower bound must be a number.";
+      else body = `be >= ${bound.trim()}`;
+      break;
+    case "monotonic":
+      if (input === ANY_INPUT) problem = "Pick the input that rises.";
+      else body = `be non-decreasing in ${operand(input as CellKey)}`;
+      break;
+    case "sum": {
+      const trimmed = range.trim();
+      const bang = trimmed.lastIndexOf("!");
+      const sheet = bang >= 0 ? trimmed.slice(0, bang).replace(/^'(.*)'$/, "$1").replace(/''/g, "'") : output === "" ? "" : splitKey(output).sheet;
+      const keys = expandRange(bang >= 0 ? trimmed.slice(bang + 1) : trimmed)
+        .map((address): CellKey => `${sheet}!${address.toUpperCase()}`)
+        .filter((key) => view.cells.has(key));
+      if (trimmed === "") problem = "Type the range to add up, such as B3:B6.";
+      else if (keys.length === 0) problem = `No cell in ${trimmed} holds a value.`;
+      else body = `equal the sum of ${keys.map(operand).join(", ")}`;
+      break;
+    }
+  }
+  if (output === "") problem = "This workbook has no formula cell to guard.";
+  const trimmedCondition = condition?.trim() ?? "";
+  const text = body === undefined || output === "" ? undefined : `${trimmedCondition === "" ? "" : `WHEN ${trimmedCondition} `}THE ${operand(output)} SHALL ${body}`;
+
+  const submit = async () => {
+    if (text === undefined || problem !== undefined) return;
+    setPending(true);
+    setMessage(undefined);
+    try {
+      const compiled = await onAdd(text);
+      if (compiled === undefined) setMessage("The worker is not available.");
+      else if (!compiled.ok) setMessage(`${compiled.error.message} (character ${compiled.error.offset + 1})`);
+      else setCondition(undefined);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setPending(false);
+    }
+  };
+
+  return (
+    <form
+      className="nb space-y-2.5 bg-paper p-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void submit();
+      }}
+    >
+      <p className="ds-display text-sm">New rule</p>
+
+      <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold">
+        <span>When</span>
+        <select
+          aria-label="Input"
+          value={kind === "monotonic" ? input : ANY_INPUT}
+          disabled={kind !== "monotonic"}
+          title={kind === "monotonic" ? undefined : "The audit varies every input that feeds the output."}
+          onChange={(event) => setInput(event.target.value)}
+          className={`${FIELD} max-w-[12rem]`}
+        >
+          <option value={ANY_INPUT}>any input</option>
+          {view.inputs.map((candidate) => (
+            <option key={candidate.key} value={candidate.key}>
+              {cellTitle(view, candidate.key)}
+            </option>
+          ))}
+        </select>
+        <span>{kind === "monotonic" ? "rises," : "changes,"}</span>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold">
+        <select aria-label="Output" value={output} onChange={(event) => setOutput(event.target.value as CellKey)} className={`${FIELD} max-w-[13rem]`}>
+          {outputs.map((key) => (
+            <option key={key} value={key}>
+              {cellTitle(view, key)}
+            </option>
+          ))}
+        </select>
+        {selectedOutput !== undefined ? (
+          <button type="button" onClick={() => setOutput(selectedOutput)} className={BUTTON_SMALL} title="Use the cell selected in the grid">
+            Use {splitKey(selectedOutput).address}
+          </button>
+        ) : null}
+        <span>shall</span>
+        <select
+          aria-label="Condition"
+          value={kind}
+          onChange={(event) => {
+            const next = event.target.value as Kind;
+            setKind(next);
+            if (next === "monotonic" && input === ANY_INPUT && view.inputs[0] !== undefined) setInput(view.inputs[0].key);
+          }}
+          className={FIELD}
+        >
+          {KINDS.map((option) => (
+            <option key={option.kind} value={option.kind}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+        {kind === "bound" ? (
+          <input aria-label="Lower bound" value={bound} onChange={(event) => setBound(event.target.value)} inputMode="decimal" className={`${FIELD} w-20 tabular-nums`} />
+        ) : null}
+        {kind === "sum" ? (
+          <input aria-label="Range" value={range} onChange={(event) => setRange(event.target.value)} placeholder="B3:B6" className={`${FIELD} w-28 tabular-nums`} />
+        ) : null}
+      </div>
+
+      {condition === undefined ? (
+        <button type="button" onClick={() => setCondition("")} className={BUTTON_SMALL}>
+          <Plus size={12} aria-hidden /> Only if…
+        </button>
+      ) : (
+        <div className="flex items-center gap-1.5 text-sm font-semibold">
+          <span>Only if</span>
+          <input
+            aria-label="Only if"
+            value={condition}
+            onChange={(event) => setCondition(event.target.value)}
+            placeholder="MonthlyBurn > 0"
+            className={`${FIELD} flex-1`}
+          />
+          <button type="button" onClick={() => setCondition(undefined)} aria-label="Remove the condition" className="nb-focus p-0.5 hover:bg-lime">
+            <X size={14} aria-hidden />
+          </button>
+        </div>
+      )}
+
+      <div className="flex items-center gap-3">
+        <button type="submit" disabled={busy || pending || problem !== undefined || text === undefined} className={BUTTON_PRIMARY}>
+          <Plus size={14} aria-hidden />
+          Add rule
+        </button>
+        {problem !== undefined ? <span className="text-xs text-pencil">{problem}</span> : null}
+      </div>
+      {message !== undefined ? (
+        <p role="alert" className="text-xs font-bold">
+          Not added: {message}
+        </p>
+      ) : null}
+    </form>
+  );
+}

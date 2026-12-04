@@ -4,9 +4,61 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-04, offline Web Worker bridge and forensic ledger UI. Committed as
-`[ui-worker] wire offline web worker and forensic ledger frontend`. No spec folder; the user's prompt is the
-spec. `src/core/` and `tests/properties/` unchanged (0 diff lines), contracts still 1.2.0, no new dependencies.
+2026-12-04, neo-brutalist UI redesign. Committed as
+`[ui-redesign] add excel-grid landing page, hover tooltips, and cell-cascade workspace`. No spec folder; the
+user's prompt is the spec. Only `src/app/` and `src/components/` changed: `src/core/`, `src/worker/`, and
+`tests/properties/` have 0 diff lines. No new dependencies (animations are CSS keyframes + React state).
+
+## UI redesign ([ui-redesign])
+
+- Steering conflict (open for the user): `.kiro/steering/design-system.md` still bans a landing page/hero,
+  drop shadows, and more than 3 animations, and lists the old palette. The user's prompt explicitly asked for
+  all of these, so the prompt was followed; the steering file was not edited. It auto-loads for `src/app/**` and
+  `src/components/**` and will argue against this design until it is updated.
+- Visual system (`src/app/globals.css`): tokens `paper` #EEF1E8, `grid` #D4D9CC, `ink` #181A17, `lime`
+  #B7E479 (selection), `red-ink` #B0141E / `red-wash` #FCEBEC (failures only), `amber` #B86B00 (hatch);
+  `shadow-brutal` 4px 4px 0 ink. Component classes `nb`, `nb-btn` (2px border, hard shadow, press-in),
+  `ds-display`. Old `rule` token removed. Numbers use Archivo `tabular-nums`; no monospace font was added
+  (steering says Archivo only; read "Monospace / tabular numbers" as tabular digits).
+- Animations, all CSS, each with a reduced-motion static state: landing hover outline (70 ms transition),
+  capability reticle + tooltip pop-in, fx preview pulse, "How it works" 6 s four-phase loop, cell cascade,
+  red-ink blast along the precedent chain, input flicker while auditing, timed shrink replay.
+- Landing (`src/components/landing/`): 16x30 grid (A-P, 1-30) drawn once (memoized); hover tracked by
+  `data-row/col`, lime headers + outline, fx bar name box shows the cell. Hero split card with the user's copy,
+  `UPLOAD .XLSX`, `LOAD SAMPLE .XLSX` menu (public/fixtures). Capability buttons 01-04: on hover/focus a lime
+  reticle labeled with the real background-grid range under the button (measured), fx preview, and a tooltip
+  card (1-2 sentences + "Or open the sample saas-runway.xlsx"). Click opens the file picker; the loaded workbook
+  opens on the matching inspector tab (Stress Test -> Minimal Trigger). "How it works" is an illustration,
+  labeled as such (static numbers, never engine output). Logo returns to the landing; the workbook stays loaded
+  and the hero offers "Back to <file>" (not in the prompt; avoids losing an audit to a stray click).
+- Cascade (`CellCascade.tsx`): 16x10 tiles, opaque paper -> lime -> clear along the diagonal, 0.24 s each,
+  delays up to 0.21 s, removed after 480 ms. Plays on every successful load and on "Back to"; skipped under
+  reduced motion.
+- Workspace: toolbar (logo, file name, Upload new .xlsx, trust badges Verified/Divergent/Unsupported plus
+  No oracle only when > 0, START AUDIT / Stop), fx bar, grid (selected cell and its header letters lime), sheet
+  tabs, status bar (Local only, editable seed, SHA-256, status). The "Engine: QuickCheck-XLSX" label was dropped
+  (the prompt's new status bar list omits it).
+- Inspector (`src/components/inspector/`): 2x2 button tabs with count badges and `?` tooltips (CSS group
+  hover/focus, role=tooltip). Panels: `ScanPanel` (count tiles, findings, Possible loop tag, Intentional mute,
+  load warnings), `RulesPanel` (plain-English rule sentences from the AST via `labels.ts`, EARS text in the
+  title; sentence builder "When [input] changes/rises, [output] shall [not show an error | not drop below N |
+  not decrease | equal the sum of range]" + optional "Only if" trigger; the input select is enabled only for
+  "not decrease", since the fuzzer varies every input that feeds the output), `TriggerPanel` (progress, step
+  buttons "Step 1 -> Minimal trigger", prev/next for traces over 8 steps, smallest inputs, root cause),
+  `PatchPanel` (Original vs Guarded diff with the guard marked lime, Verify fix, Download verified .xlsx,
+  receipt). START AUDIT switches to Minimal Trigger.
+- Verified (all exit 0): `npm run typecheck`, `npm run lint`, `npm test` (403/403), `npm run test:props`
+  (12/12), `npm run test:hooks` (34/34), core-boundary `--scan`, `npm run build`.
+- Browser check: built export on a self-exiting static server under `/tmp`, headless Chrome 158 over CDP,
+  scratch files deleted afterward. Five runs: capability 03 + real file-chooser intercept (saas-runway),
+  sample menu + builder adds "not drop below 0" at 1280x800 (unit-margin; verify correctly fails, download
+  stays off), drag-and-drop of a scratch workbook with a loop, merged trap, and lost zeros (scan items turn
+  cells red, Intentional mutes them), reduced motion via capability 04 (loan-irr; no cascade, replay at the
+  minimal step), capability 01 (saas-runway). All: landing hover + reticle range + tooltip + fx preview seen,
+  cascade 160 tiles gone by about 0.25 s, the right tab opened, verified `.xlsx` downloaded where the fix holds,
+  0 console errors/warnings/exceptions (page and worker), 0 off-origin requests. `npm run dev` not started
+  (tech.md rule 3).
+- Next / open: update `design-system.md` to this design if it is the keeper; run `npm run dev` by hand.
 
 ## Worker bridge + UI ([ui-worker])
 

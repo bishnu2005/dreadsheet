@@ -1,9 +1,11 @@
 "use client";
 
 /**
- * DreadSheet audit surface. Owns UI state and the worker client; every
+ * DreadSheet app shell: the landing view, the cell-cascade transition, and
+ * the forensic ledger workspace. Owns UI state and the worker client; every
  * number, label, finding, run, and file comes from a worker response.
  */
+import { TriangleAlert } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type CellKey,
@@ -16,26 +18,65 @@ import {
 } from "@/core/contracts";
 import { DreadsheetWorkerClient, WorkerRequestError } from "@/worker/client";
 import type { CompiledRule, DetectedInput, PatchCandidate, ResponseOf, RuleSpec } from "@/worker/protocol";
+import CellCascade, { CASCADE_MS } from "./CellCascade";
 import FormulaBar from "./FormulaBar";
 import { formatCount, formatMs, formatScalar, splitKey } from "./format";
-import EarsInvariants from "./inspector/EarsInvariants";
-import PatchExport from "./inspector/PatchExport";
-import ShrinkStepper from "./inspector/ShrinkStepper";
-import StructuralScan from "./inspector/StructuralScan";
+import Inspector, { type TabBadge } from "./inspector/Inspector";
+import PatchPanel from "./inspector/PatchPanel";
+import RulesPanel from "./inspector/RulesPanel";
+import ScanPanel from "./inspector/ScanPanel";
+import TriggerPanel from "./inspector/TriggerPanel";
+import Landing from "./landing/Landing";
 import LedgerGrid from "./LedgerGrid";
 import SheetTabs from "./SheetTabs";
 import StatusBar from "./StatusBar";
-import TopBar from "./TopBar";
-import type { ExportState, Focus, FuzzResult, Highlight, RuleRow, RunState, VerifyState, WorkbookView } from "./types";
+import Toolbar from "./Toolbar";
+import type {
+  ExportState,
+  Focus,
+  FuzzResult,
+  Highlight,
+  InspectorTab,
+  Notice,
+  RuleRow,
+  RunState,
+  Screen,
+  VerifyState,
+  WorkbookView,
+} from "./types";
 
-/** Runs per rule for the primary action. */
-export const NUM_RUNS = 10_000;
+/** Runs per rule for an audit. */
+const NUM_RUNS = 10_000;
 const STEP_MS = 650;
 const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const SINGLE_CELL_RANGE = /^(?:'((?:[^']|'')*)'|([^'!]+))!\$?([A-Za-z]{1,3})\$?(\d+)$/;
+const PREFERRED_SAMPLE = "saas-runway.xlsx";
 
 function keyOfRef(ref: { readonly sheet: string; readonly address: string }): CellKey {
   return `${ref.sheet}!${ref.address}`;
+}
+
+/** Nearest literal text to the left of each formula cell, for readable names. */
+function rowLabels(loaded: ResponseOf<"WORKBOOK_LOADED">): Map<CellKey, string> {
+  const labels = new Map<CellKey, string>();
+  for (const sheet of loaded.model.sheets) {
+    const byRow = new Map<number, WorkbookCell[]>();
+    for (const cell of sheet.cells) {
+      const row = byRow.get(cell.ref.row);
+      if (row === undefined) byRow.set(cell.ref.row, [cell]);
+      else row.push(cell);
+    }
+    for (const cell of sheet.cells) {
+      if (cell.formula === undefined) continue;
+      let best: WorkbookCell | undefined;
+      for (const candidate of byRow.get(cell.ref.row) ?? []) {
+        const isText = candidate.formula === undefined && typeof candidate.cached === "string" && candidate.cached.trim() !== "";
+        if (isText && candidate.ref.col < cell.ref.col && (best === undefined || candidate.ref.col > best.ref.col)) best = candidate;
+      }
+      if (typeof best?.cached === "string") labels.set(keyOfRef(cell.ref), best.cached.trim());
+    }
+  }
+  return labels;
 }
 
 function buildView(loaded: ResponseOf<"WORKBOOK_LOADED">, fileName: string): WorkbookView {
@@ -65,6 +106,7 @@ function buildView(loaded: ResponseOf<"WORKBOOK_LOADED">, fileName: string): Wor
     trust,
     inputByKey,
     names,
+    rowLabels: rowLabels(loaded),
     counts,
     loadMs: loaded.elapsedMs,
   };
@@ -100,10 +142,16 @@ function downloadBytes(bytes: ArrayBuffer, fileName: string): void {
 export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonly string[] }) {
   const clientRef = useRef<DreadsheetWorkerClient | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  /** Tool to open after the file picked from a landing capability button loads. */
+  const pendingTabRef = useRef<InspectorTab | undefined>(undefined);
+  const cascadeTimerRef = useRef<number | undefined>(undefined);
 
+  const [screen, setScreen] = useState<Screen>("landing");
+  const [cascade, setCascade] = useState<number>();
+  const [tab, setTab] = useState<InspectorTab>("scan");
   const [workerDown, setWorkerDown] = useState<string>();
   const [loading, setLoading] = useState<string>();
-  const [notice, setNotice] = useState<{ readonly tone: "info" | "error"; readonly text: string }>();
+  const [notice, setNotice] = useState<Notice>();
   const [view, setView] = useState<WorkbookView>();
   const [activeSheet, setActiveSheet] = useState("");
   const [selected, setSelected] = useState<CellKey>();
@@ -126,10 +174,11 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
     return () => {
       client.terminate();
       clientRef.current = null;
+      window.clearTimeout(cascadeTimerRef.current);
     };
   }, []);
 
-  // Elapsed time while a fuzz run is in flight.
+  // Elapsed time while an audit is in flight.
   const runId = run?.requestId;
   useEffect(() => {
     if (runId === undefined) return;
@@ -144,6 +193,8 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
   const exporting = [...exportsById.values()].some((state) => state.status === "running");
   const busy = loading !== undefined || run !== undefined || verifying || exporting || workerDown !== undefined;
   const enabledRules = rules.filter((row) => row.enabled && row.compiled.ok);
+  const canAudit = view !== undefined && enabledRules.length > 0 && seed !== undefined && !busy;
+  const defaultSample = fixtures.includes(PREFERRED_SAMPLE) ? PREFERRED_SAMPLE : fixtures[0];
 
   // ---------------------------------------------------------------------------
   // Active failure and shrink replay
@@ -197,69 +248,94 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
   }, [focus, intentional, activeFailure, activeSubject, stepIndex, lastStep, view]);
 
   // ---------------------------------------------------------------------------
+  // Screens and the cell-cascade transition
+  // ---------------------------------------------------------------------------
+
+  const openWorkspace = useCallback(() => {
+    setScreen("workspace");
+    if (prefersReducedMotion()) return;
+    window.clearTimeout(cascadeTimerRef.current);
+    setCascade((prev) => (prev ?? 0) + 1);
+    cascadeTimerRef.current = window.setTimeout(() => setCascade(undefined), CASCADE_MS);
+  }, []);
+
+  const goHome = useCallback(() => {
+    setPlaying(false);
+    setScreen("landing");
+  }, []);
+
+  // ---------------------------------------------------------------------------
   // Loading
   // ---------------------------------------------------------------------------
 
-  const loadBytes = useCallback(async (fileName: string, bytes: ArrayBuffer) => {
-    const client = clientRef.current;
-    if (client === null) return;
-    setLoading(fileName);
-    setNotice(undefined);
-    try {
-      const loaded = await client.load(fileName, bytes);
-      const next = buildView(loaded, fileName);
-      const firstSheet = next.model.sheets[0];
-      const firstCell = firstSheet?.cells[0];
-      setView(next);
-      setActiveSheet(firstSheet?.name ?? "");
-      setSelected(firstCell === undefined ? undefined : keyOfRef(firstCell.ref));
-      setRules(loaded.rules.map((compiled) => ({ spec: compiled.spec, compiled, enabled: true })));
-      setRuleCounter(0);
-      setResult(undefined);
-      setFocus(undefined);
-      setStep(0);
-      setPlaying(false);
-      setIntentional(new Set());
-      setVerifications(new Map());
-      setExportsById(new Map());
-      setNotice({
-        tone: "info",
-        text:
-          `Loaded ${fileName} in ${formatMs(loaded.elapsedMs)}: ${loaded.model.sheets.length} sheets, ` +
-          `${formatCount(loaded.model.formulaCount)} formulas, ${loaded.inputs.length} inputs.`,
-      });
-    } catch (error) {
-      const { code, message } = describeError(error);
-      setNotice({ tone: "error", text: `${fileName} was not loaded (${code}): ${message}` });
-    } finally {
-      setLoading(undefined);
-    }
-  }, []);
+  const loadBytes = useCallback(
+    async (fileName: string, bytes: ArrayBuffer, nextTab: InspectorTab = "scan") => {
+      const client = clientRef.current;
+      if (client === null) return;
+      setLoading(fileName);
+      setNotice(undefined);
+      try {
+        const loaded = await client.load(fileName, bytes);
+        const next = buildView(loaded, fileName);
+        const firstSheet = next.model.sheets[0];
+        const firstCell = firstSheet?.cells[0];
+        setView(next);
+        setActiveSheet(firstSheet?.name ?? "");
+        setSelected(firstCell === undefined ? undefined : keyOfRef(firstCell.ref));
+        setRules(loaded.rules.map((compiled) => ({ spec: compiled.spec, compiled, enabled: true })));
+        setRuleCounter(0);
+        setResult(undefined);
+        setFocus(undefined);
+        setStep(0);
+        setPlaying(false);
+        setIntentional(new Set());
+        setVerifications(new Map());
+        setExportsById(new Map());
+        setTab(nextTab);
+        setNotice({
+          tone: "info",
+          text: `Opened ${fileName} in ${formatMs(loaded.elapsedMs)} · ${formatCount(loaded.model.formulaCount)} formulas · ${loaded.inputs.length} inputs`,
+        });
+        openWorkspace();
+      } catch (error) {
+        const { code, message } = describeError(error);
+        setNotice({ tone: "error", text: `${fileName} did not open (${code}): ${message}` });
+      } finally {
+        setLoading(undefined);
+      }
+    },
+    [openWorkspace],
+  );
 
   const loadFile = useCallback(
-    async (file: File) => {
+    async (file: File, nextTab?: InspectorTab) => {
       if (!file.name.toLowerCase().endsWith(".xlsx")) {
         setNotice({ tone: "error", text: `${file.name} is not an .xlsx workbook. Only .xlsx files are read.` });
         return;
       }
-      await loadBytes(file.name, await file.arrayBuffer());
+      await loadBytes(file.name, await file.arrayBuffer(), nextTab);
     },
     [loadBytes],
   );
 
   const loadFixture = useCallback(
-    async (name: string) => {
+    async (name: string, nextTab?: InspectorTab) => {
       try {
         // Same-origin static file bundled with the app; no workbook data leaves the browser.
         const response = await fetch(`/fixtures/${encodeURIComponent(name)}`);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        await loadBytes(name, await response.arrayBuffer());
+        await loadBytes(name, await response.arrayBuffer(), nextTab);
       } catch (error) {
-        setNotice({ tone: "error", text: `Fixture ${name} could not be read: ${describeError(error).message}` });
+        setNotice({ tone: "error", text: `Sample ${name} could not be read: ${describeError(error).message}` });
       }
     },
     [loadBytes],
   );
+
+  const pickFile = useCallback((nextTab?: InspectorTab) => {
+    pendingTabRef.current = nextTab;
+    fileInputRef.current?.click();
+  }, []);
 
   // ---------------------------------------------------------------------------
   // Rules
@@ -290,16 +366,18 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
   }, []);
 
   // ---------------------------------------------------------------------------
-  // Fuzzing
+  // Audit
   // ---------------------------------------------------------------------------
 
   const focusFailure = useCallback(
-    (ruleId: string, done: FuzzResult | undefined = result) => {
+    /** `nextTab: null` keeps the current tab. */
+    (ruleId: string, done: FuzzResult | undefined = result, nextTab: InspectorTab | null = "trigger") => {
       const outcome = done?.outcomes.find((candidate) => candidate.ruleId === ruleId);
       if (outcome?.kind !== "failed") return;
       const row = rules.find((candidate) => candidate.spec.id === ruleId);
       const subject = row?.compiled.ok === true ? row.compiled.subjectKey : undefined;
       setFocus({ kind: "failure", ruleId });
+      if (nextTab !== null) setTab(nextTab);
       if (subject !== undefined) {
         setActiveSheet(splitKey(subject).sheet);
         setSelected(subject);
@@ -311,7 +389,7 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
     [result, rules],
   );
 
-  const runFuzz = useCallback(async () => {
+  const startAudit = useCallback(async () => {
     const client = clientRef.current;
     if (client === null || seed === undefined) return;
     const specs = rules.filter((row) => row.enabled && row.compiled.ok).map((row) => row.spec);
@@ -320,6 +398,7 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
       setRun((prev) => (prev?.requestId === progress.requestId ? { ...prev, progress } : prev));
     });
     setRun({ requestId, startedAt: performance.now(), elapsedMs: 0, cancelling: false });
+    setTab("trigger");
     setResult(undefined);
     setFocus(undefined);
     setPlaying(false);
@@ -330,24 +409,23 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
       const done = await promise;
       setResult(done);
       const failed = done.outcomes.filter((outcome) => outcome.kind === "failed");
-      const unsettled = done.outcomes.length - failed.length - done.summary.passedRuleIds.length;
       setNotice({
         tone: "info",
         text:
-          `Seed ${done.summary.seed}: ${failed.length} failed, ${done.summary.passedRuleIds.length} passed` +
-          `${unsettled > 0 ? `, ${unsettled} not settled` : ""}. ${formatCount(done.summary.runsCompleted)} runs in ` +
-          `${formatMs(done.elapsedMs)}${failed.length > 0 ? "; a failing rule stops at its first counterexample" : ""}.`,
+          failed.length === 0
+            ? `No break found · ${formatCount(done.summary.runsCompleted)} runs · seed ${done.summary.seed}`
+            : `${failed.length} of ${done.outcomes.length} ${done.outcomes.length === 1 ? "rule" : "rules"} ${failed.length === 1 ? "breaks" : "break"} · seed ${done.summary.seed} · ${formatMs(done.elapsedMs)}`,
       });
       if (failed[0] !== undefined) focusFailure(failed[0].ruleId, done);
     } catch (error) {
       const { code, message } = describeError(error);
-      setNotice({ tone: code === "CANCELLED" ? "info" : "error", text: code === "CANCELLED" ? message : `Fuzz failed (${code}): ${message}` });
+      setNotice(code === "CANCELLED" ? { tone: "info", text: "Audit stopped." } : { tone: "error", text: `Audit failed (${code}): ${message}` });
     } finally {
       setRun(undefined);
     }
   }, [focusFailure, rules, seed]);
 
-  const cancelRun = useCallback(() => {
+  const cancelAudit = useCallback(() => {
     if (run === undefined) return;
     clientRef.current?.cancel(run.requestId);
     setRun((prev) => (prev === undefined ? prev : { ...prev, cancelling: true }));
@@ -435,24 +513,41 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
         ? `Reading ${loading}`
         : run !== undefined
           ? run.cancelling
-            ? "Stopping at the next rule boundary"
-            : `Fuzzing ${run.progress?.nextRuleId ?? ""}`.trim()
+            ? "Stopping after the current rule"
+            : `Auditing ${run.progress?.nextRuleId ?? ""}`.trim()
           : verifying
-            ? "Verifying patch"
+            ? "Verifying the fix"
             : exporting
-              ? "Writing patched workbook"
-              : (notice?.text ?? (view === undefined ? "No workbook loaded" : ""));
+              ? "Writing the patched workbook"
+              : notice?.tone === "info"
+                ? notice.text
+                : "";
+
+  const failedCount = result?.outcomes.filter((outcome) => outcome.kind === "failed").length;
+  const scanTotal = view === undefined ? 0 : view.scan.counts.loops + view.scan.counts.mergedTraps + view.scan.counts.lostLeadingZeros;
+  const anyVerified = [...verifications.values()].some((state) => state.status === "done" && state.receipt.passed);
+  const patchable = result?.candidates.filter((candidate) => candidate.patch !== undefined).length ?? 0;
+  const badges: Partial<Record<InspectorTab, TabBadge>> = {
+    scan: { text: String(scanTotal), tone: scanTotal > 0 ? "red" : "plain" },
+    rules: { text: String(enabledRules.length), tone: "plain" },
+    ...(run !== undefined
+      ? { trigger: { text: "…", tone: "lime" } }
+      : failedCount !== undefined
+        ? { trigger: { text: String(failedCount), tone: failedCount > 0 ? "red" : "lime" } }
+        : {}),
+    ...(anyVerified ? { patch: { text: "✓", tone: "lime" } } : patchable > 0 ? { patch: { text: String(patchable), tone: "plain" } } : {}),
+  };
 
   return (
     <div
-      className="flex h-screen min-h-0 flex-col bg-paper text-ink"
+      className="h-screen min-h-0 bg-paper text-ink"
       onDragOver={(event) => {
         if (!event.dataTransfer.types.includes("Files")) return;
         event.preventDefault();
         setDragging(true);
       }}
       onDragLeave={(event) => {
-        if (event.currentTarget === event.target) setDragging(false);
+        if (event.relatedTarget === null || !event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false);
       }}
       onDrop={(event) => {
         event.preventDefault();
@@ -469,146 +564,146 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
         onChange={(event) => {
           const file = event.target.files?.[0];
           event.target.value = "";
-          if (file !== undefined) void loadFile(file);
+          const nextTab = pendingTabRef.current;
+          pendingTabRef.current = undefined;
+          if (file !== undefined) void loadFile(file, nextTab);
         }}
       />
 
-      <TopBar
-        fixtures={fixtures}
-        view={view}
-        activeSheet={sheet?.name ?? ""}
-        onSheet={setActiveSheet}
-        onUpload={() => fileInputRef.current?.click()}
-        onFixture={(name) => void loadFixture(name)}
-        busy={busy}
-        loading={loading}
-        canRun={view !== undefined && enabledRules.length > 0 && seed !== undefined && !busy}
-        running={run !== undefined}
-        cancelling={run?.cancelling === true}
-        numRuns={NUM_RUNS}
-        onRun={() => void runFuzz()}
-        onCancel={cancelRun}
-      />
-
-      {notice?.tone === "error" ? (
-        <div role="alert" className="border-b border-rule px-4 py-1.5 text-sm font-semibold text-ink">
-          {notice.text}
-        </div>
-      ) : null}
-
-      <div className="flex min-h-0 flex-1">
-        <main className="flex min-w-0 flex-[65_1_0%] flex-col border-r border-rule">
-          <FormulaBar view={view} selected={selected} />
-          <div className="relative min-h-0 flex-1">
-            {view !== undefined && sheet !== undefined ? (
-              <LedgerGrid
-                sheet={sheet}
-                view={view}
-                selected={selected}
-                onSelect={setSelected}
-                highlight={highlight}
-                fuzzing={run !== undefined}
-              />
-            ) : (
-              <EmptyState onUpload={() => fileInputRef.current?.click()} loading={loading} />
-            )}
-            {dragging ? (
-              <div className="pointer-events-none absolute inset-2 flex items-center justify-center border-2 border-dashed border-ink bg-paper/90 text-sm font-semibold">
-                Drop the .xlsx file to load it
-              </div>
-            ) : null}
-          </div>
-          {view !== undefined ? (
-            <SheetTabs sheets={view.model.sheets.map((s) => s.name)} active={sheet?.name ?? ""} marked={markedSheets} onSelect={setActiveSheet} />
+      {screen === "landing" || view === undefined ? (
+        <Landing
+          fixtures={fixtures}
+          defaultSample={defaultSample}
+          loading={loading}
+          error={notice?.tone === "error" ? notice.text : workerDown}
+          dragging={dragging}
+          resumeName={view?.fileName}
+          onUpload={pickFile}
+          onSample={(name, nextTab) => void loadFixture(name, nextTab)}
+          onResume={openWorkspace}
+        />
+      ) : (
+        <div className="flex h-full min-h-0 flex-col">
+          <Toolbar
+            view={view}
+            busy={busy}
+            canAudit={canAudit}
+            running={run !== undefined}
+            cancelling={run?.cancelling === true}
+            progress={run?.progress}
+            onHome={goHome}
+            onUpload={() => pickFile(tab)}
+            onAudit={() => void startAudit()}
+            onCancel={cancelAudit}
+          />
+          {notice?.tone === "error" ? (
+            <div role="alert" className="flex items-center gap-2 border-b-2 border-ink bg-red-wash px-4 py-1.5 text-sm font-semibold">
+              <TriangleAlert size={16} aria-hidden />
+              {notice.text}
+            </div>
           ) : null}
-        </main>
+          <div className="flex min-h-0 flex-1">
+            <main className="relative flex min-w-0 flex-[65_1_0%] flex-col">
+              <FormulaBar view={view} selected={selected} />
+              <div className="relative min-h-0 flex-1">
+                {sheet !== undefined ? (
+                  <LedgerGrid
+                    sheet={sheet}
+                    view={view}
+                    selected={selected}
+                    onSelect={setSelected}
+                    highlight={highlight}
+                    fuzzing={run !== undefined}
+                  />
+                ) : null}
+                {dragging ? (
+                  <div className="pointer-events-none absolute inset-3 z-30 flex items-center justify-center border-4 border-dashed border-ink bg-lime/60">
+                    <span className="nb ds-display bg-paper px-6 py-3 text-2xl">Drop .xlsx to open</span>
+                  </div>
+                ) : null}
+              </div>
+              <SheetTabs sheets={view.model.sheets.map((s) => s.name)} active={sheet?.name ?? ""} marked={markedSheets} onSelect={setActiveSheet} />
+            </main>
 
-        <aside className="flex w-[35%] min-w-[340px] max-w-[480px] flex-col overflow-y-auto" aria-label="Inspector">
-          <StructuralScan
-            view={view}
-            focus={focus}
-            intentional={intentional}
-            onFocus={focusScan}
-            onToggleIntentional={toggleIntentional}
-            onSelectCell={selectCell}
+            <Inspector active={tab} badges={badges} onSelect={setTab}>
+              {tab === "scan" ? (
+                <ScanPanel
+                  view={view}
+                  focus={focus}
+                  intentional={intentional}
+                  onFocus={focusScan}
+                  onToggleIntentional={toggleIntentional}
+                  onSelectCell={selectCell}
+                />
+              ) : tab === "rules" ? (
+                <RulesPanel
+                  view={view}
+                  rules={rules}
+                  result={result}
+                  selected={selected}
+                  busy={busy}
+                  focusedRuleId={focus?.kind === "failure" ? focus.ruleId : undefined}
+                  onAdd={addRule}
+                  onToggle={toggleRule}
+                  onRemove={removeRule}
+                  onFocusFailure={(ruleId) => focusFailure(ruleId)}
+                />
+              ) : tab === "trigger" ? (
+                <TriggerPanel
+                  view={view}
+                  run={run}
+                  result={result}
+                  rules={rules}
+                  focusedRuleId={focus?.kind === "failure" ? focus.ruleId : undefined}
+                  failure={activeFailure}
+                  subjectKey={activeSubject}
+                  step={stepIndex}
+                  playing={playing}
+                  canAudit={canAudit}
+                  onAudit={() => void startAudit()}
+                  onCancel={cancelAudit}
+                  onFocusFailure={(ruleId) => focusFailure(ruleId)}
+                  onStep={(next) => {
+                    setPlaying(false);
+                    setStep(Math.max(0, Math.min(lastStep, next)));
+                  }}
+                  onPlay={() => {
+                    if (stepIndex >= lastStep) setStep(0);
+                    setPlaying(true);
+                  }}
+                  onPause={() => setPlaying(false)}
+                />
+              ) : (
+                <PatchPanel
+                  view={view}
+                  result={result}
+                  subjectKey={activeSubject}
+                  candidate={activeCandidate}
+                  verification={activeCandidate?.patch === undefined ? undefined : verifications.get(activeCandidate.patch.patchId)}
+                  exportState={activeCandidate?.patch === undefined ? undefined : exportsById.get(activeCandidate.patch.patchId)}
+                  busy={busy}
+                  onPickSubject={(subjectKey) => {
+                    const ruleId = result?.candidates.find((candidate) => candidate.subjectKey === subjectKey)?.ruleIds[0];
+                    if (ruleId !== undefined) focusFailure(ruleId, result, null);
+                  }}
+                  onVerify={(candidate) => void verifyPatch(candidate)}
+                  onExport={(patchId) => void exportPatch(patchId)}
+                />
+              )}
+            </Inspector>
+          </div>
+          <StatusBar
+            seedText={seedText}
+            seedValid={seed !== undefined}
+            onSeedText={setSeedText}
+            seedLocked={busy}
+            sha256={view.model.sha256}
+            status={statusText}
           />
-          <EarsInvariants
-            view={view}
-            rules={rules}
-            result={result}
-            selected={selected}
-            busy={busy}
-            focusedRuleId={focus?.kind === "failure" ? focus.ruleId : undefined}
-            onAdd={addRule}
-            onToggle={toggleRule}
-            onRemove={removeRule}
-            onFocusFailure={(ruleId) => focusFailure(ruleId)}
-          />
-          <ShrinkStepper
-            view={view}
-            run={run}
-            result={result}
-            rules={rules}
-            focusedRuleId={focus?.kind === "failure" ? focus.ruleId : undefined}
-            failure={activeFailure}
-            step={stepIndex}
-            playing={playing}
-            onFocusFailure={(ruleId) => focusFailure(ruleId)}
-            onStep={(next) => {
-              setPlaying(false);
-              setStep(Math.max(0, Math.min(lastStep, next)));
-            }}
-            onPlay={() => {
-              if (stepIndex >= lastStep) setStep(0);
-              setPlaying(true);
-            }}
-            onPause={() => setPlaying(false)}
-            onCancel={cancelRun}
-          />
-          <PatchExport
-            view={view}
-            failure={activeFailure}
-            subjectKey={activeSubject}
-            candidate={activeCandidate}
-            verification={activeCandidate?.patch === undefined ? undefined : verifications.get(activeCandidate.patch.patchId)}
-            exportState={activeCandidate?.patch === undefined ? undefined : exportsById.get(activeCandidate.patch.patchId)}
-            busy={busy}
-            onVerify={(candidate) => void verifyPatch(candidate)}
-            onExport={(patchId) => void exportPatch(patchId)}
-          />
-        </aside>
-      </div>
+        </div>
+      )}
 
-      <StatusBar
-        seedText={seedText}
-        seedValid={seed !== undefined}
-        onSeedText={setSeedText}
-        seedLocked={busy}
-        sha256={view?.model.sha256}
-        status={statusText}
-      />
-    </div>
-  );
-}
-
-function EmptyState({ onUpload, loading }: { readonly onUpload: () => void; readonly loading: string | undefined }) {
-  return (
-    <div className="flex h-full items-center justify-center p-8">
-      <div className="max-w-md border-y border-rule py-6 text-sm">
-        <p className="text-base font-semibold">{loading === undefined ? "Load workbook" : `Reading ${loading}`}</p>
-        <p className="mt-2 text-pencil">
-          Drop an .xlsx file anywhere on this page, or choose one. The file is parsed in a Web Worker in this tab
-          and is never uploaded.
-        </p>
-        <button
-          type="button"
-          onClick={onUpload}
-          disabled={loading !== undefined}
-          className="mt-4 h-8 bg-ink px-3 text-sm font-semibold text-paper hover:bg-ink/85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink disabled:bg-pencil/50"
-        >
-          Choose .xlsx file
-        </button>
-      </div>
+      {cascade !== undefined ? <CellCascade key={cascade} /> : null}
     </div>
   );
 }

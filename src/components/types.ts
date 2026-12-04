@@ -10,6 +10,11 @@ import type {
 } from "@/core/contracts";
 import type { CompiledRule, DetectedInput, ResponseOf, RuleSpec } from "@/worker/protocol";
 
+export type Screen = "landing" | "workspace";
+
+/** Inspector tabs; the landing capability buttons map onto them one to one. */
+export type InspectorTab = "scan" | "rules" | "trigger" | "patch";
+
 export interface WorkbookView {
   readonly fileName: string;
   readonly model: WorkbookModel;
@@ -21,6 +26,8 @@ export interface WorkbookView {
   readonly inputByKey: ReadonlyMap<CellKey, DetectedInput>;
   /** Single-cell defined names, for display. */
   readonly names: ReadonlyMap<CellKey, string>;
+  /** Nearest row label (text to the left) of every formula cell. */
+  readonly rowLabels: ReadonlyMap<CellKey, string>;
   readonly counts: Readonly<Record<TrustLabel, number>>;
   readonly loadMs: number;
 }
@@ -69,9 +76,11 @@ export type ExportState =
 
 /** Per-cell highlight state for the grid. */
 export interface Highlight {
-  /** Position along the red chain, inputs first; drives the bleed delay. */
+  /** Position along the red chain, inputs first; drives the blast delay. */
   readonly chain: ReadonlyMap<CellKey, number>;
   readonly muted: boolean;
   /** Values shown in place of the cached ones (shrink replay). */
   readonly overlay: ReadonlyMap<CellKey, string>;
 }
+
+export type Notice = { readonly tone: "info" | "error"; readonly text: string };
