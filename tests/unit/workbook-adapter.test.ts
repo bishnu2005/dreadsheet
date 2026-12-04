@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import * as ExcelJS from "exceljs";
 import JSZip from "jszip";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CONTRACTS_VERSION, UPLOAD_LIMITS } from "../../src/core/contracts";
 import { sha256Hex } from "../../src/core/sha256";
 import {
@@ -41,6 +41,36 @@ async function workbookBytes(sheetCount: number, cellCount: number): Promise<Uin
     sheet.getCell(Math.floor(slot / 50) + 1, (slot % 50) + 1).value = 1;
   }
   return new Uint8Array(await workbook.xlsx.writeBuffer());
+}
+
+/**
+ * One sheet with exactly `count` non-empty cells: a formula (A1), a
+ * whitespace-only string (A2), and `count - 2` numbers.
+ */
+async function mixedCellBytes(count: number): Promise<Uint8Array> {
+  const workbook = new ExcelJS.Workbook();
+  const sheet = workbook.addWorksheet("Mixed");
+  sheet.getCell("A1").value = { formula: "1+1", result: 2 };
+  sheet.getCell("A2").value = "   ";
+  for (let i = 0; i < count - 2; i++) sheet.getCell(Math.floor(i / 50) + 3, (i % 50) + 1).value = 1;
+  return new Uint8Array(await workbook.xlsx.writeBuffer());
+}
+
+/** Spy (calling through) on ExcelJS's `Xlsx.prototype.load`, the adapter's parse entry point. */
+function spyOnXlsxLoad() {
+  const prototype = Object.getPrototypeOf(new ExcelJS.Workbook().xlsx) as ExcelJS.Xlsx;
+  return vi.spyOn(prototype, "load");
+}
+
+/** The message ExcelJS itself throws when asked to open `bytes`. */
+async function excelJsLoadMessage(bytes: Uint8Array): Promise<string> {
+  try {
+    // ExcelJS 4.4 types `load` with its own `Buffer`; the adapter uses the same cast.
+    await new ExcelJS.Workbook().xlsx.load(bytes.slice() as unknown as Parameters<ExcelJS.Xlsx["load"]>[0]);
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  throw new Error("ExcelJS opened the bytes");
 }
 
 /** Adds an uncompressed padding part so the package is exactly `target` bytes. */
@@ -106,6 +136,39 @@ describe("upload limits", () => {
   );
 
   it(
+    "returns FILE_TOO_LARGE without invoking ExcelJS when only the byte length is over and the others are at their limits",
+    async () => {
+      const bytes = await padTo(await workbookBytes(maxSheets, maxNonEmptyCells), maxBytes + 1);
+      const load = spyOnXlsxLoad();
+      try {
+        expect(expectError(await loadWorkbook(bytes, "bytes.xlsx")).code).toBe("FILE_TOO_LARGE");
+        expect(load).not.toHaveBeenCalled();
+        // The spy observes the adapter's ExcelJS: a workbook within limits goes through it.
+        expectLoaded(await loadWorkbook(await fixtureBytes("loan-irr.xlsx"), "loan-irr.xlsx"));
+        expect(load).toHaveBeenCalledTimes(1);
+      } finally {
+        load.mockRestore();
+      }
+    },
+    SLOW,
+  );
+
+  it(
+    "counts formula cells and whitespace-only strings as non-empty toward TOO_MANY_CELLS",
+    async () => {
+      const { model } = expectLoaded(await loadWorkbook(await mixedCellBytes(maxNonEmptyCells), "mixed.xlsx"));
+      expect(model.nonEmptyCellCount).toBe(maxNonEmptyCells);
+      expect(model.formulaCount).toBe(1);
+      expect(model.sheets[0].cells.find((c) => c.ref.address === "A2")?.cached).toBe("   ");
+
+      // 9,999 numbers + 1 formula + 1 whitespace string: over only if both special cells count.
+      const over = expectError(await loadWorkbook(await mixedCellBytes(maxNonEmptyCells + 1), "mixed.xlsx"));
+      expect(over.code).toBe("TOO_MANY_CELLS");
+    },
+    SLOW,
+  );
+
+  it(
     "[unconfirmed assumption: sheets before cells] returns TOO_MANY_SHEETS when sheets and cells are both over",
     async () => {
       const bytes = await workbookBytes(maxSheets + 1, maxNonEmptyCells + 1);
@@ -118,6 +181,7 @@ describe("upload limits", () => {
     const bytes = new TextEncoder().encode("this is not a zip package");
     const error = expectError(await loadWorkbook(bytes, "text.xlsx"));
     expect(error.code).toBe("PARSE_FAILED");
+    expect(error.message).toBe(await excelJsLoadMessage(bytes));
     expect(error.message.length).toBeGreaterThan(0);
   });
 });
@@ -166,6 +230,29 @@ describe("defensive parsing", () => {
     }
   });
 
+  it("shifts shared-formula children by row and column offset and keeps absolute references", async () => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet("Grid");
+    sheet.getCell("A1").value = 2;
+    sheet.getCell("B1").value = 3;
+    sheet.getCell("A2").value = 5;
+    sheet.getCell("A3").value = 7;
+    sheet.fillFormula("B2:C3", "A2*$A$1+A$1", [
+      [12, 27],
+      [16, 35],
+    ]);
+    const bytes = new Uint8Array(await workbook.xlsx.writeBuffer());
+
+    const { model } = expectLoaded(await loadWorkbook(bytes, "grid.xlsx"));
+    const formulas = model.sheets[0].cells.filter((c) => c.formula !== undefined);
+    expect(formulas.map((c) => [c.ref.address, c.formula, c.formulaKind, c.sharedMaster])).toEqual([
+      ["B2", "A2*$A$1+A$1", "sharedMaster", undefined],
+      ["C2", "B2*$A$1+B$1", "sharedChild", "B2"],
+      ["B3", "A3*$A$1+A$1", "sharedChild", "B2"],
+      ["C3", "B3*$A$1+B$1", "sharedChild", "B2"],
+    ]);
+  });
+
   it("normalizes cached values and leaves no-cache formulas undefined", async () => {
     const { model } = expectLoaded(await loadWorkbook(await fixtureBytes("ugly-edge-cases.xlsx"), "ugly.xlsx"));
     const byAddress = new Map(model.sheets[0].cells.map((c) => [c.ref.address, c]));
@@ -199,6 +286,36 @@ describe("defensive parsing", () => {
     expect(read.warning?.code).toBe("CELL_READ_FAILED");
     expect(read.warning?.message).toContain("Data!B7");
   });
+
+  it.each(["formula", "result", "numFmt"] as const)(
+    "records readError and CELL_READ_FAILED when the %s getter throws",
+    (property) => {
+      const cell: ExcelCellLike = {
+        address: "C9",
+        row: 9,
+        col: 3,
+        type: ExcelJS.ValueType.Formula,
+        value: { formula: "A1", result: 1 },
+        formula: "A1",
+        result: 1,
+        numFmt: "0.00",
+      };
+      const throwing = Object.defineProperty({ ...cell }, property, {
+        get(): unknown {
+          throw new Error(`bad ${property}`);
+        },
+      });
+      const ref = { sheet: "Data", address: "C9", row: 9, col: 3 };
+      const read = readCell(throwing, "Data");
+      expect(read.cell).toEqual({ ref, cached: undefined, readError: `bad ${property}` });
+      expect(read.nonEmpty).toBe(true);
+      expect(read.warning).toEqual({
+        code: "CELL_READ_FAILED",
+        message: `Could not read cell Data!C9: bad ${property}`,
+        cell: ref,
+      });
+    },
+  );
 
   it("continues past a broken shared-formula child and leaves it out of the ledger", async () => {
     const zip = await JSZip.loadAsync(await fixtureBytes("ugly-edge-cases.xlsx"));

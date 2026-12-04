@@ -1,0 +1,46 @@
+{
+  "pbtResults": {},
+  "executionHistory": {
+    "2.4 Write unit tests for `scalar.ts` and `sha256.ts` in `tests/unit/scalar.test.ts`": [
+      {
+        "executionId": "14cad321-243c-4721-b6a4-83ad18018d64",
+        "chatSessionId": "sess_9c2bf12c-6a0f-4f36-92e4-9b06cd3afa65",
+        "timestamp": 1796315824830
+      },
+      {
+        "executionId": "0c5b5faa-8f71-4a58-83f9-8876d06afe22",
+        "chatSessionId": "sess_9c2bf12c-6a0f-4f36-92e4-9b06cd3afa65",
+        "timestamp": 1796316082558
+      },
+      {
+        "executionId": "0c5b5faa-8f71-4a58-83f9-8876d06afe22",
+        "chatSessionId": "sess_9c2bf12c-6a0f-4f36-92e4-9b06cd3afa65",
+        "timestamp": 1796316166872
+      }
+    ],
+    "3.5 Write unit tests for limits and parsing in `tests/unit/workbook-adapter.test.ts`": [
+      {
+        "executionId": "4b70bd59-d140-4f38-a2d1-424bfc38cc74",
+        "chatSessionId": "sess_5d345402-d770-4648-8f28-28791be8957e",
+        "timestamp": 1796316376254
+      },
+      {
+        "executionId": "4b70bd59-d140-4f38-a2d1-424bfc38cc74",
+        "chatSessionId": "sess_5d345402-d770-4648-8f28-28791be8957e",
+        "timestamp": 1796316786454
+      }
+    ],
+    "3.6 Write unit tests for preflight, ledger, and parity in `tests/unit/preflight-ledger.test.ts`": [
+      {
+        "executionId": "7407702d-dbbe-4719-abf4-9de2b4eba979",
+        "chatSessionId": "sess_cdda1fed-aac3-4207-b403-09143a38e1f3",
+        "timestamp": 1796316881980
+      },
+      {
+        "executionId": "7407702d-dbbe-4719-abf4-9de2b4eba979",
+        "chatSessionId": "sess_cdda1fed-aac3-4207-b403-09143a38e1f3",
+        "timestamp": 1796317323593
+      }
+    ]
+  }
+}

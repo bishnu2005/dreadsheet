@@ -49,12 +49,25 @@ function entry(result: LoadResult, key: string): CellTrustEntry {
   return found;
 }
 
+/** `Sheet!A1` of the cell in `tools/fixtures-spec.ts` with this formula, so tests never hand-copy addresses. */
+function specCell(fileName: string, formula: string): { sheet: string; address: string; key: string } {
+  const spec = FIXTURE_SPECS.find((s) => s.fileName === fileName);
+  for (const sheet of spec?.sheets ?? []) {
+    const cell = sheet.cells.find((c) => c.formula === formula);
+    if (cell !== undefined) return { sheet: sheet.name, address: cell.address, key: `${sheet.name}!${cell.address}` };
+  }
+  throw new Error(`${fileName} has no cell with formula ${formula}`);
+}
+
 describe("scanFormula", () => {
   it.each([
     ['IF(A1="INDIRECT",1,0)', "unsupported name inside a string literal"],
     ['"INDIRECT(""A1"")"&B2', "call text inside a string with escaped quotes"],
     ["OFFSET_RATE*2", "longer identifier"],
     ["MY_OFFSET(A1)", "longer identifier ending in a call"],
+    ["INDIRECT+1", "name not followed by ("],
+    ["SUM(Offset)", "name used as an argument, not a call"],
+    ["Sheet1!OFFSET*2", "sheet-qualified name, not a call"],
     ["'Side Sheet'!A1*2", "quoted sheet name"],
     ["Sheet1!A1:B2", "plain sheet range"],
     ['"[x]"&A1', "brackets inside a string literal"],
@@ -73,6 +86,7 @@ describe("scanFormula", () => {
     expect(scanFormula("offset(A1,0,0)+indirect(B1)")?.unsupportedFunctions).toEqual(["OFFSET", "INDIRECT"]);
     expect(scanFormula('_xlfn.WEBSERVICE("https://example.com")')?.unsupportedFunctions).toEqual(["WEBSERVICE"]);
     expect(scanFormula("Offset (A1,1,1)")?.unsupportedFunctions).toEqual(["OFFSET"]);
+    expect(scanFormula("indirect\t(A1)")?.unsupportedFunctions).toEqual(["INDIRECT"]);
     expect(scanFormula("INDIRECT(A1)+INDIRECT(A2)")?.unsupportedFunctions).toEqual(["INDIRECT"]);
   });
 
@@ -100,22 +114,27 @@ describe("Trust_Ledger on the Fixture_Set", () => {
       const result = await loadFixture(fileName);
       const formulaCells = result.model.sheets.flatMap((s) => s.cells.filter((c) => c.formula !== undefined));
       expect(result.ledger).toHaveLength(formulaCells.length);
+      let checked = 0;
       for (const sheetSpec of spec.sheets) {
         for (const cell of sheetSpec.cells) {
           if (cell.expectedLabel === undefined) continue;
           const found = entry(result, `${sheetSpec.name}!${cell.address}`);
           expect(found.label, `${sheetSpec.name}!${cell.address}`).toBe(cell.expectedLabel);
+          checked++;
         }
       }
+      // Every fixture declares at least one expectedLabel, so this loop never passes vacuously.
+      expect(checked).toBeGreaterThan(0);
     },
   );
 
   it("labels 0.1+0.2 Verified and Edge!D10 No oracle", async () => {
     const result = await loadFixture("ugly-edge-cases.xlsx");
-    const d12 = entry(result, "Edge!D12");
-    expect(d12.label).toBe("Verified");
-    expect(d12.absDelta).toBeLessThan(1e-15);
+    const sum = entry(result, specCell("ugly-edge-cases.xlsx", "0.1+0.2").key);
+    expect(sum.label).toBe("Verified");
+    expect(sum.absDelta).toBeLessThan(1e-15);
     const d10 = entry(result, "Edge!D10");
+    expect(d10.formula).toBe("B3+B4");
     expect(d10.label).toBe("No oracle");
     expect(d10.excelValue).toBeUndefined();
     expect(d10.engineValue).toBe(30.5);
@@ -137,65 +156,133 @@ describe("Trust_Ledger on the Fixture_Set", () => {
     expect(warning?.message).toContain("INDIRECT");
   });
 
-  it("evaluates the ugly-edge-cases parity checks", async () => {
-    const { hf } = await loadFixture("ugly-edge-cases.xlsx");
-    const at = (address: string) => {
-      const parsed = hf.simpleCellAddressFromString(address, 0);
-      if (parsed === undefined) throw new Error(address);
-      return toScalar(hf.getCellValue(parsed));
-    };
-    expect(at("D6")).toBe(60); // DATE(1900,2,29)
-    expect(at("D7")).toBe(true); // "abc"="ABC"
-    expect(at("D8")).toBe(2); // COUNTIF(A10:A12,"inv*")
-    expect(at("D5")).toBe(1); // B20+1
-    expect(at("D4")).toBe(true); // IF(B3>0,TRUE,FALSE)
+  describe("ugly-edge-cases.xlsx HF_Instance evaluations", () => {
+    let loading: Promise<LoadResult> | undefined;
+    const loaded = (): Promise<LoadResult> => (loading ??= loadFixture("ugly-edge-cases.xlsx"));
+
+    it.each([
+      ["DATE(1900,2,29)", 60],
+      ['"abc"="ABC"', true],
+      ['COUNTIF(A10:A12,"inv*")', 2],
+      ["B20+1", 1],
+      ["IF(B3>0,TRUE,FALSE)", true],
+    ] as const)("evaluates %s to %s from the formula, not the cached value", async (formula, expected) => {
+      const { hf } = await loaded();
+      const cell = specCell("ugly-edge-cases.xlsx", formula);
+      const sheet = hf.getSheetId(cell.sheet);
+      if (sheet === undefined) throw new Error(cell.sheet);
+      const address = hf.simpleCellAddressFromString(cell.address, sheet);
+      if (address === undefined) throw new Error(cell.address);
+      // The cell holds the formula itself, so the value is HyperFormula's recomputation.
+      expect(hf.getCellFormula(address)).toBe(`=${formula}`);
+      expect(toScalar(hf.getCellValue(address))).toBe(expected);
+    });
   });
 });
 
 describe("Trust_Ledger reasons", () => {
-  it("names the construct type and quotes the exact reference text", async () => {
-    const result = await loadBuilt({
+  /** One workbook holding every example form from the Unsupported_Construct glossary entry. */
+  const REFERENCE_FORMS = [
+    ["B1", "SUM(Sheet1:Sheet3!A1)", "3D reference", "Sheet1:Sheet3!A1"],
+    ["B2", "SUM('Q1 Data:Q4 Data'!B2:B5)", "3D reference", "'Q1 Data:Q4 Data'!B2:B5"],
+    ["B3", "SUM(Table1[Column])", "structured table reference", "Table1[Column]"],
+    ["B4", "[@Column]*2", "structured table reference", "[@Column]"],
+    ["B5", "ROWS(Table1[#All])", "structured table reference", "Table1[#All]"],
+    ["B6", "[1]Sheet1!A1*2", "external workbook reference", "[1]Sheet1!A1"],
+    ["B7", "'[Book.xlsx]Sheet1'!A1+1", "external workbook reference", "'[Book.xlsx]Sheet1'!A1"],
+  ] as const;
+
+  let building: Promise<LoadResult> | undefined;
+  const built = (): Promise<LoadResult> =>
+    (building ??= loadBuilt({
       Sheet1: [
         { address: "A1", value: 1 },
-        { address: "B1", formula: "SUM(Sheet1:Sheet3!A1)", result: 3 },
-        { address: "B2", formula: "SUM(Table1[Amount])", result: 10 },
-        { address: "B3", formula: "[1]Sheet1!A1*2", result: 4 },
-        { address: "B4", formula: "OFFSET(A1,0,0)", result: 1 },
+        ...REFERENCE_FORMS.map(([address, formula]) => ({ address, formula, result: 2 })),
+        { address: "B8", formula: "OFFSET(A1,0,0)", result: 1 },
+        { address: "B9", formula: "OFFSET(A1,0,0)+SUM(Table1[Column])", result: 3 },
       ],
       Sheet2: [{ address: "A1", value: 1 }],
       Sheet3: [{ address: "A1", value: 1 }],
-    });
+    }));
 
-    const b1 = entry(result, "Sheet1!B1");
-    expect(b1.label).toBe("Unsupported");
-    expect(b1.reason).toContain('3D reference "Sheet1:Sheet3!A1"');
-    expect(b1.unsupportedFunctions ?? []).toEqual([]);
-
-    const b2 = entry(result, "Sheet1!B2");
-    expect(b2.reason).toContain('structured table reference "Table1[Amount]"');
-    expect(b2.unsupportedFunctions ?? []).toEqual([]);
-
-    const b3 = entry(result, "Sheet1!B3");
-    expect(b3.reason).toContain('external workbook reference "[1]Sheet1!A1"');
-    expect(b3.unsupportedFunctions ?? []).toEqual([]);
-
-    const b4 = entry(result, "Sheet1!B4");
-    expect(b4.label).toBe("Unsupported");
-    expect(b4.unsupportedFunctions).toEqual(["OFFSET"]);
-
-    for (const e of [b1, b2, b3, b4]) {
+  it.each(REFERENCE_FORMS)(
+    "%s %s: reason states %s and quotes %s; unsupportedFunctions absent or empty",
+    async (address, formula, phrase, text) => {
+      const result = await built();
+      const e = entry(result, `Sheet1!${address}`);
+      expect(e.formula).toBe(formula);
+      expect(e.label).toBe("Unsupported");
       expect(e.engineValue).toBeUndefined();
+      expect(e.reason).toContain(`${phrase} "${text}"`);
+      expect(e.reason.endsWith("."), e.reason).toBe(true);
       expect(e.reason.split(". ").length, e.reason).toBe(1);
-    }
+      expect(e.unsupportedFunctions ?? []).toEqual([]);
+      const warning = result.model.warnings.find(
+        (w) => w.code === "UNSUPPORTED_FUNCTION" && w.cell?.address === address,
+      );
+      expect(warning?.message).toContain(`Sheet1!${address}`);
+      expect(warning?.message).toContain(`"${text}"`);
+    },
+  );
 
+  it("lists OFFSET in unsupportedFunctions for an OFFSET call, alone or next to a reference construct", async () => {
+    const result = await built();
+    const offsetOnly = entry(result, "Sheet1!B8");
+    expect(offsetOnly.label).toBe("Unsupported");
+    expect(offsetOnly.engineValue).toBeUndefined();
+    expect(offsetOnly.unsupportedFunctions).toEqual(["OFFSET"]);
+    expect(offsetOnly.reason).toContain("function OFFSET");
+
+    const mixed = entry(result, "Sheet1!B9");
+    expect(mixed.unsupportedFunctions).toEqual(["OFFSET"]);
+    expect(mixed.reason).toContain("function OFFSET");
+    expect(mixed.reason).toContain('structured table reference "Table1[Column]"');
+    expect(mixed.reason.split(". ").length, mixed.reason).toBe(1);
+  });
+
+  it("adds one UNSUPPORTED_FUNCTION warning per flagged cell and EXTERNAL_LINK only for external references", async () => {
+    const result = await built();
     const codes = result.model.warnings.map((w) => `${w.code} ${w.cell?.address ?? ""}`);
     expect(codes).toEqual([
       "UNSUPPORTED_FUNCTION B1",
       "UNSUPPORTED_FUNCTION B2",
       "UNSUPPORTED_FUNCTION B3",
-      "EXTERNAL_LINK B3",
       "UNSUPPORTED_FUNCTION B4",
+      "UNSUPPORTED_FUNCTION B5",
+      "UNSUPPORTED_FUNCTION B6",
+      "EXTERNAL_LINK B6",
+      "UNSUPPORTED_FUNCTION B7",
+      "EXTERNAL_LINK B7",
+      "UNSUPPORTED_FUNCTION B8",
+      "UNSUPPORTED_FUNCTION B9",
     ]);
+  });
+
+  it("leaves cells unflagged when an unsupported name is only in a string literal or a longer identifier", async () => {
+    const result = await loadBuilt(
+      {
+        S: [
+          { address: "A1", value: "x" },
+          { address: "A2", value: 0.05 },
+          { address: "B1", formula: 'IF(A1="INDIRECT",1,0)', result: 0 },
+          { address: "B2", formula: "OFFSET_RATE*2", result: 0.1 },
+        ],
+      },
+      [{ name: "OFFSET_RATE", range: "S!$A$2" }],
+    );
+    const literal = entry(result, "S!B1");
+    expect(literal.label).toBe("Verified");
+    expect(literal.unsupportedFunctions).toBeUndefined();
+
+    // Unflagged by the scanner. HyperFormula 3.5 lexes any identifier starting with
+    // OFFSET as its OFFSET token, so it fails to parse OFFSET_RATE and this cell is
+    // not Verified; that is an engine gap, not a preflight finding.
+    const longer = entry(result, "S!B2");
+    expect(longer.label).not.toBe("Unsupported");
+    expect(longer.unsupportedFunctions).toBeUndefined();
+    expect(longer.engineValue).toBeDefined();
+
+    expect(result.model.warnings.filter((w) => w.code === "UNSUPPORTED_FUNCTION")).toEqual([]);
   });
 
   it("names a transitive Unsupported precedent, including one reached through a defined name", async () => {
@@ -242,7 +329,7 @@ describe("Trust_Ledger reasons", () => {
 });
 
 describe("toCellError", () => {
-  const cases: readonly [ErrorType, ExcelErrorCode][] = [
+  const excelCases: readonly [ErrorType, ExcelErrorCode][] = [
     [ErrorType.DIV_BY_ZERO, "#DIV/0!"],
     [ErrorType.NUM, "#NUM!"],
     [ErrorType.NA, "#N/A"],
@@ -250,16 +337,57 @@ describe("toCellError", () => {
     [ErrorType.REF, "#REF!"],
     [ErrorType.VALUE, "#VALUE!"],
     [ErrorType.SPILL, "#SPILL!"],
-    // Unconfirmed assumption (open decision 2): CYCLE, ERROR, LIC -> #CALC!.
-    [ErrorType.CYCLE, "#CALC!"],
-    [ErrorType.ERROR, "#CALC!"],
-    [ErrorType.LIC, "#CALC!"],
   ];
+  // Open decision 2: these have no Excel equivalent; #CALC! is not yet confirmed by the user.
+  const calcCases: readonly ErrorType[] = [ErrorType.CYCLE, ErrorType.ERROR, ErrorType.LIC];
 
-  it.each(cases)("maps %s to %s", (type, code) => {
+  const mapped = (type: ErrorType) => {
     const error = new DetailedCellError(new CellError(type), `#${type}`);
-    expect(toCellError(error)).toEqual({ kind: "error", code });
-    expect(toScalar(error)).toEqual({ kind: "error", code });
+    return { direct: toCellError(error), viaScalar: toScalar(error) };
+  };
+
+  it.each(excelCases)("maps %s to %s", (type, code) => {
+    expect(mapped(type)).toEqual({ direct: { kind: "error", code }, viaScalar: { kind: "error", code } });
+  });
+
+  it.each(calcCases)("[unconfirmed assumption: open decision 2] maps %s to #CALC!", (type) => {
+    const code: ExcelErrorCode = "#CALC!";
+    expect(mapped(type)).toEqual({ direct: { kind: "error", code }, viaScalar: { kind: "error", code } });
+  });
+
+  it("covers every ErrorType member HyperFormula exports (3.5 has no NULL member)", () => {
+    const tested = [...excelCases.map(([type]) => type), ...calcCases].sort();
+    expect(tested).toEqual([...Object.values(ErrorType)].sort());
+    expect(Object.keys(ErrorType)).not.toContain("NULL");
+  });
+
+  it("maps errors HyperFormula produces while evaluating loaded formulas", async () => {
+    const result = await loadBuilt({
+      S: [
+        { address: "A1", formula: "1/0", result: 0 },
+        { address: "A2", formula: "NOSUCHFN(1)", result: 0 },
+        { address: "A3", formula: '"a"+1', result: 0 },
+        { address: "A4", formula: "SQRT(-1)", result: 0 },
+        { address: "A5", formula: "NA()", result: 0 },
+      ],
+    });
+    const codes = ["A1", "A2", "A3", "A4", "A5"].map((a) => entry(result, `S!${a}`).engineValue);
+    expect(codes).toEqual(
+      (["#DIV/0!", "#NAME?", "#VALUE!", "#NUM!", "#N/A"] as const).map((code) => ({ kind: "error", code })),
+    );
+  });
+
+  it("[unconfirmed assumption: open decision 2] maps a real circular reference (CYCLE) to #CALC!", async () => {
+    const result = await loadBuilt({
+      S: [
+        { address: "A1", formula: "A2+1", result: 0 },
+        { address: "A2", formula: "A1+1", result: 0 },
+      ],
+    });
+    for (const key of ["S!A1", "S!A2"]) {
+      expect(entry(result, key).engineValue, key).toEqual({ kind: "error", code: "#CALC!" });
+      expect(entry(result, key).label, key).toBe("Divergent");
+    }
   });
 
   it("normalizes -0 from the engine to 0", () => {
