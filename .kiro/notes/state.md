@@ -4,7 +4,87 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-04, spec `01-engine-core` task 13 (final verification). Done; all tasks in the spec are complete.
+2026-12-04, instant scan (`src/core/instant-scan.ts`, contracts 1.2.0, P10-P12). Done and committed as
+`[instant-scan] add structural pre-fuzz scanner and P10-P12`. Spec `01-engine-core` was already complete.
+
+## Instant scan (P10-P12)
+
+- Done. No spec folder exists for this work; the user's prompt is the spec. No new dependencies, no new
+  fixture files, no UI or worker code. Nothing in P1-P9 or `tests/properties/support.ts` changed.
+- Changes:
+  - `src/core/contracts.ts`: `CONTRACTS_VERSION` 1.1.0 -> 1.2.0. Additive types only: `CircularLoop`,
+    `MergedCellTrap`, `LostLeadingZerosFinding`, `InstantScanCounts`, `InstantScanReport`. Every 1.1.0 export
+    keeps its shape. The worker protocol (`WorkerResponse.loaded`) does not carry the report yet.
+  - `src/core/preflight-scanner.ts`: new export `calledFunctions(formula)` (same call-token rule as
+    `scanFormula`: strings and quoted sheet names masked, `_xlfn.`/`_xlws.` stripped). `scanFormula` unchanged.
+  - New `src/core/instant-scan.ts`: `runInstantScan(model: WorkbookModel, hf: HfInstance)`. The prompt named
+    the parameter type `ParsedWorkbook`; no such type exists, `WorkbookModel` is the parsed workbook.
+    Also exports `MERGED_CELL_TIP`, `BRANCHING_FUNCTIONS`, `IDENTIFIER_TOKENS`, `isIdentifierHeader`.
+  - `tools/run-dreadsheet.ts`: runs the scan after the ledger checks and before rule compilation, prints
+    counts and each finding, adds one check per fixture ("instant scan leaves the WorkbookModel and the
+    HF_Instance unchanged", JSON of model + `getAllSheetsSerialized` + named expressions), and prints totals
+    in the summary. 56 -> 60 checks.
+  - New `tests/unit/instant-scan.test.ts` (48 tests) and `tests/properties/instant-scan.prop.test.ts`
+    (P10 300 runs, P11 300, P12 200; seed 4242).
+- Design decisions (not dictated by the prompt; the user may want to review):
+  - Graph nodes are the cells HyperFormula holds as formulas (`doesCellHaveFormula`). Value cells cannot be
+    in a loop. Unsupported cells (loaded from cache) and read-error cells are not nodes, so a loop through an
+    INDIRECT cell is not reported (unit test pins this).
+  - Names: HF reports a precedent through a defined name as a `sheet: -1` vertex. The scanner calls
+    `getCellPrecedents` on that vertex to follow the name (probe: works in HF 3.5 for cell, block, and
+    whole-column names). This vertex address is not documented API; P11 fails if a future HF release breaks
+    it. A throw there is caught and the name gets no edges.
+  - Range expansion clamps to the max row/column of stored cells; HF reports `A:A` with `end.row = Infinity`.
+    Expansions are cached per clamped rectangle. Tarjan is iterative (no recursion depth limit).
+  - Chain order: `A -> B` means B's formula reads A (calculation order), starting at the first member in
+    workbook order. For components that are not one simple cycle, the chain is a closed walk that moves to
+    the nearest unvisited member each step, so a member can appear twice in `chainText`; `cells` lists each
+    member once. Cross-sheet loops qualify every address with the (quoted) sheet name.
+  - Labels: nearest literal text to the left in the same row, else nearest above in the same column
+    (merged label cells count). `labels[i]` is "" when none is found.
+  - `isPossibleLoop` uses `calledFunctions`, so `_xlfn.IFS` counts and `"IF("` in a string does not. Finding:
+    HyperFormula 3.5 does not parse `_xlfn.IFS(...)` (probe: `#ERROR!`, no precedents), so a loop whose only
+    closing edge is inside an `_xlfn.`-prefixed call is invisible to the scanner and to the Trust Ledger. Not
+    fixed (would need prefix stripping before HF, a parity change).
+  - Data table: header = a run of contiguous occupied columns (merged ranges count as occupied) whose stored
+    cells are all literal text, at least two of them; then at least two rows with a value or merge in those
+    columns; ends at the first row with none. Tables are found top-down and a header inside an earlier table
+    is skipped. A merged title with one label is not a header, so a title directly above the header is not
+    flagged. A merged range is a trap when it overlaps a table; single-cell merges are ignored.
+  - Lost leading zeros: tokens split on non-alphanumerics, camelCase, and letter/digit boundaries. Only
+    literal data cells count (formula results do not). Numbers with a date/time `numFmt` are not IDs.
+    Precedence: zero-padded text next to shorter IDs, then numbers mixed with digit-only text, then numbers
+    only. `affectedCells` = the numeric cells plus, in the padded case, the shorter digit-only text.
+    Known false-positive risk: any header with a token, e.g. `Invoice Amount` or `No. of Units` holding whole
+    numbers, is flagged. Not filtered because the prompt fixed the token rule.
+- Verified (all exit 0): `npm run typecheck`, `npm run lint` (no output), `npm test` (389/389 in 14 files),
+  `npm run test:props` (12/12 in 5 files; P10 1.1 s, P11 1.0 s, P12 1.3 s), `npm run test:hooks` (34/34),
+  `check-core-boundary.mjs --scan`, `npm run stub` twice (60 checks passed, 0 failed, stderr empty, stdout
+  byte-identical, SHA-256 `b71a5544adb32961f26de5cdfe59e29429c688d4d8e2d7c1fa3b3d14564c0cea`). All four
+  fixtures report 0 loops, 0 merged traps, 0 lost-leading-zeros columns (no fixture plants one; the
+  ugly-edge-cases merge `A15:B15` is not in a table).
+- Property checks before locking: drafted in `tests/props-draft/` (deleted), then written to
+  `tests/properties/` once; `diff` showed only the `./support` import line differs. Generator coverage over
+  300 grid samples: 206 with a loop, 133 with a self loop, 96 cross-sheet, 106 with propagated `#CYCLE!`
+  outside loops; 200 table samples: k = 0..4+ (37/55/62/21/25), 162 with an outside merge. Mutations, each
+  reverted: ignoring name vertices fails P11; reporting singletons without a self edge fails P10; breaking
+  Tarjan's low-link update fails P10; flagging merges outside tables and ignoring merges in header runs
+  each fail P12.
+- Unlock_File log:
+  - Created `.kiro/notes/UNLOCK_PROPERTIES` at 2026-12-04T09:08:15Z (file birth time). Purpose:
+    "instant-scan Property_Setup_Step: add P10-P12 in `tests/properties/instant-scan.prop.test.ts`".
+    The user's prompt asked the agent to create it. Nothing under `tests/properties/` was written before
+    this. P1-P9 are not touched.
+  - Deleted `.kiro/notes/UNLOCK_PROPERTIES` at 2026-12-04T09:22:41Z, right after the one write of
+    `tests/properties/instant-scan.prop.test.ts`. The lock is back on. No error occurred in the window,
+    so no error-path cleanup was needed.
+  - The window was about 14 minutes: between creation and the write the agent logged the creation here and
+    re-read the draft. The first version of the Unlock_File held a placeholder time (written before the clock
+    was read); it was rewritten with the real birth time before this log entry. Only one file under
+    `tests/properties/` was written in the window.
+- Next: open for the user: carry `InstantScanReport` in the worker's `loaded` response (needs a contract
+  change), the `_xlfn.` parsing gap, the identifier-header false-positive risk, and a fixture that plants
+  each finding if CLI coverage is wanted (the prompt ruled out new fixtures for now).
 
 ## Spec 01-engine-core progress
 

@@ -2,7 +2,8 @@
  * CLI_Runner (Requirement 16): runs the whole core pipeline over the
  * Fixture_Set and exits 0 only when every check passes.
  *
- *   load -> Trust_Ledger labels vs `expectedLabel` -> Stub_Translator rules ->
+ *   load -> Trust_Ledger labels vs `expectedLabel` -> instant scan (loops,
+ *   merged traps, lost leading zeros) -> Stub_Translator rules ->
  *   fuzz (seed 4242) -> planted failure -> patch -> verify -> export -> reload
  *
  * This is the only module that reads the disk; the core gets each workbook as
@@ -30,6 +31,7 @@ import {
   type FuzzFailureReport,
   type FuzzInput,
   type FuzzJobConfig,
+  type InstantScanCounts,
   type PatchProposal,
   TRUST_LABELS,
   type WorkbookCell,
@@ -38,6 +40,7 @@ import {
 import { compileRules, printRule, stubTranslator, translateRules } from "../src/core/ears-compiler";
 import { DETERMINISTIC_TIME_LIMIT_MS, isFuzzPreError, runFuzzJob } from "../src/core/fuzz-engine";
 import { type HfInstance, toScalar } from "../src/core/hf-parity";
+import { runInstantScan } from "../src/core/instant-scan";
 import { isPatchVerifyError, synthesizePatch, verifyPatch } from "../src/core/patch-verifier";
 import { scanFormula } from "../src/core/preflight-scanner";
 import { scalarEqual } from "../src/core/scalar";
@@ -144,9 +147,13 @@ const PLANS: ReadonlyMap<string, FixturePlan> = new Map<string, FixturePlan>([
 // Output and checks
 // ---------------------------------------------------------------------------
 
+type ScanTotals = { -readonly [K in keyof InstantScanCounts]: number };
+
 interface Tally {
   passed: number;
   readonly failed: string[];
+  /** Instant-scan findings summed over the fixtures. */
+  readonly scan: ScanTotals;
 }
 
 type Check = (name: string, ok: boolean, detail?: string) => boolean;
@@ -312,6 +319,32 @@ function checkNoIndirect(loaded: LoadResult, when: string, check: Check): void {
   check(`HyperFormula holds no INDIRECT call ${when}`, calls.length === 0, calls.join("; "));
 }
 
+function scanCounts(counts: InstantScanCounts): string {
+  return [
+    plural(counts.loops, "loop"),
+    plural(counts.mergedTraps, "merged trap"),
+    plural(counts.lostLeadingZeros, "lost-leading-zeros column"),
+  ].join(", ");
+}
+
+/** Structural diagnostics on load, before any rule exists. The scan must not change the model or the HF_Instance. */
+function instantScan(loaded: LoadResult, totals: ScanTotals, check: Check): void {
+  const state = (): string =>
+    JSON.stringify([loaded.model, loaded.hf.getAllSheetsSerialized(), loaded.hf.getAllNamedExpressionsSerialized()]);
+  const before = state();
+  const report = runInstantScan(loaded.model, loaded.hf);
+  out(`  instant scan: ${scanCounts(report.counts)}`);
+  for (const loop of report.loops) {
+    out(`    loop ${loop.id}: ${loop.chainText}${loop.isPossibleLoop ? " (possible loop: IF/IFS/IFERROR/SWITCH)" : ""}`);
+  }
+  for (const trap of report.mergedTraps) out(`    merged trap ${trap.id}: table header row ${trap.headerRow}`);
+  for (const finding of report.lostLeadingZeros) out(`    lost leading zeros ${finding.id}: ${finding.reason}`);
+  totals.loops += report.counts.loops;
+  totals.mergedTraps += report.counts.mergedTraps;
+  totals.lostLeadingZeros += report.counts.lostLeadingZeros;
+  check("instant scan leaves the WorkbookModel and the HF_Instance unchanged", state() === before);
+}
+
 function printFailure(failure: FuzzFailureReport, rule: EarsRuleAst | undefined): void {
   out(`  failure ${failure.ruleId}: ${rule === undefined ? "(rule not in job)" : printRule(rule)}`);
   if (failure.errorMessage !== undefined) out(`    message: ${failure.errorMessage}`);
@@ -434,7 +467,14 @@ async function patchVerifyExport(
   }
 }
 
-async function auditFixture(spec: FixtureSpec, plan: FixturePlan, bytes: ArrayBuffer, loaded: LoadResult, check: Check): Promise<void> {
+async function auditFixture(
+  spec: FixtureSpec,
+  plan: FixturePlan,
+  bytes: ArrayBuffer,
+  loaded: LoadResult,
+  totals: ScanTotals,
+  check: Check,
+): Promise<void> {
   const { model, ledger, hf } = loaded;
   out(
     `  loaded: ${plural(model.sheets.length, "sheet")}, ${plural(model.nonEmptyCellCount, "non-empty cell")}, ` +
@@ -445,6 +485,7 @@ async function auditFixture(spec: FixtureSpec, plan: FixturePlan, bytes: ArrayBu
     checkIndirectLabel(loaded, plan.indirectCell, check);
     checkNoIndirect(loaded, "after loading", check);
   }
+  instantScan(loaded, totals, check);
 
   // Rules from the Stub_Translator (Requirement 16.2).
   const compiled = compileRules(translateRules(model.fileName, model, stubTranslator), model, ledger);
@@ -579,7 +620,7 @@ async function runFixture(spec: FixtureSpec, tally: Tally): Promise<void> {
       return;
     }
     loaded = result;
-    await auditFixture(spec, plan, bytes, loaded, check);
+    await auditFixture(spec, plan, bytes, loaded, tally.scan, check);
   } catch (error) {
     // Requirement 16.11: a thrown core call is a failed check. The stack goes to stderr, off the compared stdout.
     check("no core call throws", false, error instanceof Error ? error.message : String(error));
@@ -608,7 +649,7 @@ async function main(): Promise<void> {
 
   out(`DreadSheet CLI_Runner --mode stub`);
   out(`seed ${DEMO_SEED}, timeLimitMs ${DETERMINISTIC_TIME_LIMIT_MS}, clock ${FIXED_TIME}, ${FIXTURE_SPECS.length} fixtures`);
-  const tally: Tally = { passed: 0, failed: [] };
+  const tally: Tally = { passed: 0, failed: [], scan: { loops: 0, mergedTraps: 0, lostLeadingZeros: 0 } };
   for (const spec of FIXTURE_SPECS) {
     out();
     await runFixture(spec, tally);
@@ -616,6 +657,7 @@ async function main(): Promise<void> {
 
   out();
   out(`== summary`);
+  out(`instant scan: ${scanCounts(tally.scan)} across ${plural(FIXTURE_SPECS.length, "fixture")}`);
   out(`${tally.passed} checks passed, ${tally.failed.length} failed`);
   for (const line of tally.failed) out(`FAIL ${line}`);
   process.exitCode = tally.failed.length === 0 ? 0 : 1;

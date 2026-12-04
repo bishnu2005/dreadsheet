@@ -242,6 +242,25 @@ export function describeFinding(finding: PreflightFinding): readonly string[] {
 }
 
 /**
+ * Every function a formula calls, as canonical upper-case names with any
+ * `_xlfn.`/`_xlws.` prefix stripped, in first-occurrence order without
+ * duplicates. Same call-token rule as the scanner: a whole identifier
+ * followed by `(`, outside string literals and quoted sheet names.
+ */
+export function calledFunctions(formula: string): readonly string[] {
+  const masked = mask(formula, quotedSpans(formula));
+  const names: string[] = [];
+  for (const match of masked.matchAll(TOKEN)) {
+    let after = match.index + match[0].length;
+    while (after < masked.length && /\s/.test(masked[after])) after++;
+    if (masked[after] !== "(") continue;
+    const name = match[0].replace(FUTURE_FUNCTION_PREFIX, "").toUpperCase();
+    if (!names.includes(name)) names.push(name);
+  }
+  return names;
+}
+
+/**
  * Scans one formula (stored without a leading `=`). Returns `null` when the
  * formula has no Unsupported_Construct.
  */

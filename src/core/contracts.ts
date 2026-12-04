@@ -13,7 +13,7 @@
  * - Workbook bytes cross the worker boundary as ArrayBuffer (transferable).
  */
 
-export const CONTRACTS_VERSION = "1.1.0" as const;
+export const CONTRACTS_VERSION = "1.2.0" as const;
 
 // ---------------------------------------------------------------------------
 // Limits and fixed settings
@@ -348,6 +348,72 @@ export interface VerificationReceipt {
   readonly engines: EngineVersions;
   /** ISO-8601 timestamp. */
   readonly createdAt: string;
+}
+
+// ---------------------------------------------------------------------------
+// Instant scan: structural diagnostics on load, before any fuzzing.
+// Added in 1.2.0. Every 1.1.0 export keeps its shape.
+// ---------------------------------------------------------------------------
+
+/**
+ * A circular reference: one strongly connected component of the precedent
+ * graph, or a single cell whose formula reads itself.
+ */
+export interface CircularLoop {
+  /** Stable id from the first member in workbook order, e.g. "loop:Loan!C9". */
+  readonly id: string;
+  /** Every member, once each, in the order the chain first reaches it. */
+  readonly cells: readonly CellRef[];
+  /** Nearby row or column label of `cells[i]`; "" when none was found. */
+  readonly labels: readonly string[];
+  /**
+   * Closed chain in calculation order: in `A -> B`, B's formula reads A.
+   * E.g. "Interest (C9) -> Closing Balance (C12) -> Avg Balance (C10) -> Interest (C9)".
+   */
+  readonly chainText: string;
+  /** A member formula calls IF, IFS, IFERROR, or SWITCH, so the loop may be a guarded iteration. */
+  readonly isPossibleLoop: boolean;
+  /** Set when the analyst marks the loop as deliberate. The scanner always reports `false`. */
+  readonly intentional: boolean;
+}
+
+/** A merged range inside a data table, where sorting, filtering, and lookups break. */
+export interface MergedCellTrap {
+  /** Stable id, e.g. "merge:Sheet1!B3:C4". */
+  readonly id: string;
+  readonly sheet: string;
+  /** A1 range without `$`, e.g. "B3:C4". */
+  readonly range: string;
+  /** 1-based header row of the table the range sits in. */
+  readonly headerRow: number;
+  readonly tip: string;
+}
+
+/** An identifier column whose values show (or invite) stripped leading zeros. */
+export interface LostLeadingZerosFinding {
+  /** Stable id from the header cell, e.g. "zeros:Sheet1!B1". */
+  readonly id: string;
+  readonly sheet: string;
+  /** Column letters, e.g. "B". */
+  readonly column: string;
+  /** Header text, trimmed. */
+  readonly header: string;
+  /** Data cells holding the ID in a form that breaks text lookups. */
+  readonly affectedCells: readonly CellRef[];
+  readonly reason: string;
+}
+
+export interface InstantScanCounts {
+  readonly loops: number;
+  readonly mergedTraps: number;
+  readonly lostLeadingZeros: number;
+}
+
+export interface InstantScanReport {
+  readonly loops: readonly CircularLoop[];
+  readonly mergedTraps: readonly MergedCellTrap[];
+  readonly lostLeadingZeros: readonly LostLeadingZerosFinding[];
+  readonly counts: InstantScanCounts;
 }
 
 // ---------------------------------------------------------------------------
