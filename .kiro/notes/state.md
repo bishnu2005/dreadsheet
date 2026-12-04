@@ -4,30 +4,43 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-04, spec `01-engine-core` task 13 (final verification). Blocked on one check; not marked done.
+2026-12-04, spec `01-engine-core` task 13 (final verification). Done; all tasks in the spec are complete.
 
 ## Spec 01-engine-core progress
 
-- Task 13 run (final verification). NOT marked done in tasks.md: one check fails and its fix is outside
-  the task's allowed fix scope (`src/core/`, `tools/run-dreadsheet.ts`). Waiting on the user.
-  - FAILED: `npm run fixtures` exits 0 ("verified 4 fixtures"), but `git status fixtures/` then shows all
-    four golden workbooks modified. Cause: the extracted parts are byte-identical (`diff -r` of the
-    unzipped old and new packages is empty, `docProps/core.xml` included); only the zip entry dates
-    differ (committed 2026-12-03 08:35, regenerated 2026-12-04 07:47). `tools/generate-fixtures.ts`
-    fixes `workbook.created`/`modified`, but ExcelJS's `writeBuffer` lets JSZip date every entry with
-    `new Date()`. `src/core/xlsx-exporter.ts` already solves the same problem by re-dating entries to
-    1980-01-01T00:00:00Z. The committed fixtures were restored with `git restore fixtures/`; SHA-256 of
-    all four matches the pre-run values, so the tree is as before the run.
-  - Fix options for the user: (A) re-date zip entries in `tools/generate-fixtures.ts` the way the
-    exporter does, then regenerate and commit the four fixtures once (new SHA-256s; nothing outside this
-    file hard-codes the old ones, and stub `sourceSha256` lines change once, then stay stable);
-    (B) change the task 13 check to compare unzipped content instead of bytes.
-  - Passed, all exit 0: `npm run typecheck`, `npm run lint` (no output), `npm test` (338/338 in 12
-    files), `npm run test:props` (9/9 in 4 files), `npm run test:hooks` (34/34, includes
-    `check-core-boundary.mjs --scan`), `npm run stub` twice (56 checks passed, 0 failed, stderr empty;
-    0.84 s and 0.65 s; stdout byte-identical, SHA-256 `9f3327af...`, same as task 12).
+- Task 13 done (final verification). Scope: Req 1.5, 1.6, 16.10, 16.12, 16.13, 17.3, 17.15.
+  - First run failed one check: `npm run fixtures` exited 0, but `git status fixtures/` showed all four
+    golden workbooks modified. The unzipped parts were byte-identical (`docProps/core.xml` included);
+    only the zip entry dates differed, because ExcelJS's `writeBuffer` lets JSZip date every entry with
+    `new Date()`. The fix was outside the task's allowed fix scope, so the run stopped and the user chose
+    option A (normalize zip dates in the generator) over B (compare unzipped content).
+  - Fix (user-approved scope extension): `tools/generate-fixtures.ts` now re-zips the ExcelJS output with
+    every entry dated 1980-01-01T00:00:00Z (`FIXED_PACKAGE_DATE_MS`, `withFixedEntryDates`), the same
+    value and method as `src/core/xlsx-exporter.ts`. The round-trip check runs on the re-zipped bytes.
+    JSZip writes DOS dates from UTC fields, so the bytes do not depend on the local timezone. No new
+    dependency (`jszip` was already a devDependency). `src/core/` unchanged.
+  - Fixtures regenerated once and committed. Unzipped parts identical to the previous commit; only the
+    entry dates changed. Sizes unchanged. New SHA-256:
+    - `saas-runway.xlsx` `c18fc0a96ea49a61da7a0ea8178e0e73bb1221337282be1f9566ed63cf94d9da`
+      (was `614d9389...`)
+    - `unit-margin.xlsx` `d2a851f337b389d0156327ba42ba9bd6b0be14f0e055f7f22ee7ee2636487ed4`
+      (was `7d0149bb...`)
+    - `loan-irr.xlsx` `2c450a56be243fd280e69f15d401ba1c0bd53def66def83f7c2c5f1507c480e2`
+      (was `6e702d7d...`)
+    - `ugly-edge-cases.xlsx` `196174ea611642b319289ef7d377565306e520888256f02e5300e512023cebdd`
+      (was `4cc81ece...`)
+  - Verified, all exit 0:
+    - `npm run fixtures` after staging the regenerated files: `git diff --exit-code fixtures/` clean and
+      SHA-256 stable; also stable with `TZ=Pacific/Kiritimati`.
+    - `npm run typecheck`, `npm run lint` (no output), `npm test` (338/338 in 12 files),
+      `npm run test:props` (9/9 in 4 files), `npm run test:hooks` (34/34, includes
+      `check-core-boundary.mjs --scan`).
+    - `npm run stub` twice: 56 checks passed, 0 failed, stderr empty, 0.81 s and 0.64 s, stdout
+      byte-identical, SHA-256 `c7bb2ba13bf8fc2636d3eefbd7264664579801e5ba45d80ce3e6d1e595d00bdb`
+      (was `9f3327af...` before the regeneration). Versus the old output only the three `sourceSha256`
+      receipt lines changed; every `patchedSha256` is the same, since the exporter re-dates its output.
   - Lock state: `.kiro/notes/UNLOCK_PROPERTIES` absent; `.kiro/hooks/protect-properties.json` still has
-    both the `write` and `shell` entries. Nothing under `tests/properties/` or `src/core/` changed.
+    both the `write` and `shell` entries. Nothing under `tests/properties/` changed.
   - Unconfirmed assumptions (still open, isolated to one place each):
     - Open decision 1: `TOO_MANY_SHEETS` is checked before `TOO_MANY_CELLS` when both limits are
       exceeded (task 3.1, `src/core/workbook-adapter.ts`; unit test tagged
@@ -37,7 +50,9 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
       `[unconfirmed assumption: open decision 2]`). A real circular reference is labeled `Divergent`.
   - The 3.5/3.6 unit-test edits and `tasks.meta.json` stay uncommitted (not this task's changes); the
     338 count includes them.
-- Next: user picks fix A or B for the fixtures check, then rerun task 13 and mark it done.
+- Next: spec `01-engine-core` is complete. Open for the user: decisions 1 and 2 above, the HF/ExcelJS
+  gaps listed under task 11 (candidates for `KNOWN_LIMITATIONS.md`), and the structure.md
+  "Current Verified State" refresh (still says contracts 1.0.0).
 
 - Task 12 done (12.1): new `tools/run-dreadsheet.ts`, the only `fs` user (`node:fs/promises` `readFile`).
   No core changes, no new dependencies, `contracts.ts` unchanged (1.1.0), nothing under `tests/properties/`
@@ -65,7 +80,8 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
     check, exit 2 on a missing or wrong `--mode`. Thrown errors print the message on stdout, stack on stderr.
   - Verified, all exit 0: `npm run typecheck`, `npm run lint`, `npm test` (338/338, 12 files),
     `npm run test:props` (9/9, 4 files), `npm run stub` (56 checks passed). Two stub runs: same stdout
-    SHA-256 (`9f3327af...`), about 1 s each. `check-core-boundary.mjs --scan` exit 0; no `fs` import in `src/core/`.
+    SHA-256 (`9f3327af...`; superseded by `c7bb2ba1...` in task 13 after the fixture regeneration), about
+    1 s each. `check-core-boundary.mjs --scan` exit 0; no `fs` import in `src/core/`.
   - Failure paths exercised in a scratch cwd under `/tmp` (deleted): wrong workbook under a fixture name
     (ledger + compile FAILs), non-zip bytes (`PARSE_FAILED` FAIL), no `fixtures/` (ENOENT FAILs), and a
     faked `performance.now` (+6 s per call) that interrupts every rule (FAIL naming fixture and rule id).

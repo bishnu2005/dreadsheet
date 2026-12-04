@@ -7,10 +7,25 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import * as ExcelJS from "exceljs";
+import JSZip from "jszip";
 import { FIXTURE_SPECS, type FixtureCellSpec, type FixtureResult, type FixtureSpec } from "./fixtures-spec";
 
 const FIXTURES_DIR = path.resolve(process.cwd(), "fixtures");
 const FIXED_DATE = new Date("2026-10-31T00:00:00.000Z");
+/**
+ * Date written on every zip entry, the same value `src/core/xlsx-exporter.ts`
+ * uses. ExcelJS lets JSZip date entries with the current time, so without this
+ * every regeneration changes the bytes. JSZip writes the date from its UTC
+ * fields, so the bytes do not depend on the local timezone either.
+ */
+const FIXED_PACKAGE_DATE_MS = Date.UTC(1980, 0, 1);
+
+/** Rewrites the package with every zip entry dated FIXED_PACKAGE_DATE_MS; compressed data is reused. */
+async function withFixedEntryDates(written: Uint8Array): Promise<Uint8Array> {
+  const zip = await JSZip.loadAsync(written);
+  for (const entry of Object.values(zip.files)) entry.date = new Date(FIXED_PACKAGE_DATE_MS);
+  return zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
+}
 
 function buildWorkbook(spec: FixtureSpec): ExcelJS.Workbook {
   const workbook = new ExcelJS.Workbook();
@@ -97,7 +112,8 @@ async function main(): Promise<void> {
 
   for (const spec of FIXTURE_SPECS) {
     const workbook = buildWorkbook(spec);
-    const bytes = Buffer.from(await workbook.xlsx.writeBuffer());
+    const written = new Uint8Array(await workbook.xlsx.writeBuffer());
+    const bytes = Buffer.from(await withFixedEntryDates(written));
     const outPath = path.join(FIXTURES_DIR, spec.fileName);
     await writeFile(outPath, bytes);
     problems.push(...(await verifyRoundTrip(spec, bytes)));

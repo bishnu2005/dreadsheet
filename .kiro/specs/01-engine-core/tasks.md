@@ -215,7 +215,7 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - Print the fixture and failed check and exit non-zero on any failed check or thrown core call; exit `0` when all pass. Keep stdout free of timings, paths, or other run-varying text so repeat runs are byte-identical
     - _Requirements: 16.1, 16.2, 16.3, 16.4, 16.5, 16.6, 16.7, 16.8, 16.9, 16.10, 16.11, 16.12, 16.14, 16.15, 16.16_
 
-- [ ] 13. Final verification: run the full chain across all 4 fixtures with seed 4242
+- [x] 13. Final verification: run the full chain across all 4 fixtures with seed 4242
   - Run `npm run fixtures`, then confirm `git status fixtures/` shows no changes to the four golden workbooks
   - Run `npm run typecheck`, `npm run lint`, `npm run test`, `npm run test:props`, `npm run test:hooks`; all exit `0`
   - Run `npm run stub` twice (seed `4242`, Deterministic_Time_Limit), capture stdout both times, confirm both exit `0`, the outputs are byte-identical, and each run finishes within 60 seconds
