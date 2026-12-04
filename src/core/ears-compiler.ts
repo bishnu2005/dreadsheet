@@ -655,8 +655,12 @@ export function buildArbitrary(domain: FuzzDomain): fc.Arbitrary<number> | Domai
     case "rate": {
       const error = checkRange("min", domain.min, "max", domain.max, false);
       if (error !== undefined) return error;
-      const interior = fc.double({ min: domain.min, max: domain.max, noNaN: true, noDefaultInfinity: true });
-      return withBoundaries(interior, domain.min, domain.max).map(positiveZero);
+      // fc.double orders -0 below 0 and throws for { min: 0, max: -0 }, a domain that is valid
+      // because 0 <= -0. Every generated -0 becomes 0 anyway, so +0 bounds allow the same values.
+      const min = positiveZero(domain.min);
+      const max = positiveZero(domain.max);
+      const interior = fc.double({ min, max, noNaN: true, noDefaultInfinity: true });
+      return withBoundaries(interior, min, max).map(positiveZero);
     }
     default:
       return invalid("kind", `Domain field "kind" must be cents, integer, double, or rate, got ${describeValue(kind)}.`);

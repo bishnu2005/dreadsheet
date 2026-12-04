@@ -193,7 +193,7 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
   - Ensure all tests pass, ask the user if questions arise.
   - _Requirements: 1.1, 1.5, 1.6_
 
-- [ ] 11. Property_Setup_Step: write the mandatory P0 property suite P1-P9
+- [x] 11. Property_Setup_Step: write the mandatory P0 property suite P1-P9
   - This is the only task allowed to write under `tests/properties/`. It is mandatory (P0) and must not be skipped. Do not edit `.kiro/hooks/protect-properties.json` or `scripts/hooks/protect-properties.mjs`
   - (a) Unlock: create `.kiro/notes/UNLOCK_PROPERTIES`, then append to `.kiro/notes/state.md` the creation time and purpose ("Property_Setup_Step for 01-engine-core: writing P1-P9"). Do both before writing any file under `tests/properties/`
   - (b) Write the suite. Every property uses fast-check via `@fast-check/vitest` (no hand-rolled generators), seed `4242`, at least 100 runs, `timeLimitMs: DETERMINISTIC_TIME_LIMIT_MS` (10000) in every `FuzzJobConfig`, and fails if any Fuzz_Engine or Patch_Verifier call returns `interrupted: true`. Each property is preceded by a comment naming the EARS requirement it checks and tagged `Feature: 01-engine-core, Property {n}: {text}`

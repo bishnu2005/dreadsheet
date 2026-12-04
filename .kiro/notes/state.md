@@ -4,9 +4,59 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-04, spec `01-engine-core` task 10 (checkpoint: tests and core boundary).
+2026-12-04, spec `01-engine-core` task 11 (Property_Setup_Step: P1-P9 written and locked).
 
 ## Spec 01-engine-core progress
+
+- Task 11 (Property_Setup_Step) Unlock_File log (Req 17.16, 17.17):
+  - Created `.kiro/notes/UNLOCK_PROPERTIES` at 2026-12-04T06:00:02Z. Purpose: "Property_Setup_Step
+    for 01-engine-core: writing P1-P9". Nothing under `tests/properties/` was written before this.
+  - Deleted `.kiro/notes/UNLOCK_PROPERTIES` at 2026-12-04T06:04:58Z (Req 17.18, 17.19), right after the
+    last of the 6 files under `tests/properties/` was written. The lock is back on.
+- Task 11 done. Scope: Req 17.1-17.21 (P1-P9). No new dependencies, `contracts.ts` unchanged (1.1.0),
+  `.kiro/hooks/protect-properties.json` and `scripts/hooks/protect-properties.mjs` untouched (both
+  `write` and `shell` matchers still present).
+  - Files (all under the lock now):
+    - `workbook.prop.test.ts`: P1 ExcelJS round-trip (200 runs), P3 Trust Ledger classification (300),
+      P8 non-mutation across fuzz jobs and patch verifications (200).
+    - `engine.prop.test.ts`: P2 differential check (1000 runs); `reference-evaluator.ts` is the
+      Reference_Evaluator (exact BigInt rationals, Excel semantics, no floating point).
+    - `fuzz.prop.test.ts`: P4 seed determinism, P5 replay, P6 shrink sanity (100 runs each), P7 domain
+      soundness (1000).
+    - `ears.prop.test.ts`: P9 print/parse round-trip and idempotence (100 runs x 20 rules, one per
+      EarsPattern x Rule_Kind pair, every run).
+    - `support.ts` (not in the task's file list): shared seed/params, a Scalar_Equality written from the
+      glossary (the properties do not reuse `src/core/scalar.ts`), fixture loading, the fixture-job
+      generator for P4/P5/P6/P8, and `runJob` / `verifyOrFail`, which fail the property on interruption
+      (Req 17.14). Every `FuzzJobConfig` uses `DETERMINISTIC_TIME_LIMIT_MS` (Req 17.13).
+  - Process: the suite was drafted and run in a scratch folder `tests/props-draft/` before the unlock,
+    so the files under `tests/properties/` were written once, verbatim (`cmp` confirmed), then locked.
+    The scratch folder and `/tmp` probes are deleted.
+  - Bug found and fixed in core (P7): `buildArbitrary({ kind: "double" | "rate", min: 0, max: -0 })` threw
+    "fc.double constraints.min must be smaller or equal to constraints.max" (fast-check orders -0 below 0;
+    the domain is valid because 0 <= -0). Fix in `src/core/ears-compiler.ts`: bounds pass through
+    `positiveZero` before `fc.double` and `withBoundaries`. P7 failed before the fix and passes after.
+  - Generator scope decisions (documented in the property files; the user may want to review):
+    - P2 skips (`fc.pre`) expressions where `ROUND` gets a computed value lying exactly on a decimal tie,
+      and literals have at most 2 decimals. Reason: HyperFormula 3.5 rounds as
+      `Math.round(x * 10^n) / 10^n` on the binary double. Confirmed: `ROUND(398/80,2)` = 4.97,
+      `ROUND(4.975,2)` = 4.97, `ROUND(1.005,2)` = 1 (Excel: 4.98, 4.98, 1.01). Ties on 2-decimal literals
+      were all correct over a 2.5M-case grid, so those stay in. 60,000 stress samples had 0 mismatches
+      outside the skip.
+    - P1 leaves out empty-string cached formula results: ExcelJS 4.4 writes `<v></v>` (as Excel does) but
+      its reader drops it, so such cells load with `cached: undefined` and get `No oracle`.
+    - P3 engine strings contain no `"`: HyperFormula 3.5 cannot parse doubled quotes (`"x""y"` gives
+      ERROR, mapped to `#CALC!`; Excel gives `x"y`).
+  - Findings for the user (not fixed, outside core or outside this task):
+    - The three HF/ExcelJS gaps above. Candidates for `KNOWN_LIMITATIONS.md`.
+    - ExcelJS 4.4 writer does not escape literal `_xHHHH_` text (`"_x0041_"` reads back as `"A"`), so
+      such strings change on patch export.
+  - Verified, all exit 0: `npm run test:props` (9/9 in 4 files, ~4.4 s), `npm run typecheck`, `npm test`
+    (338/338 in 12 files: 329 unit + 9 properties), `npm run lint`, `npm run test:hooks` (34/34),
+    `check-core-boundary.mjs --scan`. Unlock_File absent.
+  - Commit: tagged `[01-engine-core 11]`. The user's prompt said `[01-engine-core 1]`; the task ID was
+    used per tech.md, as for tasks 5-10. The 3.5/3.6 test edits and `tasks.meta.json` stay uncommitted.
+- Next: task 12 (CLI_Runner `tools/run-dreadsheet.ts`).
 
 - Task 10 done (checkpoint). No code changed; only this file and the tasks.md checkbox.
   - Scope: Req 1.1 (zero Forbidden_Imports), 1.5 (strict typecheck), 1.6 (zero ESLint errors).
