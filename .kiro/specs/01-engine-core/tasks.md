@@ -187,7 +187,7 @@ Implementation language is TypeScript (strict), as used throughout design.md. Ru
     - `PATCH_NOT_VERIFIED`; reload with `loadWorkbook` shows patched `formula === afterFormula` with Scalar_Equal `cached`, and non-patched cells, named ranges, and sheet names unchanged; shared-group cell patched
     - _Requirements: 15.2, 15.4, 15.6, 15.7_
 
-- [ ] 10. Checkpoint - Ensure all tests pass and the core boundary holds
+- [x] 10. Checkpoint - Ensure all tests pass and the core boundary holds
   - Run `npm run typecheck`, `npm run lint`, `npm run test`, `npm run test:hooks`
   - Confirm zero Forbidden_Imports under `src/core/` (the `check-core-boundary` hook script covers this)
   - Ensure all tests pass, ask the user if questions arise.

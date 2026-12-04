@@ -4,9 +4,29 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-04, spec `01-engine-core` task 9 (xlsx exporter).
+2026-12-04, spec `01-engine-core` task 10 (checkpoint: tests and core boundary).
 
 ## Spec 01-engine-core progress
+
+- Task 10 done (checkpoint). No code changed; only this file and the tasks.md checkbox.
+  - Scope: Req 1.1 (zero Forbidden_Imports), 1.5 (strict typecheck), 1.6 (zero ESLint errors).
+    The task names no correctness property. P1-P9 cannot run yet: `tests/properties/` holds only
+    `.gitkeep` until task 11.
+  - Verified, all exit 0: `npm run typecheck`, `npm run lint` (no output), `npm test` (329/329 in
+    8 files), `npm run test:hooks` (34/34), `check-core-boundary.mjs --scan`.
+  - Independent grep of `src/core/*.ts`: the only external imports are `exceljs`, `fast-check`,
+    `hyperformula`, `jszip`; no `react`/`next`/`fs` specifier, no `window`/`document`/`File`, no
+    `Math.random`/`Date.now`. ESLint `no-restricted-imports`/`no-restricted-globals` cover
+    `src/core/**`. `CONTRACTS_VERSION` still `"1.1.0"`; no diff to `contracts.ts` or
+    `tests/properties/` since task 1.
+  - The 329 count includes the uncommitted 3.5/3.6 edits in `tests/unit/workbook-adapter.test.ts`
+    and `tests/unit/preflight-ledger.test.ts`. They and `tasks.meta.json` stay uncommitted.
+  - Still open for the user: open decisions 1 (sheets before cells) and 2 (`#CALC!` mapping);
+    HF subnormal-NaN, `OFFSET_RATE` lexer, and tiny-rate `PMT` findings; `jszip` in
+    `devDependencies` while imported by core; combined patches never re-verified (task 9 entry).
+  - Commit: tagged `[01-engine-core 10]`. The user's prompt said `[01-engine-core 1]`; the task ID
+    was used per tech.md, as for tasks 5-9.
+- Next: task 11 (Property_Setup_Step: unlock, write P1-P9, relock, `npm run test:props`).
 
 - Task 9 done (9.1-9.2): new `src/core/xlsx-exporter.ts` and `tests/unit/xlsx-exporter.test.ts`
   (28 tests). No new dependencies, `contracts.ts` unchanged (still 1.1.0), no other `src/core/`
