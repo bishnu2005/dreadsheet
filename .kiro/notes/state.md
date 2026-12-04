@@ -4,9 +4,40 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-04, spec `01-engine-core` task 12 (CLI_Runner `tools/run-dreadsheet.ts`).
+2026-12-04, spec `01-engine-core` task 13 (final verification). Blocked on one check; not marked done.
 
 ## Spec 01-engine-core progress
+
+- Task 13 run (final verification). NOT marked done in tasks.md: one check fails and its fix is outside
+  the task's allowed fix scope (`src/core/`, `tools/run-dreadsheet.ts`). Waiting on the user.
+  - FAILED: `npm run fixtures` exits 0 ("verified 4 fixtures"), but `git status fixtures/` then shows all
+    four golden workbooks modified. Cause: the extracted parts are byte-identical (`diff -r` of the
+    unzipped old and new packages is empty, `docProps/core.xml` included); only the zip entry dates
+    differ (committed 2026-12-03 08:35, regenerated 2026-12-04 07:47). `tools/generate-fixtures.ts`
+    fixes `workbook.created`/`modified`, but ExcelJS's `writeBuffer` lets JSZip date every entry with
+    `new Date()`. `src/core/xlsx-exporter.ts` already solves the same problem by re-dating entries to
+    1980-01-01T00:00:00Z. The committed fixtures were restored with `git restore fixtures/`; SHA-256 of
+    all four matches the pre-run values, so the tree is as before the run.
+  - Fix options for the user: (A) re-date zip entries in `tools/generate-fixtures.ts` the way the
+    exporter does, then regenerate and commit the four fixtures once (new SHA-256s; nothing outside this
+    file hard-codes the old ones, and stub `sourceSha256` lines change once, then stay stable);
+    (B) change the task 13 check to compare unzipped content instead of bytes.
+  - Passed, all exit 0: `npm run typecheck`, `npm run lint` (no output), `npm test` (338/338 in 12
+    files), `npm run test:props` (9/9 in 4 files), `npm run test:hooks` (34/34, includes
+    `check-core-boundary.mjs --scan`), `npm run stub` twice (56 checks passed, 0 failed, stderr empty;
+    0.84 s and 0.65 s; stdout byte-identical, SHA-256 `9f3327af...`, same as task 12).
+  - Lock state: `.kiro/notes/UNLOCK_PROPERTIES` absent; `.kiro/hooks/protect-properties.json` still has
+    both the `write` and `shell` entries. Nothing under `tests/properties/` or `src/core/` changed.
+  - Unconfirmed assumptions (still open, isolated to one place each):
+    - Open decision 1: `TOO_MANY_SHEETS` is checked before `TOO_MANY_CELLS` when both limits are
+      exceeded (task 3.1, `src/core/workbook-adapter.ts`; unit test tagged
+      `[unconfirmed assumption: sheets before cells]`).
+    - Open decision 2: HyperFormula `CYCLE`/`ERROR`/`LIC` map to `#CALC!` (task 2.3, the
+      `toCellError` table in `src/core/hf-parity.ts`; unit tests tagged
+      `[unconfirmed assumption: open decision 2]`). A real circular reference is labeled `Divergent`.
+  - The 3.5/3.6 unit-test edits and `tasks.meta.json` stay uncommitted (not this task's changes); the
+    338 count includes them.
+- Next: user picks fix A or B for the fixtures check, then rerun task 13 and mark it done.
 
 - Task 12 done (12.1): new `tools/run-dreadsheet.ts`, the only `fs` user (`node:fs/promises` `readFile`).
   No core changes, no new dependencies, `contracts.ts` unchanged (1.1.0), nothing under `tests/properties/`
