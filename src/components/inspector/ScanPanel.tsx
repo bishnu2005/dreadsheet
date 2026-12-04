@@ -12,7 +12,7 @@ interface Props {
   readonly intentional: ReadonlySet<string>;
   readonly onFocus: (focus: Focus & { kind: "scan" }) => void;
   readonly onToggleIntentional: (id: string) => void;
-  /** Load warnings only move the selection; they are not failures, so they get no red. */
+  /** Jumps the grid to a load warning's cell and marks it in red ink, as every scan item does. */
   readonly onSelectCell: (key: CellKey) => void;
 }
 

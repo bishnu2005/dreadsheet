@@ -15,7 +15,7 @@ Each item is out of scope on purpose. Do not build these without a new spec.
 | External workbook links | Referenced files are not available client-side. |
 | `.xls` (BIFF), `.ods`, `.numbers` | ExcelJS reads `.xlsx` only. |
 | 1904 date system | Fixed 1900 system for parity config; 1904 workbooks get a `DATE_1904` warning. |
-| Workbooks above 5 MB / 20 sheets / 10,000 non-empty cells | Worker must stay responsive on a laptop. |
+| Workbooks above 15 MB / 50 sheets / 100,000 non-empty cells | Worker must stay responsive on a laptop. |
 | Dynamic-array spill parity (`#SPILL!` geometry) | HyperFormula array arithmetic differs from Excel spill rules in edge cases. |
 | Multi-workbook sessions, saved projects | No persistence layer in v1. |
 | Localized function names and `;` separators | v1 assumes English function names and comma separators. |

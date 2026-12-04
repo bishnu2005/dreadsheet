@@ -33,8 +33,21 @@ are listed in `v2_deferred.md`; this file covers behavior a user might hit.
   not preserved on patch export beyond what ExcelJS round-trips.
 - Cells that ExcelJS fails to read are recorded with `readError` and skipped.
 
+## Patch guards
+
+- `IRR(<range>)` gets a sign-change guard plus `IFERROR` on the IRR call
+  alone: Newton-Raphson can fail to converge even when the cash flows change
+  sign, and no formula predicts that. A non-converging IRR then shows the
+  fallback (0) instead of `#NUM!`. Errors inside the cash-flow range still
+  show, since `MIN`/`MAX` return them first.
+
 ## Patch export
 
+- One file holds every verified patch. Before handing it over, the worker
+  loads the written bytes again and fuzzes every audited rule with the audit's
+  seed and runs. `<name>.verified.xlsx` means every broken rule passes there;
+  `<name>.partially-patched.xlsx` means at least one still breaks or has no
+  verified patch. Rules added after the audit are not part of that check.
 - ExcelJS rewrites the whole package. Styles, defined names, and formulas
   survive; some Excel-specific parts (slicers, custom XML, some chart
   formatting) may be dropped.
@@ -47,6 +60,14 @@ are listed in `v2_deferred.md`; this file covers behavior a user might hit.
   no counterexample was found inside those bounds in the run budget.
 - Runs are interrupted at the time limit; an interrupted run that found
   nothing is reported as interrupted, not as passed.
+- The rules on one cell fuzz at most 24 inputs together. A formula over a large
+  data range (`SUM(D2:D701)`) reaches hundreds of inputs; the 24 kept are the
+  ones a rule names, then the nearest, then cells a formula names directly.
+  A break that needs many rows to change at once (a column total reaching 0)
+  can be missed.
+- Each run recalculates every range the changed inputs sit in. A rule over a
+  4,000-row total on a 40,000-cell workbook needs about 2.5 s for 10,000 runs
+  and can hit the time limit (shown as "Timed out").
 
 ## Environment
 

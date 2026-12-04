@@ -4,10 +4,102 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-04, neo-brutalist UI redesign. Committed as
-`[ui-redesign] add excel-grid landing page, hover tooltips, and cell-cascade workspace`. No spec folder; the
-user's prompt is the spec. Only `src/app/` and `src/components/` changed: `src/core/`, `src/worker/`, and
-`tests/properties/` have 0 diff lines. No new dependencies (animations are CSS keyframes + React state).
+2026-12-04, scale limits, windowed grid, IRR range patches. Committed as
+`[fix-scale-patch] raise limits to 100k cells, virtualize grid, and verify IRR range patches`. No spec
+folder; the user's prompt is the spec. No new dependencies. `tests/properties/` has 0 diff lines and
+`.kiro/notes/UNLOCK_PROPERTIES` was never created (see "Property lock" below).
+
+## Scale limits, windowed grid, IRR patches ([fix-scale-patch])
+
+- Limits: `contracts.ts` 1.2.0 -> 1.3.0 (additive). New `MAX_FILE_BYTES` (15 MB), `MAX_SHEETS` (50),
+  `MAX_CELLS` (100,000) are the only source; `UPLOAD_LIMITS` now derives from them (kept, old name).
+  New `src/core/workbook-census.ts` counts worksheets (ExcelJS's own discovery: workbook.xml sheet ->
+  rel target -> `xl/worksheets/sheetN.xml`, chart sheets skipped) and non-empty cells (`<f>`, `<is>`,
+  non-empty `<v>`, merge slaves excluded) from the zip, so `TOO_MANY_SHEETS`/`TOO_MANY_CELLS` return
+  before ExcelJS parses anything (spy test). The ExcelJS-based checks stay as the authoritative second
+  pass. A census that cannot open the zip falls through so ExcelJS reports `PARSE_FAILED` (message test
+  unchanged). Census counts equal `nonEmptyCellCount` on all 4 fixtures (test). Messages now name both
+  numbers, e.g. "big.xlsx is 15,728,641 bytes (15.0 MB); the limit is 15,728,640 bytes (15 MB)."
+- Found and fixed the real scale blocker: HyperFormula 3.5 `hf.batch()` is O(n^2) in the number of writes
+  (`UndoRedo.clearRedoStack` re-scans the batch undo entry on every write; CPU profile). 98,606 cells:
+  `buildParityInstance` 20.7 s -> 0.16 s by writing inside `suspendEvaluation()` instead (same engine
+  state with `undoLimit: 0`). Fuzz writes still use `hf.batch()` (few cells per batch).
+- Other O(n^2) paths removed: new `src/core/workbook-grid.ts` range index (rows touched + cells returned)
+  in trust-ledger, fuzz-engine `WorkbookIndex`, instant-scan, worker graph; trust-ledger skips the
+  Unsupported walk when nothing is flagged (4.7 s -> 31 ms); worker reader counts use row events instead of
+  range expansion; per-sheet labels in one pass; rule inference walks closures only for cells with a
+  proposal. Recursive walks (trust ledger, fuzz `inputChain`) now use `src/core/workbook-walk.ts`
+  `foldDepthFirst` (explicit stack; property test vs. the recursion; 200,000-node chain).
+- Smart input scoping (worker): inputs stay "numbers some formula reads"; new `MAX_INPUTS_PER_SUBJECT = 24`
+  per subject, ranked: named by a rule, fewer precedent steps, named directly by a formula (not only via a
+  range), defined name, workbook order. `FUZZ_DONE.scopes` reports reached vs fuzzed per subject.
+- Scoped workbooks (new `src/worker/scope.ts`): each subject's rules run on a copy holding only the
+  subject's transitive precedents (same contents, all sheets and names kept), unless the scope is >= 90%
+  of the workbook or the workbook has array formulas / expression names (`canScope`). Test: deep-equal
+  `FuzzJobSummary` (counterexamples, shrink traces) on scope vs full for every inferred rule of 5
+  workbooks. Verification uses the scope only for patches the session synthesized (their guards read
+  only cells the original formula reads); any other patch verifies on the full workbook.
+- Measured (Node, seed 4242, 10,000 runs/rule): 15,322-cell all-passing table 12.7 s -> 0.8 s;
+  in-memory 12,500-cell workbook 1.4-1.8 s; 98,606-cell load 25.8 s -> 0.47 s. Chrome worker: 40,010
+  cells 3.0 s, where the 4,000-row total rule hits the 2.5 s per-rule limit ("Timed out", honest; noted
+  in KNOWN_LIMITATIONS.md).
+- Grid (`LedgerGrid.tsx`): windowed rows and columns (40 rows / 6 columns overscan, steps of 8), spacer
+  rows/cols, merges clipped to the window, measured row height, per-sheet scroll positions (recorded on
+  scroll; a long sheet's offset no longer leaks into a short one). Removed the 1,000-row cap (now up to
+  600,000 drawn rows). `jumpTo(key)` in `DreadSheetApp`: sheet, selection, red target, one-shot scroll
+  request (smooth, `auto` under reduced motion). Items in all 4 panels jump: scan findings and load
+  warnings, rule sentences, trigger inputs and root-cause cells, patch candidates and the subject title.
+  Target style `.ds-target`: 2px `#B0141E` outline, red ink on red wash. A grid click on another cell
+  clears it. Rule builder menus list at most 2,000 outputs/inputs ("Use <cell>" picks any other).
+- IRR template (`patch-verifier.ts`): `#NUM!` from `IRR(<range or name>[, number guess])` ->
+  `IF(AND(MIN(v)<0,MAX(v)>0),<expr with IFERROR(IRR(...),fb)>,fb)`, so loan-irr gets exactly the user's
+  `IF(AND(MIN(B2:B7)<0,MAX(B2:B7)>0),IFERROR(IRR(B2:B7),0),0)`. Only when the guarded call is not an error
+  under the counterexample and returns the loaded value. A cell guess gets no template. This is the one
+  IFERROR (spec Req 13.9 bans blanket wrappers): it wraps the IRR call only, after the explicit
+  sign-change guard, for Newton-Raphson non-convergence, which no formula predicts (`[1,-1,1]` test).
+  Other argument-guard misses now give exactly "No automatic guard available: no boundary condition
+  cleared the counterexample while preserving loaded outputs." (`NO_AUTOMATIC_GUARD`; this reason does
+  not name the rule, the UI shows rule ids next to it).
+- Verifier: Fix fresh runs = `max(VERIFY_NUM_RUNS, config.numRuns)` (10,000 from the UI), so a re-audit
+  with the same seed cannot find a break the proof missed. Preservation adds the workbook as loaded
+  (after the 200 seeded assignments, only when every rule passes as loaded) and compares only the patched
+  cell and its dependents. `synthesizePatch(..., { hf })` reuses the session instance (inputs restored;
+  test), no rebuild per candidate.
+- Export (worker): one file with every verified patch. The worker re-loads the written bytes and fuzzes
+  every audited rule with the audit's seed/runs/inputs (scoped per rule), then compares every formula
+  cell's loaded value. `<name>.verified.xlsx` only when every failing rule passes there; otherwise
+  `<name>.partially-patched.xlsx`. Refused when a rule that held now breaks, or a loaded value changed
+  although every rule held as loaded. A new audit clears earlier receipts. Protocol: `FUZZ_DONE.scopes`,
+  `PATCH_VERIFIED.preservationRuns`, `XLSX_EXPORTED.fullyPatched/coverage/elapsedMs`.
+- Patch & Export panel: "Patched X of Y failures", lime "All verified" or amber hatched "Partially
+  patched" badge with the unpatched rule ids and the file name it will get, candidate list with status,
+  one export button ("Download verified .xlsx" / "Download partially patched .xlsx"), and the re-audit
+  report after download (rules fuzzed, seed, runs, preserved cells, patched SHA-256).
+- Property lock: the prompt asked to unlock `tests/properties/`, point "the TOO_MANY_CELLS property test"
+  at `MAX_CELLS`, and relock. No such property exists (grep of `tests/properties/` and of its git history:
+  no TOO_MANY_CELLS, no 10000 limit). The TOO_MANY_CELLS tests are unit tests in
+  `tests/unit/workbook-adapter.test.ts`; they used `UPLOAD_LIMITS` and now use `MAX_*` (one stale
+  "9,999 numbers" comment fixed). With nothing to edit, the Unlock_File was not created.
+- Docs: `spreadsheet-engines.md` upload-limit section (new numbers, census, suspendEvaluation note),
+  `v2_deferred.md` limit row, `KNOWN_LIMITATIONS.md` (input cap, per-rule time on huge totals, IRR guard,
+  export re-audit). `.kiro/specs/01-engine-core/` still states the old limits (historical spec, untouched).
+- Verified (all exit 0): `npm run typecheck`, `npm run lint`, `npm test` (430/430 in 17 files),
+  `npm run test:props` (12/12, untouched), `npm run test:hooks` (34/34), `npm run build`. `npm run stub`
+  twice: 60 checks, stdout SHA-256 `b71a5544...` byte-identical to the instant-scan entry, so the core
+  rewrites changed no deterministic output. Temporary `npx tsx` proof (deleted): loan-irr Load -> Scan ->
+  Fuzz -> both patches verified (10,000 fresh runs, seed 4242) -> export `loan-irr.verified.xlsx` ->
+  re-load in a fresh session -> re-fuzz seed 4242: I1/I2/I3 passed, 0 failing; 4/4 loaded formula values
+  identical; every exported formula `Verified`. 12,500-cell in-memory workbook: load 69 ms, scan 13 ms,
+  audit 1.37 s, 0 interrupted, input cap applied (24 of 4,992).
+- Browser check: built export on a self-exiting static server under `/tmp`, headless Chrome over CDP,
+  both motion settings, scratch deleted. 19/19: coverage 0/1/2 of 2, amber badge and
+  `loan-irr.partially-patched.xlsx`, then `loan-irr.verified.xlsx` with the re-audit report; red-ink
+  targets (`rgb(176, 20, 30)` outline) from Patch, Rules, Scan, and Trigger items, scrolled into view;
+  40,010-cell sheet mounts 72-120 of 4,005 rows; per-sheet scroll restore; 0 console errors/warnings
+  (page and worker); 0 off-origin requests.
+- Next / open for the user: the Excel `Financial Sample.xlsx` itself was not on this machine (tested with
+  generated look-alikes up to 98,606 cells); IFERROR in the IRR template vs Req 13.9; rules over very large
+  totals can time out at 2.5 s; `design-system.md` still describes the pre-redesign palette.
 
 ## UI redesign ([ui-redesign])
 

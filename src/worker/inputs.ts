@@ -63,52 +63,61 @@ function isLabelCell(cell: WorkbookCell): boolean {
   return cell.formula === undefined && typeof cell.cached === "string" && cell.cached.trim() !== "";
 }
 
-interface LabelIndex {
-  readonly byRow: ReadonlyMap<number, readonly WorkbookCell[]>;
-  readonly byCol: ReadonlyMap<number, readonly WorkbookCell[]>;
-}
-
-function labelIndex(cells: readonly WorkbookCell[]): LabelIndex {
-  const byRow = new Map<number, WorkbookCell[]>();
-  const byCol = new Map<number, WorkbookCell[]>();
-  const add = (map: Map<number, WorkbookCell[]>, at: number, cell: WorkbookCell): void => {
-    const list = map.get(at);
-    if (list === undefined) map.set(at, [cell]);
-    else list.push(cell);
-  };
-  for (const cell of cells) {
-    if (!isLabelCell(cell)) continue;
-    add(byRow, cell.ref.row, cell);
-    add(byCol, cell.ref.col, cell);
-  }
-  return { byRow, byCol };
-}
-
 function text(cell: WorkbookCell | undefined): string {
   return typeof cell?.cached === "string" ? cell.cached.trim() : "";
 }
 
+function byPosition(a: WorkbookCell, b: WorkbookCell): number {
+  return a.ref.row - b.ref.row || a.ref.col - b.ref.col;
+}
+
 /**
- * Display label: the nearest text to the left in the same row, and the
- * column header when the cell sits in an unbroken run of numbers under a
- * text cell, joined as "row · column". "" when neither exists.
+ * Display labels for every cell of one sheet, in one pass per row and per
+ * column: the nearest text to the left in the same row, and the column
+ * header when the cell sits in an unbroken run of numbers directly under a
+ * text cell, joined as "row · column". Cells with neither get no entry.
  */
-function nearbyLabel(cell: WorkbookCell, index: LabelIndex, numbers: ReadonlySet<string>): string {
-  let left: WorkbookCell | undefined;
-  for (const candidate of index.byRow.get(cell.ref.row) ?? []) {
-    if (candidate.ref.col < cell.ref.col && (left === undefined || candidate.ref.col > left.ref.col)) left = candidate;
+function sheetLabels(cells: readonly WorkbookCell[]): Map<WorkbookCell, string> {
+  const left = new Map<WorkbookCell, string>();
+  const header = new Map<WorkbookCell, string>();
+  const rows = new Map<number, WorkbookCell[]>();
+  const cols = new Map<number, WorkbookCell[]>();
+  for (const cell of cells) {
+    const row = rows.get(cell.ref.row);
+    if (row === undefined) rows.set(cell.ref.row, [cell]);
+    else row.push(cell);
+    const col = cols.get(cell.ref.col);
+    if (col === undefined) cols.set(cell.ref.col, [cell]);
+    else col.push(cell);
   }
-  let above: WorkbookCell | undefined;
-  for (const candidate of index.byCol.get(cell.ref.col) ?? []) {
-    if (candidate.ref.row < cell.ref.row && (above === undefined || candidate.ref.row > above.ref.row)) above = candidate;
+  for (const row of rows.values()) {
+    let label = "";
+    for (const cell of row.sort(byPosition)) {
+      if (label !== "") left.set(cell, label);
+      if (isLabelCell(cell)) label = text(cell);
+    }
   }
-  let header = "";
-  if (above !== undefined) {
-    let unbroken = true;
-    for (let row = above.ref.row + 1; row < cell.ref.row && unbroken; row++) unbroken = numbers.has(`${row}:${cell.ref.col}`);
-    if (unbroken) header = text(above);
+  for (const col of cols.values()) {
+    // `run` is the header text while every row since it holds a number, "" once the run breaks.
+    let run = "";
+    let previousRow = 0;
+    for (const cell of col.sort(byPosition)) {
+      if (cell.ref.row !== previousRow + 1) run = "";
+      previousRow = cell.ref.row;
+      if (isLabelCell(cell)) {
+        run = text(cell);
+        continue;
+      }
+      if (run !== "") header.set(cell, run);
+      if (typeof cell.cached !== "number") run = "";
+    }
   }
-  return [text(left), header].filter((part) => part !== "").join(" · ");
+  const labels = new Map<WorkbookCell, string>();
+  for (const cell of cells) {
+    const joined = [left.get(cell) ?? "", header.get(cell) ?? ""].filter((part) => part !== "").join(" · ");
+    if (joined !== "") labels.set(cell, joined);
+  }
+  return labels;
 }
 
 function isFuzzableValue(cell: WorkbookCell): cell is WorkbookCell & { readonly cached: number } {
@@ -121,23 +130,25 @@ function isFuzzableValue(cell: WorkbookCell): cell is WorkbookCell & { readonly 
   );
 }
 
-/** Detected inputs in workbook order. */
+/**
+ * Detected inputs in workbook order: scalar numbers with at least one formula
+ * reading them. Value cells no formula reads (most of a raw data table) are
+ * never inputs, so they cost nothing at fuzz time.
+ */
 export function detectInputs(model: WorkbookModel, graph: WorkbookGraph): DetectedInput[] {
   const inputs: DetectedInput[] = [];
   for (const sheet of model.sheets) {
-    const labels = labelIndex(sheet.cells);
-    const numbers = new Set(
-      sheet.cells.filter((cell) => typeof cell.cached === "number").map((cell) => `${cell.ref.row}:${cell.ref.col}`),
-    );
+    let labels: Map<WorkbookCell, string> | undefined;
     for (const cell of sheet.cells) {
       if (!isFuzzableValue(cell)) continue;
       const key: CellKey = keyOf(cell.ref.sheet, cell.ref.address);
       const readBy = graph.readers(key);
       if (readBy === 0) continue;
+      labels ??= sheetLabels(sheet.cells);
       inputs.push({
         key,
         input: { ref: cell.ref, domain: inferDomain(cell.cached, cell.numFmt) },
-        label: graph.nameOf(key) ?? nearbyLabel(cell, labels, numbers),
+        label: graph.nameOf(key) ?? labels.get(cell) ?? "",
         readBy,
       });
     }

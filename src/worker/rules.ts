@@ -169,11 +169,14 @@ export function inferRules(
     if (cell.formula === undefined || cell.readError !== undefined) continue;
     const entry = labels.get(key);
     if (entry === undefined || entry.label === "Unsupported") continue;
+    // Proposals are a text check; the precedent closure is walked only for cells that get one.
+    const proposals = proposalsFor(graph, key, cell, inputKeys);
+    if (proposals.length === 0) continue;
     const feeders = graph.closure([key]);
     if ([...feeders].some((feeder) => labels.get(feeder)?.label === "Unsupported" || loopCells.has(feeder))) continue;
     if (![...feeders].some((feeder) => inputKeys.has(feeder))) continue;
 
-    for (const proposal of proposalsFor(graph, key, cell, inputKeys)) {
+    for (const proposal of proposals) {
       if (compiled.length >= MAX_INFERRED_RULES) break;
       const id = `I${compiled.length + 1}`;
       let rule = compileOne({ id, text: proposal.text, origin: "inferred", basis: proposal.basis }, model, ledger, graph);

@@ -1,24 +1,26 @@
 "use client";
 
-import { Check, Download, Minus, ShieldCheck, X } from "lucide-react";
+import { Check, Download, Minus, ShieldCheck, TriangleAlert, X } from "lucide-react";
 import type { CellKey, VerificationReceipt } from "@/core/contracts";
 import type { PatchCandidate } from "@/worker/protocol";
 import { formatCount, formatMs } from "../format";
 import { cellTitle } from "../labels";
-import type { ExportState, FuzzResult, VerifyState, WorkbookView } from "../types";
+import type { ExportState, FuzzResult, PatchCoverage, VerifyState, WorkbookView } from "../types";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY, HEADING } from "./ui";
 
 interface Props {
   readonly view: WorkbookView;
   readonly result: FuzzResult | undefined;
-  readonly subjectKey: CellKey | undefined;
   readonly candidate: PatchCandidate | undefined;
-  readonly verification: VerifyState | undefined;
+  readonly verifications: ReadonlyMap<string, VerifyState>;
+  readonly coverage: PatchCoverage | undefined;
   readonly exportState: ExportState | undefined;
   readonly busy: boolean;
   readonly onPickSubject: (subjectKey: CellKey) => void;
+  /** Scrolls the grid to a cell and marks it in red ink. */
+  readonly onJump: (key: CellKey) => void;
   readonly onVerify: (candidate: PatchCandidate) => void;
-  readonly onExport: (patchId: string) => void;
+  readonly onExport: () => void;
 }
 
 function short(hash: string | undefined): string {
@@ -94,56 +96,190 @@ function GuardedFormula({ before, after }: { readonly before: string; readonly a
   );
 }
 
-export default function PatchPanel(props: Props) {
-  const { view, result, candidate, verification, exportState } = props;
-  const candidates = result?.candidates ?? [];
+type CandidateStatus = "verified" | "running" | "not verified" | "ready" | "no guard";
 
-  if (candidate === undefined) {
-    return (
-      <div className="space-y-3">
-        <p className="text-sm font-semibold">{candidates.length === 0 ? "Nothing to patch yet." : "Pick a broken cell."}</p>
-        {candidates.length > 0 ? (
-          <ul className="space-y-2">
-            {candidates.map((entry) => (
-              <li key={entry.subjectKey}>
+function statusOf(candidate: PatchCandidate, verifications: ReadonlyMap<string, VerifyState>): CandidateStatus {
+  if (candidate.patch === undefined) return "no guard";
+  const state = verifications.get(candidate.patch.patchId);
+  if (state?.status === "running") return "running";
+  if (state?.status === "done") return state.receipt.passed ? "verified" : "not verified";
+  if (state?.status === "error") return "not verified";
+  return "ready";
+}
+
+const STATUS_TEXT: Readonly<Record<CandidateStatus, string>> = {
+  verified: "verified",
+  running: "verifying",
+  "not verified": "not verified",
+  ready: "guard ready",
+  "no guard": "no guard",
+};
+
+/** Patched X of Y, the badge, the broken cells, and the one export button for the workbook. */
+function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
+  const { view, result, coverage, exportState, verifications, candidate: active } = props;
+  const candidates = result?.candidates ?? [];
+  const complete = coverage.failures > 0 && coverage.patched === coverage.failures;
+  const exportable = coverage.verifiedPatchIds.length > 0;
+  const remaining = coverage.failures - coverage.patched;
+  const base = view.fileName.replace(/\.xlsx$/i, "");
+  return (
+    <section className="space-y-2.5" aria-label="Patch coverage">
+      <div className="flex flex-wrap items-center gap-2">
+        <p className="ds-display text-lg tabular-nums">
+          Patched {coverage.patched} of {coverage.failures} {coverage.failures === 1 ? "failure" : "failures"}
+        </p>
+        {complete ? (
+          <span className="inline-flex items-center gap-1 border-2 border-ink bg-lime px-1.5 text-[11px] leading-5 font-bold uppercase">
+            <Check size={12} aria-hidden /> All verified
+          </span>
+        ) : exportable ? (
+          <span role="status" className="ds-warning inline-flex items-center gap-1 px-1.5 text-[11px] leading-5 font-bold uppercase">
+            <TriangleAlert size={12} aria-hidden /> Partially patched
+          </span>
+        ) : null}
+      </div>
+      {!complete && exportable ? (
+        <p className="ds-warning px-2 py-1.5 text-xs font-semibold">
+          {remaining} {remaining === 1 ? "failure stays" : "failures stay"} unpatched ({coverage.unpatchedRuleIds.join(", ")}). The
+          export is named {base}.partially-patched.xlsx, not .verified.xlsx.
+        </p>
+      ) : null}
+
+      {candidates.length > 0 ? (
+        <ul className="divide-y divide-grid border-y-2 border-ink">
+          {candidates.map((entry) => {
+            const status = statusOf(entry, verifications);
+            const isActive = entry.subjectKey === active?.subjectKey;
+            return (
+              <li key={entry.subjectKey} className={`flex items-center gap-2 py-1.5 ${isActive ? "bg-red-wash" : ""}`}>
                 <button
                   type="button"
                   onClick={() => props.onPickSubject(entry.subjectKey)}
-                  className="nb-focus flex w-full items-center gap-2 border-2 border-ink bg-paper px-3 py-2 text-left text-sm font-semibold hover:bg-lime/30"
+                  title={`Show ${entry.subjectKey} and its fix`}
+                  className="nb-focus min-w-0 flex-1 truncate text-left text-sm font-semibold text-red-ink hover:underline"
                 >
-                  <span className="text-red-ink">{cellTitle(view, entry.subjectKey)}</span>
-                  <span className="ml-auto text-xs text-pencil">{entry.patch === undefined ? "no guard" : "guard ready"}</span>
+                  {cellTitle(view, entry.subjectKey)}
                 </button>
+                <span className="shrink-0 text-[11px] text-pencil tabular-nums">{entry.ruleIds.join(", ")}</span>
+                <span
+                  className={`shrink-0 border-2 px-1 text-[10px] leading-4 font-bold uppercase ${
+                    status === "verified" ? "border-ink bg-lime" : status === "no guard" || status === "not verified" ? "border-dashed border-ink" : "border-ink"
+                  }`}
+                >
+                  {STATUS_TEXT[status]}
+                </span>
               </li>
-            ))}
-          </ul>
-        ) : null}
+            );
+          })}
+        </ul>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          onClick={props.onExport}
+          disabled={props.busy || !exportable}
+          title={exportable ? undefined : "Verify at least one fix first"}
+          className={complete ? BUTTON_PRIMARY : BUTTON_SECONDARY}
+        >
+          <Download size={14} aria-hidden />
+          {exportState?.status === "running" ? "Writing and re-auditing…" : complete ? "Download verified .xlsx" : "Download partially patched .xlsx"}
+        </button>
       </div>
-    );
+
+      {exportState?.status === "done" ? <ExportReport state={exportState} onJump={props.onJump} /> : null}
+      {exportState?.status === "error" ? (
+        <p role="alert" className="text-xs font-bold">
+          Not exported ({exportState.code}): {exportState.message}
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
+function ExportReport({ state, onJump }: { readonly state: Extract<ExportState, { status: "done" }>; readonly onJump: (key: CellKey) => void }) {
+  const { coverage } = state;
+  return (
+    <div className={`space-y-1.5 border-2 p-2.5 text-xs ${state.fullyPatched ? "border-ink" : "ds-warning"}`}>
+      <p className="font-bold text-ink">
+        Downloaded {state.fileName} · {formatCount(state.byteLength)} bytes · {formatMs(state.elapsedMs)}
+      </p>
+      <p className="text-ink">
+        Re-audited the downloaded file: {coverage.patched} of {coverage.failures} broken {coverage.failures === 1 ? "rule passes" : "rules pass"},{" "}
+        {coverage.rulesChecked} {coverage.rulesChecked === 1 ? "rule" : "rules"} fuzzed with seed {coverage.seed} and {formatCount(coverage.numRuns)} runs each.
+      </p>
+      <p className="text-ink">
+        Loaded values: {formatCount(coverage.preservedCells)} of {formatCount(coverage.formulaCells)} formula cells unchanged
+        {coverage.fixedCells.length > 0 ? "; changed only where a rule broke as loaded:" : "."}
+        {coverage.fixedCells.map((key) => (
+          <button key={key} type="button" onClick={() => onJump(key)} className="nb-focus ml-1 underline">
+            {key}
+          </button>
+        ))}
+      </p>
+      <p className="text-pencil" title={state.receipts[0]?.patchedSha256}>
+        Patched SHA-256 {short(state.receipts[0]?.patchedSha256)}
+      </p>
+    </div>
+  );
+}
+
+export default function PatchPanel(props: Props) {
+  const { view, result, candidate, verifications, coverage } = props;
+  const candidates = result?.candidates ?? [];
+  const verification = candidate?.patch === undefined ? undefined : verifications.get(candidate.patch.patchId);
+
+  if (coverage === undefined || coverage.failures === 0) {
+    return <p className="text-sm font-semibold">{result === undefined ? "Nothing to patch yet." : "No rule broke, so there is nothing to patch."}</p>;
   }
 
+  return (
+    <div className="space-y-5">
+      <Coverage {...props} coverage={coverage} />
+      {candidate === undefined ? (
+        <p className="text-sm font-semibold">{candidates.length > 0 ? "Pick a broken cell to see its fix." : ""}</p>
+      ) : (
+        <CandidateDetail {...props} candidate={candidate} verification={verification} view={view} />
+      )}
+    </div>
+  );
+}
+
+function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; readonly verification: VerifyState | undefined }) {
+  const { view, candidate, verification } = props;
   const patch = candidate.patch;
+  const title = (
+    <button
+      type="button"
+      onClick={() => props.onJump(candidate.subjectKey)}
+      title={`Show ${candidate.subjectKey} in the grid`}
+      className="nb-focus text-left text-sm font-bold hover:underline"
+    >
+      <span className="text-red-ink">{cellTitle(view, candidate.subjectKey)}</span>
+      <span className="text-pencil tabular-nums"> · {candidate.subjectKey}</span>
+    </button>
+  );
+
   if (patch === undefined) {
     return (
-      <div className="space-y-2">
-        <p className="text-sm font-bold text-red-ink">{cellTitle(view, candidate.subjectKey)}</p>
+      <section className="space-y-2">
+        {title}
         <div className="border-2 border-dashed border-ink p-3 text-sm">
-          <p className="ds-condensed mb-1 text-[11px] font-bold">No guard available</p>
+          <p className="ds-condensed mb-1 text-[11px] font-bold">
+            No guard · {candidate.ruleIds.length === 1 ? "rule" : "rules"} {candidate.ruleIds.join(", ")}
+          </p>
           <p>{candidate.reason}</p>
         </div>
-      </div>
+      </section>
     );
   }
 
   const receipt = verification?.status === "done" ? verification.receipt : undefined;
   const status = receipt === undefined ? undefined : proofs(receipt);
   return (
-    <div className="space-y-4">
-      <p className="text-sm font-bold">
-        <span className="text-red-ink">{cellTitle(view, candidate.subjectKey)}</span>
-        <span className="text-pencil tabular-nums"> · {patch.target.sheet}!{patch.target.address}</span>
-      </p>
-
+    <section className="space-y-4">
+      {title}
       <div className="grid grid-cols-2 border-2 border-ink text-sm tabular-nums">
         <div className="min-w-0 border-r-2 border-ink">
           <p className="ds-condensed border-b-2 border-ink bg-red-wash px-2 py-1 text-[11px] font-bold text-red-ink">Original</p>
@@ -172,16 +308,6 @@ export default function PatchPanel(props: Props) {
             {verification?.status === "running" ? "Verifying…" : "Verify fix"}
           </button>
         )}
-        <button
-          type="button"
-          onClick={() => props.onExport(patch.patchId)}
-          disabled={props.busy || receipt?.passed !== true}
-          title={receipt?.passed === true ? undefined : "Verify the fix first"}
-          className={receipt?.passed === true ? BUTTON_PRIMARY : BUTTON_SECONDARY}
-        >
-          <Download size={14} aria-hidden />
-          {exportState?.status === "running" ? "Writing…" : "Download verified .xlsx"}
-        </button>
       </div>
 
       {verification?.status === "error" ? (
@@ -199,13 +325,13 @@ export default function PatchPanel(props: Props) {
             <ProofRow
               status={status.fix}
               title={status.fix === "passed" ? "Fix holds." : "Fix fails."}
-              detail={`Every shrunk trigger replayed, then ${formatCount(receipt.numRuns)} fresh runs per rule.`}
+              detail={`Every shrunk trigger replayed, then ${formatCount(receipt.numRuns)} fresh runs per rule with seed ${receipt.seed}.`}
             />
             <ProofRow
               status={status.preservation}
               title={
                 status.preservation === "passed"
-                  ? "Nothing else changes."
+                  ? "Loaded values kept."
                   : status.preservation === "failed"
                     ? "Other cells change."
                     : "Side effects not checked."
@@ -213,7 +339,7 @@ export default function PatchPanel(props: Props) {
               detail={
                 status.preservation === "not reached"
                   ? "Runs only after the fix holds."
-                  : `${formatCount(receipt.numRuns)} seeded inputs where the original passes give the same values.`
+                  : `The workbook as loaded and ${formatCount(verification.preservationRuns)} seeded inputs where the original passes give the same values.`
               }
             />
           </ul>
@@ -227,18 +353,6 @@ export default function PatchPanel(props: Props) {
             <dd className="font-semibold" title={receipt.sourceSha256}>
               {short(receipt.sourceSha256)}
             </dd>
-            {exportState?.status === "done" ? (
-              <>
-                <dt className="text-pencil">Patched SHA-256</dt>
-                <dd className="font-semibold" title={exportState.receipt.patchedSha256}>
-                  {short(exportState.receipt.patchedSha256)}
-                </dd>
-                <dt className="text-pencil">Downloaded</dt>
-                <dd className="font-semibold">
-                  {exportState.fileName} · {formatCount(exportState.byteLength)} bytes
-                </dd>
-              </>
-            ) : null}
             <dt className="text-pencil">Engines</dt>
             <dd>
               HyperFormula {receipt.engines.hyperformula} · ExcelJS {receipt.engines.exceljs} · fast-check {receipt.engines.fastCheck}
@@ -246,12 +360,6 @@ export default function PatchPanel(props: Props) {
           </dl>
         </section>
       ) : null}
-
-      {exportState?.status === "error" ? (
-        <p role="alert" className="text-xs font-bold">
-          Not exported ({exportState.code}): {exportState.message}
-        </p>
-      ) : null}
-    </div>
+    </section>
   );
 }

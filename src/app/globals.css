@@ -98,9 +98,25 @@ body {
     outline-offset: -2px;
   }
 
-  .ds-selected:not(.ds-bleed):not(.ds-chain-muted) {
+  .ds-selected:not(.ds-bleed):not(.ds-chain-muted):not(.ds-target) {
     background-color: var(--color-lime);
     color: var(--color-ink);
+  }
+
+  /* The cell an inspector item jumped to: red ink, over the selection outline. */
+  .ds-target {
+    outline: 2px solid var(--color-red-ink);
+    outline-offset: -2px;
+    background-color: var(--color-red-wash);
+    color: var(--color-red-ink);
+    font-weight: 700;
+  }
+
+  /* Amber warning badge: amber ink and border on hatching, never a solid fill. */
+  .ds-warning {
+    border: 2px solid var(--color-amber);
+    color: var(--color-amber);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='6'%3E%3Cpath d='M-1 1l2-2M0 6l6-6M5 7l2-2' stroke='%23b86b00' stroke-opacity='0.35' stroke-width='1'/%3E%3C/svg%3E");
   }
 
   .ds-chain-muted {

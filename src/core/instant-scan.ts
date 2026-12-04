@@ -37,6 +37,7 @@ import type {
 } from "./contracts";
 import type { HfInstance } from "./hf-parity";
 import { calledFunctions } from "./preflight-scanner";
+import { SheetGrid as RangeIndex } from "./workbook-grid";
 
 export const MERGED_CELL_TIP = "Use Center Across Selection instead of merging so filters and lookups keep working.";
 
@@ -197,59 +198,40 @@ function isRange(value: SimpleCellAddress | SimpleCellRange): value is SimpleCel
 function buildGraph(grids: readonly SheetGrid[], hf: HfInstance): PrecedentGraph {
   const nodes: GraphNode[] = [];
   const nodeAt = new Map<number, Map<string, number>>();
-  const nodesOf = new Map<number, number[]>();
-  const gridOf = new Map<number, SheetGrid>();
+  /** Formula nodes of each HF sheet by 0-based position, for range expansion. */
+  const nodeGrid = new Map<number, RangeIndex<number>>();
 
   for (const grid of grids) {
     const sheet = grid.hfId;
     if (sheet === undefined) continue;
-    gridOf.set(sheet, grid);
     const at = new Map<string, number>();
-    const list: number[] = [];
+    const index = new RangeIndex<number>();
     const formulaCells = grid.sheet.cells
       .filter((cell) => cell.formula !== undefined && cell.readError === undefined)
       .sort((a, b) => a.ref.row - b.ref.row || a.ref.col - b.ref.col);
     for (const cell of formulaCells) {
       if (!hf.doesCellHaveFormula({ sheet, row: cell.ref.row - 1, col: cell.ref.col - 1 })) continue;
       at.set(pos(cell.ref.row, cell.ref.col), nodes.length);
-      list.push(nodes.length);
+      index.set(cell.ref.row - 1, cell.ref.col - 1, nodes.length);
       nodes.push({ cell, grid, sheet });
     }
     nodeAt.set(sheet, at);
-    nodesOf.set(sheet, list);
+    nodeGrid.set(sheet, index);
   }
 
   const rangeCache = new Map<string, readonly number[]>();
-  /** Formula nodes inside an HF range, clamped to the sheet's populated bounds. */
+  /**
+   * Formula nodes inside an HF range, in row-major order. The range index only
+   * visits populated rows, so `A:A` (end row Infinity) costs the populated
+   * part of column A and a range over value cells costs one lookup per row.
+   */
   const expandRange = (range: SimpleCellRange): readonly number[] => {
-    const sheet = range.start.sheet;
-    const grid = gridOf.get(sheet);
-    const list = nodesOf.get(sheet) ?? [];
-    const at = nodeAt.get(sheet);
-    if (grid === undefined || at === undefined || list.length === 0) return [];
-    const bound = (value: number, max: number): number => (Number.isFinite(value) ? Math.min(value + 1, max) : max);
-    const r1 = Math.max(1, Math.min(range.start.row, range.end.row) + 1);
-    const c1 = Math.max(1, Math.min(range.start.col, range.end.col) + 1);
-    const r2 = bound(Math.max(range.start.row, range.end.row), grid.maxRow);
-    const c2 = bound(Math.max(range.start.col, range.end.col), grid.maxCol);
-    if (r1 > r2 || c1 > c2) return [];
-    const key = `${sheet}:${r1}:${c1}:${r2}:${c2}`;
+    const index = nodeGrid.get(range.start.sheet);
+    if (index === undefined) return [];
+    const key = `${range.start.sheet}:${range.start.row}:${range.start.col}:${range.end.row}:${range.end.col}`;
     const cached = rangeCache.get(key);
     if (cached !== undefined) return cached;
-    const found: number[] = [];
-    if ((r2 - r1 + 1) * (c2 - c1 + 1) <= list.length) {
-      for (let row = r1; row <= r2; row++) {
-        for (let col = c1; col <= c2; col++) {
-          const node = at.get(pos(row, col));
-          if (node !== undefined) found.push(node);
-        }
-      }
-    } else {
-      for (const node of list) {
-        const { row, col } = nodes[node].cell.ref;
-        if (row >= r1 && row <= r2 && col >= c1 && col <= c2) found.push(node);
-      }
-    }
+    const found = index.inRange(range.start.row, range.start.col, range.end.row, range.end.col);
     rangeCache.set(key, found);
     return found;
   };

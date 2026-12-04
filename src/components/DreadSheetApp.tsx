@@ -27,7 +27,7 @@ import RulesPanel from "./inspector/RulesPanel";
 import ScanPanel from "./inspector/ScanPanel";
 import TriggerPanel from "./inspector/TriggerPanel";
 import Landing from "./landing/Landing";
-import LedgerGrid from "./LedgerGrid";
+import LedgerGrid, { type ScrollRequest } from "./LedgerGrid";
 import SheetTabs from "./SheetTabs";
 import StatusBar from "./StatusBar";
 import Toolbar from "./Toolbar";
@@ -38,6 +38,7 @@ import type {
   Highlight,
   InspectorTab,
   Notice,
+  PatchCoverage,
   RuleRow,
   RunState,
   Screen,
@@ -165,8 +166,12 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
   const [playing, setPlaying] = useState(false);
   const [intentional, setIntentional] = useState<ReadonlySet<string>>(() => new Set());
   const [verifications, setVerifications] = useState<ReadonlyMap<string, VerifyState>>(() => new Map());
-  const [exportsById, setExportsById] = useState<ReadonlyMap<string, ExportState>>(() => new Map());
+  const [exportState, setExportState] = useState<ExportState>();
   const [dragging, setDragging] = useState(false);
+  /** The cell an inspector item jumped to (red ink), and the pending scroll to it. */
+  const [target, setTarget] = useState<CellKey>();
+  const [scrollRequest, setScrollRequest] = useState<ScrollRequest>();
+  const scrollNonceRef = useRef(0);
 
   useEffect(() => {
     const client = new DreadsheetWorkerClient((message) => setWorkerDown(message));
@@ -190,7 +195,7 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
 
   const seed = parseSeed(seedText);
   const verifying = [...verifications.values()].some((state) => state.status === "running");
-  const exporting = [...exportsById.values()].some((state) => state.status === "running");
+  const exporting = exportState?.status === "running";
   const busy = loading !== undefined || run !== undefined || verifying || exporting || workerDown !== undefined;
   const enabledRules = rules.filter((row) => row.enabled && row.compiled.ok);
   const canAudit = view !== undefined && enabledRules.length > 0 && seed !== undefined && !busy;
@@ -265,6 +270,28 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
   }, []);
 
   // ---------------------------------------------------------------------------
+  // Jumping to a cell from an inspector item: sheet, selection, red ink, scroll
+  // ---------------------------------------------------------------------------
+
+  const jumpTo = useCallback((key: CellKey) => {
+    setActiveSheet(splitKey(key).sheet);
+    setSelected(key);
+    setTarget(key);
+    scrollNonceRef.current += 1;
+    setScrollRequest({ key, nonce: scrollNonceRef.current });
+  }, []);
+
+  const onScrollHandled = useCallback((nonce: number) => {
+    setScrollRequest((prev) => (prev?.nonce === nonce ? undefined : prev));
+  }, []);
+
+  /** A click in the grid selects the cell; the red target clears once the analyst moves on. */
+  const selectInGrid = useCallback((key: CellKey) => {
+    setSelected(key);
+    setTarget((prev) => (prev === key ? prev : undefined));
+  }, []);
+
+  // ---------------------------------------------------------------------------
   // Loading
   // ---------------------------------------------------------------------------
 
@@ -290,7 +317,9 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
         setPlaying(false);
         setIntentional(new Set());
         setVerifications(new Map());
-        setExportsById(new Map());
+        setExportState(undefined);
+        setTarget(undefined);
+        setScrollRequest(undefined);
         setTab(nextTab);
         setNotice({
           tone: "info",
@@ -378,15 +407,12 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
       const subject = row?.compiled.ok === true ? row.compiled.subjectKey : undefined;
       setFocus({ kind: "failure", ruleId });
       if (nextTab !== null) setTab(nextTab);
-      if (subject !== undefined) {
-        setActiveSheet(splitKey(subject).sheet);
-        setSelected(subject);
-      }
+      if (subject !== undefined) jumpTo(subject);
       const reduce = prefersReducedMotion();
       setStep(reduce ? outcome.failure.shrinkTrace.length - 1 : 0);
       setPlaying(!reduce && outcome.failure.shrinkTrace.length > 1);
     },
-    [result, rules],
+    [jumpTo, result, rules],
   );
 
   const startAudit = useCallback(async () => {
@@ -403,7 +429,7 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
     setFocus(undefined);
     setPlaying(false);
     setVerifications(new Map());
-    setExportsById(new Map());
+    setExportState(undefined);
     setNotice(undefined);
     try {
       const done = await promise;
@@ -440,55 +466,80 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
     const patch = candidate.patch;
     if (client === null || patch === undefined) return;
     setVerifications((prev) => new Map(prev).set(patch.patchId, { status: "running" }));
+    // A new receipt changes what an export would hold, so an earlier export result no longer applies.
+    setExportState(undefined);
     try {
       const verified = await client.verify(patch, candidate.verifyConfig);
       setVerifications((prev) =>
-        new Map(prev).set(patch.patchId, { status: "done", receipt: verified.receipt, elapsedMs: verified.elapsedMs }),
+        new Map(prev).set(patch.patchId, {
+          status: "done",
+          receipt: verified.receipt,
+          preservationRuns: verified.preservationRuns,
+          elapsedMs: verified.elapsedMs,
+        }),
       );
     } catch (error) {
       setVerifications((prev) => new Map(prev).set(patch.patchId, { status: "error", ...describeError(error) }));
     }
   }, []);
 
-  const exportPatch = useCallback(async (patchId: string) => {
-    const client = clientRef.current;
-    if (client === null) return;
-    setExportsById((prev) => new Map(prev).set(patchId, { status: "running" }));
-    try {
-      const exported = await client.exportXlsx([patchId]);
-      downloadBytes(exported.bytes, exported.fileName);
-      const receipt = exported.receipts[0];
-      setExportsById((prev) =>
-        new Map(prev).set(
-          patchId,
-          receipt === undefined
-            ? { status: "error", code: "INTERNAL", message: "The export returned no receipt." }
-            : { status: "done", fileName: exported.fileName, byteLength: exported.bytes.byteLength, receipt },
-        ),
-      );
-    } catch (error) {
-      setExportsById((prev) => new Map(prev).set(patchId, { status: "error", ...describeError(error) }));
+  /** Broken rules of the last audit, and the verified patches that cover them. */
+  const coverage: PatchCoverage | undefined = useMemo(() => {
+    if (result === undefined) return undefined;
+    const failed = result.outcomes.filter((outcome) => outcome.kind === "failed").map((outcome) => outcome.ruleId);
+    const verifiedPatchIds: string[] = [];
+    const covered = new Set<string>();
+    for (const candidate of result.candidates) {
+      const patch = candidate.patch;
+      const state = patch === undefined ? undefined : verifications.get(patch.patchId);
+      if (patch === undefined || state?.status !== "done" || !state.receipt.passed) continue;
+      verifiedPatchIds.push(patch.patchId);
+      for (const ruleId of candidate.ruleIds) covered.add(ruleId);
     }
-  }, []);
+    return {
+      failures: failed.length,
+      patched: failed.filter((ruleId) => covered.has(ruleId)).length,
+      verifiedPatchIds,
+      unpatchedRuleIds: failed.filter((ruleId) => !covered.has(ruleId)),
+    };
+  }, [result, verifications]);
+
+  /** One file with every verified patch; the worker names it after re-auditing the bytes. */
+  const exportVerified = useCallback(async () => {
+    const client = clientRef.current;
+    const patchIds = coverage?.verifiedPatchIds ?? [];
+    if (client === null || patchIds.length === 0) return;
+    setExportState({ status: "running" });
+    try {
+      const exported = await client.exportXlsx(patchIds);
+      downloadBytes(exported.bytes, exported.fileName);
+      setExportState({
+        status: "done",
+        fileName: exported.fileName,
+        fullyPatched: exported.fullyPatched,
+        byteLength: exported.bytes.byteLength,
+        coverage: exported.coverage,
+        receipts: exported.receipts,
+        elapsedMs: exported.elapsedMs,
+      });
+    } catch (error) {
+      setExportState({ status: "error", ...describeError(error) });
+    }
+  }, [coverage]);
 
   // ---------------------------------------------------------------------------
   // Structural scan focus
   // ---------------------------------------------------------------------------
 
-  const focusScan = useCallback((next: Focus & { kind: "scan" }) => {
-    setFocus((prev) => (prev?.kind === "scan" && prev.id === next.id ? undefined : next));
-    setPlaying(false);
-    const first = next.cells[0];
-    if (first !== undefined) {
-      setActiveSheet(splitKey(first).sheet);
-      setSelected(first);
-    }
-  }, []);
-
-  const selectCell = useCallback((key: CellKey) => {
-    setActiveSheet(splitKey(key).sheet);
-    setSelected(key);
-  }, []);
+  const focusScan = useCallback(
+    (next: Focus & { kind: "scan" }) => {
+      setFocus((prev) => (prev?.kind === "scan" && prev.id === next.id ? undefined : next));
+      setPlaying(false);
+      const first = next.cells[0];
+      if (first !== undefined) jumpTo(first);
+    },
+    [jumpTo],
+  );
 
   const toggleIntentional = useCallback((id: string) => {
     setIntentional((prev) => {
@@ -525,8 +576,6 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
 
   const failedCount = result?.outcomes.filter((outcome) => outcome.kind === "failed").length;
   const scanTotal = view === undefined ? 0 : view.scan.counts.loops + view.scan.counts.mergedTraps + view.scan.counts.lostLeadingZeros;
-  const anyVerified = [...verifications.values()].some((state) => state.status === "done" && state.receipt.passed);
-  const patchable = result?.candidates.filter((candidate) => candidate.patch !== undefined).length ?? 0;
   const badges: Partial<Record<InspectorTab, TabBadge>> = {
     scan: { text: String(scanTotal), tone: scanTotal > 0 ? "red" : "plain" },
     rules: { text: String(enabledRules.length), tone: "plain" },
@@ -535,7 +584,9 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
       : failedCount !== undefined
         ? { trigger: { text: String(failedCount), tone: failedCount > 0 ? "red" : "lime" } }
         : {}),
-    ...(anyVerified ? { patch: { text: "✓", tone: "lime" } } : patchable > 0 ? { patch: { text: String(patchable), tone: "plain" } } : {}),
+    ...(coverage !== undefined && coverage.failures > 0
+      ? { patch: { text: `${coverage.patched}/${coverage.failures}`, tone: coverage.patched === coverage.failures ? "lime" : "plain" } }
+      : {}),
   };
 
   return (
@@ -611,9 +662,12 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
                     sheet={sheet}
                     view={view}
                     selected={selected}
-                    onSelect={setSelected}
+                    onSelect={selectInGrid}
                     highlight={highlight}
                     fuzzing={run !== undefined}
+                    target={target}
+                    scrollRequest={scrollRequest}
+                    onScrollHandled={onScrollHandled}
                   />
                 ) : null}
                 {dragging ? (
@@ -633,7 +687,7 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
                   intentional={intentional}
                   onFocus={focusScan}
                   onToggleIntentional={toggleIntentional}
-                  onSelectCell={selectCell}
+                  onSelectCell={jumpTo}
                 />
               ) : tab === "rules" ? (
                 <RulesPanel
@@ -647,6 +701,7 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
                   onToggle={toggleRule}
                   onRemove={removeRule}
                   onFocusFailure={(ruleId) => focusFailure(ruleId)}
+                  onJump={jumpTo}
                 />
               ) : tab === "trigger" ? (
                 <TriggerPanel
@@ -663,6 +718,7 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
                   onAudit={() => void startAudit()}
                   onCancel={cancelAudit}
                   onFocusFailure={(ruleId) => focusFailure(ruleId)}
+                  onJump={jumpTo}
                   onStep={(next) => {
                     setPlaying(false);
                     setStep(Math.max(0, Math.min(lastStep, next)));
@@ -677,17 +733,19 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
                 <PatchPanel
                   view={view}
                   result={result}
-                  subjectKey={activeSubject}
                   candidate={activeCandidate}
-                  verification={activeCandidate?.patch === undefined ? undefined : verifications.get(activeCandidate.patch.patchId)}
-                  exportState={activeCandidate?.patch === undefined ? undefined : exportsById.get(activeCandidate.patch.patchId)}
+                  verifications={verifications}
+                  coverage={coverage}
+                  exportState={exportState}
                   busy={busy}
                   onPickSubject={(subjectKey) => {
                     const ruleId = result?.candidates.find((candidate) => candidate.subjectKey === subjectKey)?.ruleIds[0];
                     if (ruleId !== undefined) focusFailure(ruleId, result, null);
+                    else jumpTo(subjectKey);
                   }}
+                  onJump={jumpTo}
                   onVerify={(candidate) => void verifyPatch(candidate)}
-                  onExport={(patchId) => void exportPatch(patchId)}
+                  onExport={() => void exportVerified()}
                 />
               )}
             </Inspector>

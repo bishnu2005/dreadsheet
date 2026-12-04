@@ -49,6 +49,8 @@ import {
 import { buildArbitrary, isDomainError, printRule } from "./ears-compiler";
 import { type HfInstance, toScalar } from "./hf-parity";
 import { scalarEqual, withinTolerance } from "./scalar";
+import { SheetGrid } from "./workbook-grid";
+import { foldDepthFirst } from "./workbook-walk";
 
 /** `timeLimitMs` for fuzz runs started from the browser UI (Requirement 11.12). */
 export const INTERACTIVE_TIME_LIMIT_MS = 2500;
@@ -140,7 +142,7 @@ function isRange(target: SimpleCellAddress | SimpleCellRange): target is SimpleC
 
 class WorkbookIndex {
   private readonly cells = new Map<CellKey, WorkbookCell>();
-  private readonly cellsBySheetId = new Map<number, CellAt[]>();
+  private readonly cellsBySheetId = new Map<number, SheetGrid<CellAt>>();
   private readonly sheetByLowerName = new Map<string, string>();
   private readonly sheetIdByName = new Map<string, number>();
   private readonly sheetById = new Map<number, { readonly name: string; readonly position: number }>();
@@ -160,12 +162,12 @@ class WorkbookIndex {
       if (!this.sheetByLowerName.has(lower)) this.sheetByLowerName.set(lower, sheet.name);
       this.sheetIdByName.set(sheet.name, id);
       this.sheetById.set(id, { name: sheet.name, position });
-      const located: CellAt[] = [];
+      const located = new SheetGrid<CellAt>();
       for (const cell of sheet.cells) {
         const at = this.make(sheet.name, cell.ref.row - 1, cell.ref.col - 1);
         if (at === undefined) continue;
         this.cells.set(at.key, cell);
-        located.push(at);
+        located.set(at.address.row, at.address.col, at);
       }
       this.cellsBySheetId.set(id, located);
     });
@@ -244,20 +246,14 @@ class WorkbookIndex {
     return targets;
   }
 
-  /** Model cells (values and formulas) inside an HF address or range. */
+  /** Model cells (values and formulas) inside an HF address or range, through the sheet's range index. */
   private cellsIn(target: SimpleCellAddress | SimpleCellRange): CellAt[] {
     if (!isRange(target)) {
       const at = this.fromHf(target);
       return at !== undefined && this.cells.has(at.key) ? [at] : [];
     }
     const { start, end } = target;
-    return (this.cellsBySheetId.get(start.sheet) ?? []).filter(
-      (at) =>
-        at.address.row >= start.row &&
-        at.address.row <= end.row &&
-        at.address.col >= start.col &&
-        at.address.col <= end.col,
-    );
+    return this.cellsBySheetId.get(start.sheet)?.inRange(start.row, start.col, end.row, end.col) ?? [];
   }
 
   private fromHf(address: SimpleCellAddress): CellAt | undefined {
@@ -534,34 +530,18 @@ function precedentGraph(index: WorkbookIndex, subject: CellAt): PrecedentGraph {
  * ties in workbook order. The subject itself is not included.
  */
 function inputChain(graph: PrecedentGraph, subject: CellAt, inputKeys: ReadonlySet<CellKey>): CellAt[] {
+  const directKeys = (key: CellKey): readonly CellKey[] => (graph.get(key)?.direct ?? []).map((cell) => cell.key);
   const reaches = new Map<CellKey, boolean>();
-  const reachesInput = (key: CellKey): boolean => {
-    const known = reaches.get(key);
-    if (known !== undefined) return known;
-    reaches.set(key, false); // cycle guard
-    const direct = graph.get(key)?.direct ?? [];
-    let result = inputKeys.has(key);
-    for (const precedent of direct) if (reachesInput(precedent.key)) result = true;
-    reaches.set(key, result);
-    return result;
-  };
+  const reachesInput = (key: CellKey): boolean =>
+    foldDepthFirst(key, reaches, false, directKeys, (at, values) => inputKeys.has(at) || values.includes(true));
   const members = new Map<CellKey, CellAt>();
   for (const [key, node] of graph) if (key !== subject.key && reachesInput(key)) members.set(key, node.cell);
 
   const depths = new Map<CellKey, number>();
-  const depthOf = (key: CellKey): number => {
-    const known = depths.get(key);
-    if (known !== undefined) return known;
-    depths.set(key, 0); // cycle guard
-    let depth = 0;
-    if (!inputKeys.has(key)) {
-      for (const precedent of graph.get(key)?.direct ?? []) {
-        if (members.has(precedent.key)) depth = Math.max(depth, depthOf(precedent.key) + 1);
-      }
-    }
-    depths.set(key, depth);
-    return depth;
-  };
+  const memberPrecedents = (key: CellKey): readonly CellKey[] =>
+    inputKeys.has(key) ? [] : directKeys(key).filter((precedent) => members.has(precedent));
+  const depthOf = (key: CellKey): number =>
+    foldDepthFirst(key, depths, 0, memberPrecedents, (_, values) => values.reduce((depth, value) => Math.max(depth, value + 1), 0));
   return [...members.values()].sort((a, b) => depthOf(a.key) - depthOf(b.key) || byWorkbookOrder(a, b));
 }
 

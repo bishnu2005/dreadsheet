@@ -3,7 +3,9 @@ import path from "node:path";
 import * as ExcelJS from "exceljs";
 import JSZip from "jszip";
 import { describe, expect, it } from "vitest";
-import { UPLOAD_LIMITS } from "../../src/core/contracts";
+import { MAX_CELLS, MAX_FILE_BYTES, MAX_SHEETS } from "../../src/core/contracts";
+import { countNonEmptyCells, openPackage } from "../../src/core/workbook-census";
+import { isLoadError, loadWorkbook } from "../../src/core/workbook-adapter";
 import { FIXTURE_SPECS } from "../../tools/fixtures-spec";
 
 const FIXTURES_DIR = path.resolve(process.cwd(), "fixtures");
@@ -20,9 +22,23 @@ describe.each(FIXTURE_SPECS.map((spec) => [spec.fileName, spec] as const))("fixt
     const { bytes, workbook } = await loadFixture(spec.fileName);
     let nonEmpty = 0;
     workbook.eachSheet((sheet) => sheet.eachRow((row) => row.eachCell(() => void nonEmpty++)));
-    expect(bytes.byteLength).toBeLessThanOrEqual(UPLOAD_LIMITS.maxBytes);
-    expect(workbook.worksheets.length).toBeLessThanOrEqual(UPLOAD_LIMITS.maxSheets);
-    expect(nonEmpty).toBeLessThanOrEqual(UPLOAD_LIMITS.maxNonEmptyCells);
+    expect(bytes.byteLength).toBeLessThanOrEqual(MAX_FILE_BYTES);
+    expect(workbook.worksheets.length).toBeLessThanOrEqual(MAX_SHEETS);
+    expect(nonEmpty).toBeLessThanOrEqual(MAX_CELLS);
+  });
+
+  it("gets the same sheet and cell counts from the package census as from ExcelJS", async () => {
+    const { bytes, workbook } = await loadFixture(spec.fileName);
+    const pkg = await openPackage(new Uint8Array(bytes));
+    if (pkg === undefined) throw new Error("census could not open the package");
+    expect(pkg.worksheetParts).toHaveLength(workbook.worksheets.length);
+    const loaded = await loadWorkbook(new Uint8Array(bytes), spec.fileName);
+    if (isLoadError(loaded)) throw new Error(loaded.message);
+    try {
+      expect(await countNonEmptyCells(pkg, Infinity)).toBe(loaded.model.nonEmptyCellCount);
+    } finally {
+      loaded.hf.destroy();
+    }
   });
 
   it("requests full recalculation on load", async () => {

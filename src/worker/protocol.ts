@@ -5,7 +5,7 @@
  * HyperFormula, or fast-check into its bundle. Every payload is built from
  * `src/core/contracts.ts` shapes produced by the real core inside the worker.
  *
- * The frozen `WorkerRequest`/`WorkerResponse` unions in contracts 1.2.0 have
+ * The frozen `WorkerRequest`/`WorkerResponse` unions in contracts 1.3.0 have
  * no field for the instant-scan report, detected inputs, or per-rule fuzz
  * outcomes, and `src/core/` stays untouched, so this protocol composes the
  * contract types instead of extending that union.
@@ -83,6 +83,39 @@ export type RuleOutcome =
   | { readonly kind: "rejected"; readonly ruleId: string; readonly code: FuzzPreErrorCode; readonly message: string }
   /** The rule did not compile, or no detected input reaches its cells. */
   | { readonly kind: "skipped"; readonly ruleId: string; readonly message: string };
+
+/** The inputs a fuzz run used for one rule subject, after the per-subject cap. */
+export interface InputScope {
+  readonly subjectKey: CellKey;
+  /** Detected inputs that feed the subject or another cell its rules name. */
+  readonly reached: number;
+  /** Inputs actually fuzzed: all of `reached`, or the first `MAX_INPUTS_PER_SUBJECT` by priority. */
+  readonly fuzzed: number;
+}
+
+/**
+ * What the exported file was checked against: the worker re-loads the bytes it
+ * is about to hand over and fuzzes every audited rule again with the audit's
+ * seed, runs, inputs, and domains, as a re-audit of that file would.
+ */
+export interface ExportCoverage {
+  /** Rules that broke in the audit. */
+  readonly failures: number;
+  /** Of those, rules whose cell carries a verified patch and that pass on the exported file. */
+  readonly patched: number;
+  readonly patchedRuleIds: readonly string[];
+  /** Broken rules the exported file does not fix: no verified patch, or still breaking after re-load. */
+  readonly unpatchedRuleIds: readonly string[];
+  readonly seed: number;
+  readonly numRuns: number;
+  /** Rules fuzzed on the exported file. */
+  readonly rulesChecked: number;
+  /** Formula cells whose loaded value is the same in the exported file, out of `formulaCells`. */
+  readonly preservedCells: number;
+  readonly formulaCells: number;
+  /** Cells whose loaded value changed because the fix changes an output that broke a rule as loaded. */
+  readonly fixedCells: readonly CellKey[];
+}
 
 /** One proposal per failing subject cell, from `synthesizePatch`. */
 export interface PatchCandidate {
@@ -178,6 +211,8 @@ export type WorkerResponseMessage =
       readonly summary: FuzzJobSummary;
       readonly outcomes: readonly RuleOutcome[];
       readonly candidates: readonly PatchCandidate[];
+      /** Inputs per fuzzed subject; `fuzzed < reached` where the per-subject cap applied. */
+      readonly scopes: readonly InputScope[];
       readonly numRuns: number;
       readonly timeLimitMs: number;
       readonly elapsedMs: number;
@@ -186,15 +221,21 @@ export type WorkerResponseMessage =
       readonly type: "PATCH_VERIFIED";
       readonly requestId: string;
       readonly receipt: VerificationReceipt;
+      /** Seeded assignments of the Preservation_Property, besides the workbook as loaded. */
+      readonly preservationRuns: number;
       readonly elapsedMs: number;
     }
   | {
       readonly type: "XLSX_EXPORTED";
       readonly requestId: string;
+      /** `<name>.verified.xlsx` when every broken rule is fixed, else `<name>.partially-patched.xlsx`. */
       readonly fileName: string;
+      readonly fullyPatched: boolean;
       /** Transferred. */
       readonly bytes: ArrayBuffer;
       readonly receipts: readonly VerificationReceipt[];
+      readonly coverage: ExportCoverage;
+      readonly elapsedMs: number;
     }
   | {
       readonly type: "ERROR";

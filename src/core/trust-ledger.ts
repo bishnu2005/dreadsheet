@@ -15,6 +15,8 @@ import type { CellKey, CellScalar, CellTrustEntry, WorkbookCell, WorkbookModel }
 import { cellKey, type HfInstance, toScalar } from "./hf-parity";
 import { describeFinding, type PreflightFinding } from "./preflight-scanner";
 import { scalarEqual } from "./scalar";
+import { SheetGrid } from "./workbook-grid";
+import { foldDepthFirst } from "./workbook-walk";
 
 /** How many Unsupported precedents a reason names before summarizing. */
 const MAX_NAMED_PRECEDENTS = 3;
@@ -66,7 +68,8 @@ function withPrecedents(sentence: string, precedents: readonly CellKey[]): strin
  */
 class PrecedentIndex {
   private readonly sheetIds = new Map<string, number>();
-  private readonly formulaCellsBySheet = new Map<number, WorkbookCell[]>();
+  /** Formula cells of each HF sheet: key and position in `sheet.cells`, so results keep model order. */
+  private readonly formulaCellsBySheet = new Map<number, SheetGrid<{ readonly key: CellKey; readonly order: number }>>();
   private readonly namedRanges = new Map<string, string>();
 
   constructor(
@@ -77,10 +80,13 @@ class PrecedentIndex {
       const id = hf.getSheetId(sheet.name);
       if (id === undefined) continue;
       this.sheetIds.set(sheet.name, id);
-      this.formulaCellsBySheet.set(
-        id,
-        sheet.cells.filter((cell) => cell.formula !== undefined && cell.readError === undefined),
-      );
+      const grid = new SheetGrid<{ readonly key: CellKey; readonly order: number }>();
+      sheet.cells.forEach((cell, order) => {
+        if (cell.formula !== undefined && cell.readError === undefined) {
+          grid.set(cell.ref.row - 1, cell.ref.col - 1, { key: cellKey(cell), order });
+        }
+      });
+      this.formulaCellsBySheet.set(id, grid);
     }
     for (const named of model.namedRanges) this.namedRanges.set(named.name.toLowerCase(), named.range);
   }
@@ -90,22 +96,21 @@ class PrecedentIndex {
     return sheet === undefined ? undefined : { sheet, row: cell.ref.row - 1, col: cell.ref.col - 1 };
   }
 
-  /** Formula cells (keys) inside an HF address or range. Non-formula cells cannot be Unsupported. */
+  /** Formula cells (keys) inside an HF address or range, in model order. Non-formula cells cannot be Unsupported. */
   private formulaCellsIn(target: SimpleCellAddress | SimpleCellRange): CellKey[] {
     const start = isRange(target) ? target.start : target;
     const end = isRange(target) ? target.end : target;
     if (start.sheet < 0) return [];
-    const cells = this.formulaCellsBySheet.get(start.sheet) ?? [];
-    const keys: CellKey[] = [];
-    for (const cell of cells) {
-      const row = cell.ref.row - 1;
-      const col = cell.ref.col - 1;
-      if (row >= start.row && row <= end.row && col >= start.col && col <= end.col) keys.push(cellKey(cell));
-    }
-    return keys;
+    const grid = this.formulaCellsBySheet.get(start.sheet);
+    if (grid === undefined) return [];
+    return grid
+      .inRange(start.row, start.col, end.row, end.col)
+      .sort((a, b) => a.order - b.order)
+      .map((entry) => entry.key);
   }
 
   private namedTargets(formula: string, contextSheet: number): (SimpleCellAddress | SimpleCellRange)[] {
+    if (this.namedRanges.size === 0) return [];
     let names: string[];
     try {
       names = this.hf.getNamedExpressionsFromFormula(`=${formula}`);
@@ -151,23 +156,37 @@ export function buildLedger(
   const cellsByKey = new Map<CellKey, WorkbookCell>();
   for (const sheet of model.sheets) for (const cell of sheet.cells) cellsByKey.set(cellKey(cell), cell);
 
-  // Transitive Unsupported precedents, memoized. Flagged cells are leaves.
+  // Transitive Unsupported precedents, memoized, without recursion (long chains are common).
+  // Flagged cells are leaves. With no flagged cell there is nothing upstream, so the walk is skipped.
   const memo = new Map<CellKey, readonly CellKey[]>();
-  const upstream = (key: CellKey, stack: Set<CellKey>): readonly CellKey[] => {
-    const cached = memo.get(key);
-    if (cached !== undefined) return cached;
-    const cell = cellsByKey.get(key);
-    if (cell === undefined || stack.has(key)) return [];
-    stack.add(key);
-    const found = new Set<CellKey>();
-    for (const precedent of index.direct(cell)) {
-      if (findings.has(precedent)) found.add(precedent);
-      else for (const deeper of upstream(precedent, stack)) found.add(deeper);
+  const directOf = new Map<CellKey, readonly CellKey[]>();
+  const direct = (key: CellKey): readonly CellKey[] => {
+    let found = directOf.get(key);
+    if (found === undefined) {
+      const cell = cellsByKey.get(key);
+      found = cell === undefined ? [] : index.direct(cell);
+      directOf.set(key, found);
     }
-    stack.delete(key);
-    const result = [...found];
-    memo.set(key, result);
-    return result;
+    return found;
+  };
+  const upstream = (key: CellKey): readonly CellKey[] => {
+    if (findings.size === 0) return [];
+    return foldDepthFirst<CellKey, readonly CellKey[]>(
+      key,
+      memo,
+      [],
+      (at) => direct(at).filter((precedent) => !findings.has(precedent)),
+      // `deeper[i]` belongs to the i-th unflagged precedent; precedent order is kept, as the recursion kept it.
+      (at, deeper) => {
+        const found = new Set<CellKey>();
+        let child = 0;
+        for (const precedent of direct(at)) {
+          if (findings.has(precedent)) found.add(precedent);
+          else for (const flagged of deeper[child++] ?? []) found.add(flagged);
+        }
+        return [...found];
+      },
+    );
   };
 
   const entries: CellTrustEntry[] = [];
@@ -195,7 +214,7 @@ export function buildLedger(
       const address = index.address(cell);
       // `address` is always defined: buildParityInstance adds one HF sheet per model sheet.
       const engineValue: CellScalar = address === undefined ? null : toScalar(hf.getCellValue(address));
-      const precedents = upstream(key, new Set());
+      const precedents = upstream(key);
       const excelValue = cell.cached;
       const absDelta =
         typeof excelValue === "number" && typeof engineValue === "number"

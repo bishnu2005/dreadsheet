@@ -1,7 +1,7 @@
 "use client";
 
 import { Check, Plus, X } from "lucide-react";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { CellKey } from "@/core/contracts";
 import type { CompiledRule, RuleOutcome } from "@/worker/protocol";
 import { cellOperand, expandRange, formatCount, splitKey } from "../format";
@@ -20,6 +20,8 @@ interface Props {
   readonly onToggle: (id: string) => void;
   readonly onRemove: (id: string) => void;
   readonly onFocusFailure: (ruleId: string) => void;
+  /** Scrolls the grid to a rule's cell and marks it in red ink. */
+  readonly onJump: (key: CellKey) => void;
 }
 
 function Status({ outcome, onOpen }: { readonly outcome: RuleOutcome | undefined; readonly onOpen: () => void }) {
@@ -68,6 +70,9 @@ export default function RulesPanel(props: Props) {
               const outcome = result?.outcomes.find((candidate) => candidate.ruleId === row.spec.id);
               const broken = outcome?.kind === "failed";
               const focused = props.focusedRuleId === row.spec.id;
+              const subjectKey = row.compiled.ok ? row.compiled.subjectKey : undefined;
+              const sentence = row.compiled.ok ? describeRule(view, row.compiled.ast) : row.spec.text;
+              const sentenceClass = `text-sm leading-snug font-semibold ${broken ? "text-red-ink" : ""}`;
               return (
                 <li key={row.spec.id} className={`flex items-start gap-2 py-2 ${focused ? "bg-red-wash" : ""}`}>
                   <input
@@ -79,12 +84,20 @@ export default function RulesPanel(props: Props) {
                     className="mt-1 size-4 shrink-0 accent-ink"
                   />
                   <div className={`min-w-0 flex-1 ${row.enabled ? "" : "text-pencil"}`}>
-                    <p
-                      className={`text-sm leading-snug font-semibold ${broken ? "text-red-ink" : ""}`}
-                      title={row.compiled.ok ? row.compiled.canonical : row.spec.text}
-                    >
-                      {row.compiled.ok ? describeRule(view, row.compiled.ast) : row.spec.text}
-                    </p>
+                    {subjectKey !== undefined ? (
+                      <button
+                        type="button"
+                        onClick={() => props.onJump(subjectKey)}
+                        title={`${row.compiled.ok ? row.compiled.canonical : row.spec.text}\nShow ${subjectKey} in the grid`}
+                        className={`nb-focus block w-full text-left hover:underline ${sentenceClass}`}
+                      >
+                        {sentence}
+                      </button>
+                    ) : (
+                      <p className={sentenceClass} title={row.compiled.ok ? row.compiled.canonical : row.spec.text}>
+                        {sentence}
+                      </p>
+                    )}
                     <p className="text-[11px] text-pencil tabular-nums">
                       {row.spec.id} · {row.spec.origin === "inferred" ? "suggested" : "yours"}
                     </p>
@@ -123,6 +136,12 @@ const KINDS: readonly { readonly kind: Kind; readonly label: string }[] = [
 
 const ANY_INPUT = "";
 
+/** Formula cells listed in the output menu; any other one is picked through the grid selection. */
+const MAX_OUTPUT_OPTIONS = 2_000;
+
+/** Inputs listed in the input menu, for the same reason. */
+const MAX_INPUT_OPTIONS = 2_000;
+
 function RuleBuilder({
   view,
   rules,
@@ -136,11 +155,28 @@ function RuleBuilder({
   readonly busy: boolean;
   readonly onAdd: (text: string) => Promise<CompiledRule | undefined>;
 }) {
-  const outputs = [...view.cells.entries()]
-    .filter(([key, cell]) => cell.formula !== undefined && view.trust.get(key)?.label !== "Unsupported")
-    .map(([key]) => key);
+  // Every formula cell can be an output; the menu lists the first MAX_OUTPUT_OPTIONS (a large
+  // workbook has tens of thousands), and "Use <cell>" picks any other one selected in the grid.
+  const allOutputs = useMemo(
+    () =>
+      new Set(
+        [...view.cells.entries()]
+          .filter(([key, cell]) => cell.formula !== undefined && view.trust.get(key)?.label !== "Unsupported")
+          .map(([key]) => key),
+      ),
+    [view],
+  );
   const firstSubject = rules.map((row) => (row.compiled.ok ? row.compiled.subjectKey : undefined)).find((key) => key !== undefined);
-  const [output, setOutput] = useState<CellKey | "">(firstSubject ?? outputs[0] ?? "");
+  const [output, setOutput] = useState<CellKey | "">(() => firstSubject ?? allOutputs.values().next().value ?? "");
+  const outputs = useMemo(() => {
+    const listed: CellKey[] = [];
+    for (const key of allOutputs) {
+      if (listed.length >= MAX_OUTPUT_OPTIONS) break;
+      listed.push(key);
+    }
+    if (output !== "" && allOutputs.has(output) && !listed.includes(output)) listed.push(output);
+    return listed;
+  }, [allOutputs, output]);
   const [input, setInput] = useState<string>(ANY_INPUT);
   const [kind, setKind] = useState<Kind>("noError");
   const [bound, setBound] = useState("0");
@@ -150,7 +186,7 @@ function RuleBuilder({
   const [pending, setPending] = useState(false);
 
   const operand = (key: CellKey): string => view.names.get(key) ?? cellOperand(key);
-  const selectedOutput = selected !== undefined && selected !== output && outputs.includes(selected) ? selected : undefined;
+  const selectedOutput = selected !== undefined && selected !== output && allOutputs.has(selected) ? selected : undefined;
 
   let body: string | undefined;
   let problem: string | undefined;
@@ -220,11 +256,13 @@ function RuleBuilder({
           className={`${FIELD} max-w-[12rem]`}
         >
           <option value={ANY_INPUT}>any input</option>
-          {view.inputs.map((candidate) => (
-            <option key={candidate.key} value={candidate.key}>
-              {cellTitle(view, candidate.key)}
-            </option>
-          ))}
+          {view.inputs
+            .filter((candidate, i) => i < MAX_INPUT_OPTIONS || candidate.key === input)
+            .map((candidate) => (
+              <option key={candidate.key} value={candidate.key}>
+                {cellTitle(view, candidate.key)}
+              </option>
+            ))}
         </select>
         <span>{kind === "monotonic" ? "rises," : "changes,"}</span>
       </div>

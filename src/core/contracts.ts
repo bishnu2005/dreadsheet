@@ -13,16 +13,29 @@
  * - Workbook bytes cross the worker boundary as ArrayBuffer (transferable).
  */
 
-export const CONTRACTS_VERSION = "1.2.0" as const;
+export const CONTRACTS_VERSION = "1.3.0" as const;
 
 // ---------------------------------------------------------------------------
 // Limits and fixed settings
 // ---------------------------------------------------------------------------
 
+// Upload limits: the single source of truth. 1.3.0 raised them from 5 MB,
+// 20 sheets, and 10,000 non-empty cells, and added these three exports.
+
+/** Largest accepted `.xlsx` package: 15 MB (15,728,640 bytes). */
+export const MAX_FILE_BYTES = 15 * 1024 * 1024;
+
+/** Most worksheets an accepted workbook may hold. Chart sheets do not count. */
+export const MAX_SHEETS = 50;
+
+/** Most non-empty cells (values and formulas, over every sheet) an accepted workbook may hold. */
+export const MAX_CELLS = 100_000;
+
+/** The same limits under their pre-1.3.0 names. Derived from the constants above; do not edit here. */
 export const UPLOAD_LIMITS = Object.freeze({
-  maxBytes: 5 * 1024 * 1024,
-  maxSheets: 20,
-  maxNonEmptyCells: 10_000,
+  maxBytes: MAX_FILE_BYTES,
+  maxSheets: MAX_SHEETS,
+  maxNonEmptyCells: MAX_CELLS,
 });
 
 /** Fixed fast-check seed used in Demo and CI mode. */

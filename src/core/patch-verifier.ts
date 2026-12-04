@@ -14,6 +14,15 @@
  *   argument that is `<= 0` under the counterexample, `> 0` in the workbook as
  *   loaded, and clears the error when given its loaded value back
  *   -> `IF(<argument><=0,<fallback>,<expr>)`
+ * - `#NUM!` from `IRR(<values>)` over a range or name: IRR needs at least one
+ *   negative and one positive cash flow, and its Newton-Raphson search can
+ *   still fail to converge when they exist. The guard tests the sign change
+ *   explicitly and gives only the IRR call a convergence fallback:
+ *   `IF(AND(MIN(<values>)<0,MAX(<values>)>0),<expr with IFERROR(IRR(...),<fallback>)>,<fallback>)`.
+ *   This is the one place an IFERROR appears. It wraps the IRR call alone,
+ *   after the explicit guard, so an error inside the cash flows still shows
+ *   (MIN and MAX return it first) and the rest of the expression is unmasked.
+ *   The guard must clear the counterexample and give back the loaded value.
  * - a numeric bound crossing: `MAX(<lower>,<expr>)` for `>=`,
  *   `MIN(<upper>,<expr>)` for `<=`, nested inside every `IF` guard
  * A Bound failure whose subject is an error under the counterexample gets the
@@ -23,10 +32,11 @@
  * Verifier: rebuilds two private HF_Instances from the WorkbookModel (one
  * as loaded, one with `afterFormula`), so the caller's instance is never
  * touched. It reruns the job on the original to recover each shrunk
- * counterexample, replays every one on the patched workbook, runs 200 fresh
- * seeded runs per rule there (Fix_Property), then compares every formula cell
- * of both workbooks on 200 seeded assignments where all rules pass on the
- * original (Preservation_Property).
+ * counterexample, replays every one on the patched workbook, runs fresh
+ * seeded runs per rule there (the job's `numRuns`, at least 200), which is
+ * the Fix_Property. The Preservation_Property then compares every formula
+ * cell of both workbooks in the workbook as loaded and on 200 seeded
+ * assignments, each time only where all rules pass on the original.
  *
  * Randomness comes only from seeded fast-check arbitraries; time only from
  * the injected clock.
@@ -39,6 +49,7 @@ import {
   HyperFormula,
   type RawCellContent,
   type SimpleCellAddress,
+  type SimpleCellRange,
 } from "hyperformula";
 import type { Clock } from "./clock";
 import type {
@@ -72,8 +83,17 @@ import { type PreflightFinding, scanFormula } from "./preflight-scanner";
 import { scalarEqual } from "./scalar";
 import { buildLedger } from "./trust-ledger";
 
-/** Fresh runs per rule for the Fix_Property, and assignments for the Preservation_Property (Requirement 14.2, 14.4). */
+/**
+ * Least fresh runs per rule for the Fix_Property, and the seeded assignments
+ * of the Preservation_Property (Requirement 14.2, 14.4). A job with a larger
+ * `numRuns` gets that many fresh runs, so a verified patch has already seen
+ * every run a re-audit with the same seed makes.
+ */
 export const VERIFY_NUM_RUNS = 200;
+
+/** Reason when no guard template clears a failure (one sentence, shown as is). */
+export const NO_AUTOMATIC_GUARD =
+  "No automatic guard available: no boundary condition cleared the counterexample while preserving loaded outputs.";
 
 /**
  * ExcelJS 4.4 exposes no runtime version. `package.json` pins `exceljs` to
@@ -490,11 +510,26 @@ class Scratch {
 
 type Fix =
   | { readonly kind: "guard"; readonly condition: string; readonly because: string }
-  | { readonly kind: "clamp"; readonly fn: "MAX" | "MIN"; readonly bound: number };
+  | { readonly kind: "clamp"; readonly fn: "MAX" | "MIN"; readonly bound: number }
+  /** `IRR(<values>)` at `start..end` of `beforeFormula`: sign-change guard plus a convergence fallback. */
+  | { readonly kind: "irr"; readonly start: number; readonly end: number; readonly values: string };
 
-type Outcome = Fix | { readonly kind: "miss"; readonly why: string };
+/** `sentence`, when set, is the whole reason; otherwise the reason names the rule and `why`. */
+type Outcome = Fix | { readonly kind: "miss"; readonly why: string; readonly sentence?: string };
 
 const miss = (why: string): Outcome => ({ kind: "miss", why });
+
+/** A cell, range, or defined-name reference; not a number, string, error, or array literal. */
+const REFERENCE_TEXT = /^(?:'(?:[^']|'')+'!|[A-Za-z_\\\u00C0-\uFFFF][\w.\u00C0-\uFFFF]*!)?[A-Za-z_\\$\u00C0-\uFFFF][\w.$\u00C0-\uFFFF]*(?::[\w.$\u00C0-\uFFFF]+)?$/;
+
+const NUMBER_LITERAL_TEXT = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/** An IRR guess the template keeps: absent, or a number literal (a cell guess could hide a bad guess). */
+function isLiteralGuess(node: FormulaNode | undefined, source: string): boolean {
+  if (node === undefined || node.kind === "empty") return true;
+  const inner = node.kind === "prefix" ? node.operand : node;
+  return inner.kind === "leaf" && NUMBER_LITERAL_TEXT.test(source.slice(inner.start, inner.end));
+}
 
 type RuleShape =
   | { readonly kind: "noErrors" }
@@ -609,7 +644,37 @@ class Analyzer {
     );
   }
 
-  /** Requirement 13.2: `IF(<argument><=0,...)` for the argument that makes a function return `#NUM!`. */
+  /**
+   * `IRR(<values>)` that returns `#NUM!` under the counterexample: guard the
+   * sign change and give this call alone a convergence fallback. Only when the
+   * guarded call is not an error under the counterexample and, where the
+   * loaded workbook computes a value, gives back exactly that value.
+   */
+  private irrGuard(call: FormulaNode & { readonly kind: "call" }, counterexample: FuzzAssignment): Fix | undefined {
+    if (call.name.toUpperCase() !== "IRR" || call.args.length < 1 || call.args.length > 2) return undefined;
+    const [values, guess] = call.args;
+    const source = this.subject.cell.formula;
+    const valuesText = this.text(values);
+    if (values.kind !== "leaf" || !REFERENCE_TEXT.test(valuesText) || !isLiteralGuess(guess, source)) return undefined;
+    const callText = this.text(call);
+    const fallback = "0";
+    const guarded = `IF(AND(MIN(${valuesText})<0,MAX(${valuesText})>0),IFERROR(${callText},${fallback}),${fallback})`;
+
+    this.scratch.use(counterexample);
+    if (isCellError(this.scratch.evaluate(guarded, this.subject.sheet))) return undefined;
+    this.scratch.use(undefined);
+    const loaded = this.scratch.evaluate(callText, this.subject.sheet);
+    const loadedGuarded = this.scratch.evaluate(guarded, this.subject.sheet);
+    this.scratch.use(counterexample);
+    if (loaded === undefined || loadedGuarded === undefined) return undefined;
+    if (!isCellError(loaded) && !scalarEqual(loaded, loadedGuarded)) return undefined;
+    return { kind: "irr", start: call.start, end: call.end, values: valuesText };
+  }
+
+  /**
+   * Requirement 13.2: `IF(<argument><=0,...)` for the argument that makes a
+   * function return `#NUM!`, or the IRR sign-change guard for `IRR(<values>)`.
+   */
   private argumentGuard(counterexample: FuzzAssignment): Outcome {
     this.scratch.use(counterexample);
     const calls = nodesOf(this.subject.root).filter((node) => node.kind === "call");
@@ -617,6 +682,9 @@ class Analyzer {
       if (call.kind !== "call") continue;
       const result = this.evaluate(call);
       if (!isCellError(result) || result.code !== "#NUM!") continue;
+      const irr = this.irrGuard(call, counterexample);
+      if (irr !== undefined) return irr;
+      this.scratch.use(counterexample);
       const values = call.args.map((arg) => (arg.kind === "empty" ? null : this.evaluate(arg)));
       if (values.some((value) => isCellError(value))) continue; // the error comes from an argument
       const candidates = call.args.filter((arg, i) => arg.kind !== "empty" && (numeric(values[i]) ?? 1) <= 0);
@@ -636,10 +704,11 @@ class Analyzer {
           because: `instead of letting ${call.name} return #NUM!`,
         };
       }
-      return miss(
-        `${call.name} returns #NUM! under the counterexample, but no argument of it that is <= 0 there ` +
-          "is > 0 in the workbook as loaded and clears the error",
-      );
+      return {
+        kind: "miss",
+        why: `${call.name} returns #NUM! under the counterexample and no argument guard clears it`,
+        sentence: NO_AUTOMATIC_GUARD,
+      };
     }
     return miss(`${this.subject.label} is #NUM! under the counterexample, but no function call written in its formula raises it`);
   }
@@ -660,13 +729,27 @@ function addRule(ruleIds: string[], ruleId: string): string[] {
   return ruleIds.includes(ruleId) ? ruleIds : [...ruleIds, ruleId];
 }
 
+interface PlannedIrr {
+  readonly start: number;
+  readonly end: number;
+  readonly values: string;
+  readonly ruleIds: string[];
+}
+
 /** Collects the fixes of every failure on one cell into one formula (Requirement 13.4, 13.6). */
 class PatchPlan {
   private readonly guards: PlannedGuard[] = [];
+  private readonly irrs: PlannedIrr[] = [];
   private lower: PlannedClamp | undefined;
   private upper: PlannedClamp | undefined;
 
   add(fix: Fix, ruleId: string): void {
+    if (fix.kind === "irr") {
+      const index = this.irrs.findIndex((irr) => irr.start === fix.start && irr.end === fix.end);
+      if (index < 0) this.irrs.push({ start: fix.start, end: fix.end, values: fix.values, ruleIds: [ruleId] });
+      else this.irrs[index] = { ...this.irrs[index], ruleIds: addRule(this.irrs[index].ruleIds, ruleId) };
+      return;
+    }
     if (fix.kind === "guard") {
       const index = this.guards.findIndex((guard) => guard.condition === fix.condition);
       if (index < 0) this.guards.push({ condition: fix.condition, because: fix.because, ruleIds: [ruleId] });
@@ -683,11 +766,21 @@ class PatchPlan {
     }
   }
 
-  /** Clamps around the original expression, then `IF` guards around them, first guard outermost. */
+  /**
+   * Inside out: each guarded IRR call gets its convergence fallback in place,
+   * clamps wrap the expression, each IRR sign-change guard wraps that, and the
+   * `IF` guards go outermost, first guard outermost. `expression` is the
+   * original formula, whose offsets the IRR spans use.
+   */
   formula(expression: string, fallback: string): string {
     let formula = expression;
+    for (const irr of [...this.irrs].sort((a, b) => b.start - a.start)) {
+      formula = `${formula.slice(0, irr.start)}IFERROR(${formula.slice(irr.start, irr.end)},${fallback})${formula.slice(irr.end)}`;
+    }
     if (this.lower !== undefined) formula = `MAX(${formatNumber(this.lower.bound)},${formula})`;
     if (this.upper !== undefined) formula = `MIN(${formatNumber(this.upper.bound)},${formula})`;
+    const signChecks = [...new Set(this.irrs.map((irr) => irr.values))];
+    for (const values of signChecks.reverse()) formula = `IF(AND(MIN(${values})<0,MAX(${values})>0),${formula},${fallback})`;
     for (const guard of [...this.guards].reverse()) formula = `IF(${guard.condition},${fallback},${formula})`;
     return formula;
   }
@@ -697,6 +790,12 @@ class PatchPlan {
     const clauses = this.guards.map(
       (guard) => `return ${fallback} when ${guard.condition} ${guard.because} (${rulesPhrase(guard.ruleIds)})`,
     );
+    for (const irr of this.irrs) {
+      clauses.push(
+        `return ${fallback} when the cash flows in ${irr.values} have no sign change or IRR does not converge, ` +
+          `instead of letting IRR return #NUM! (${rulesPhrase(irr.ruleIds)})`,
+      );
+    }
     if (this.lower !== undefined) {
       clauses.push(`keep ${subject} at or above ${formatNumber(this.lower.bound)} with MAX (${rulesPhrase(this.lower.ruleIds)})`);
     }
@@ -721,6 +820,16 @@ function acceptedByEngine(scratch: Scratch, formula: string, sheet: number): boo
   return !(raw instanceof DetailedCellError && (raw.type === ErrorType.NAME || raw.type === ErrorType.ERROR));
 }
 
+export interface SynthesisOptions {
+  /**
+   * An HF_Instance built from `model` to evaluate guard candidates in, such as
+   * the caller's own. The synthesizer writes counterexample inputs into it and
+   * writes every input cell's content back before returning. Without one, a
+   * private instance is built and destroyed.
+   */
+  readonly hf?: HfInstance;
+}
+
 /**
  * Proposes one patch for the failures of one rule subject (Requirement 13).
  *
@@ -736,6 +845,7 @@ export function synthesizePatch(
   failures: readonly FuzzFailureReport[],
   rules: readonly EarsRuleAst[],
   guardFallback?: number,
+  options: SynthesisOptions = {},
 ): SynthesisResult {
   const ruleIds = [...new Set(failures.map((failure) => failure.ruleId))];
   const cannot = (why: string): SynthesisResult => ({ reason: `DreadSheet cannot patch ${rulesPhrase(ruleIds)} because ${why}.` });
@@ -789,13 +899,14 @@ export function synthesizePatch(
   const divisor = top.kind === "binary" && top.op === "/" && hasNonNegativeBound ? top.right : undefined;
 
   let hf: HfInstance;
+  const ownInstance = options.hf === undefined;
   try {
-    hf = buildParityInstance(model, { cachedOnly: new Set(findingsOf(model).keys()) });
+    hf = options.hf ?? buildParityInstance(model, { cachedOnly: new Set(findingsOf(model).keys()) });
   } catch (error) {
     return cannot(`HyperFormula could not rebuild the workbook: ${errorText(error)}`);
   }
+  const scratch = new Scratch(hf, cells);
   try {
-    const scratch = new Scratch(hf, cells);
     const sheet = hf.getSheetId(cell.ref.sheet);
     if (sheet === undefined) return cannot(`sheet ${cell.ref.sheet} is missing from the HF_Instance`);
     const analyzer = new Analyzer(scratch, { key: subjectKey, label, cell: { ...cell, formula }, sheet, root, divisor });
@@ -810,7 +921,9 @@ export function synthesizePatch(
           : shape.kind === "bound"
             ? analyzer.bound(shape.op, shape.value, failure.counterexample)
             : miss("only No_Errors and Bound rules have guard templates");
-      if (outcome.kind === "miss") return { reason: `DreadSheet has no guard for rule ${rule.id} because ${outcome.why}.` };
+      if (outcome.kind === "miss") {
+        return { reason: outcome.sentence ?? `DreadSheet has no guard for rule ${rule.id} because ${outcome.why}.` };
+      }
       plan.add(outcome, rule.id);
     }
     const afterFormula = plan.formula(formula, fallback);
@@ -828,7 +941,8 @@ export function synthesizePatch(
       },
     };
   } finally {
-    hf.destroy();
+    if (ownInstance) hf.destroy();
+    else scratch.use(undefined); // the caller's instance ends with every input as loaded
   }
 }
 
@@ -913,14 +1027,55 @@ interface ComparedCell {
   readonly patched: SimpleCellAddress;
 }
 
-function comparedCells(original: Rebuilt, patched: Rebuilt): ComparedCell[] {
+function isRangeTarget(target: SimpleCellAddress | SimpleCellRange): target is SimpleCellRange {
+  return "start" in target && "end" in target;
+}
+
+function targetId(target: SimpleCellAddress | SimpleCellRange): string {
+  return isRangeTarget(target)
+    ? `${target.start.sheet}:${target.start.row}:${target.start.col}:${target.end.row}:${target.end.col}`
+    : `${target.sheet}:${target.row}:${target.col}`;
+}
+
+/**
+ * HF addresses (`sheet:row:col`) of the patched cell and every cell that
+ * depends on it, through ranges and defined names. Only these can differ
+ * between the two workbooks: every other cell has the same formula and the
+ * same inputs. `undefined` when HyperFormula cannot list dependents.
+ */
+function affectedAddresses(hf: HfInstance, target: SimpleCellAddress): Set<string> | undefined {
+  const reached = new Set<string>([targetId(target)]);
+  const seen = new Set<string>();
+  const pending: (SimpleCellAddress | SimpleCellRange)[] = [target];
+  try {
+    for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+      const id = targetId(next);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      for (const dependent of hf.getCellDependents(next)) {
+        if (!isRangeTarget(dependent) && dependent.sheet >= 0) reached.add(targetId(dependent));
+        pending.push(dependent);
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return reached;
+}
+
+/** Formula cells to compare: the patched cell and its dependents, or every formula cell as a fallback. */
+function comparedCells(original: Rebuilt, patched: Rebuilt, target: WorkbookCell): ComparedCell[] {
+  const start = hfAddress(original.hf, target);
+  const affected = start === undefined ? undefined : affectedAddresses(original.hf, start);
   const compared: ComparedCell[] = [];
   for (const sheet of original.model.sheets) {
     for (const cell of sheet.cells) {
       if (cell.formula === undefined) continue;
       const a = hfAddress(original.hf, cell);
       const b = hfAddress(patched.hf, cell);
-      if (a !== undefined && b !== undefined) compared.push({ key: cellKey(cell), original: a, patched: b });
+      if (a === undefined || b === undefined) continue;
+      if (affected !== undefined && !affected.has(targetId(a))) continue;
+      compared.push({ key: cellKey(cell), original: a, patched: b });
     }
   }
   return compared;
@@ -936,35 +1091,75 @@ function describeChanges(changes: readonly Change[]): string {
 
 type PreservationOutcome = { readonly holds: true } | { readonly holds: false; readonly failure: FuzzFailureReport };
 
+/** Values both workbooks hold now for `cells` that are not Scalar_Equal. */
+function changedCells(original: Rebuilt, patched: Rebuilt, cells: readonly ComparedCell[]): Change[] {
+  const changes: Change[] = [];
+  for (const cell of cells) {
+    const a = toScalar(original.hf.getCellValue(cell.original));
+    const b = toScalar(patched.hf.getCellValue(cell.patched));
+    if (!scalarEqual(a, b)) changes.push({ key: cell.key, before: a, after: b });
+  }
+  return changes;
+}
+
+/** Numeric loaded values of the job inputs, as the assignment of a failure found in the workbook as loaded. */
+function loadedAssignment(original: Rebuilt, config: FuzzJobConfig): FuzzAssignment {
+  const cells = cellsByKey(original.model);
+  const assignment: Record<CellKey, number> = {};
+  for (const input of config.inputs) {
+    const key: CellKey = `${input.ref.sheet}!${input.ref.address}`;
+    const cell = cells.get(key);
+    const address = cell === undefined ? undefined : hfAddress(original.hf, cell);
+    const value = address === undefined ? undefined : toScalar(original.hf.getCellValue(address));
+    if (typeof value === "number") assignment[key] = value;
+  }
+  return assignment;
+}
+
 /**
  * Preservation_Property (Requirement 14.3, 14.6): on every generated
- * assignment where all rules pass on the original workbook, every formula
- * cell of the patched workbook is Scalar_Equal to the original. Stops at the
- * first assignment with a changed value, without shrinking.
+ * assignment where all rules pass on the original workbook, and in the
+ * workbook as loaded when all rules pass there, every formula cell of the
+ * patched workbook is Scalar_Equal to the original. Stops at the first
+ * assignment with a changed value, without shrinking. Only the patched cell
+ * and its dependents are compared; no other cell can change.
  */
 function checkPreservation(
   original: Rebuilt,
   patched: Rebuilt,
   patch: PatchProposal,
+  target: WorkbookCell,
   config: FuzzJobConfig,
 ): PreservationOutcome | PatchVerifyError {
   const before = assignmentChecker(original.model, original.hf, original.ledger, config);
   if (isFuzzPreError(before)) return fromPreError(patch.patchId, before);
   const after = assignmentChecker(patched.model, patched.hf, patched.ledger, config);
   if (isFuzzPreError(after)) return fromPreError(patch.patchId, after);
-  const cells = comparedCells(original, patched);
+  const cells = comparedCells(original, patched, target);
+  const changedReport = (assignment: FuzzAssignment, changes: readonly Change[], where: string, run: Pick<FuzzFailureReport, "seed" | "path" | "numRuns">): FuzzFailureReport => {
+    const observed: Record<CellKey, CellScalar> = {};
+    for (const change of changes) observed[change.key] = change.after;
+    return {
+      jobId: config.jobId,
+      ruleId: patch.ruleId,
+      ...run,
+      numShrinks: 0,
+      counterexample: assignment,
+      observed,
+      shrinkTrace: [{ depth: 0, assignment, failed: true }],
+      precedents: [],
+      errorMessage:
+        `Patch ${patch.patchId} changes ${describeChanges(changes)} ` +
+        `${where} where every checked rule passes on the original workbook.`,
+    };
+  };
 
   let found: Change[] = [];
   const property = fc.property(before.assignments, (assignment) => {
     before.write(assignment);
     after.write(assignment);
     if (!before.allRulesPass()) return true;
-    const changes: Change[] = [];
-    for (const cell of cells) {
-      const a = toScalar(original.hf.getCellValue(cell.original));
-      const b = toScalar(patched.hf.getCellValue(cell.patched));
-      if (!scalarEqual(a, b)) changes.push({ key: cell.key, before: a, after: b });
-    }
+    const changes = changedCells(original, patched, cells);
     if (changes.length > 0) found = changes;
     return changes.length === 0;
   });
@@ -981,26 +1176,8 @@ function checkPreservation(
         return verifyError(patch.patchId, "ENGINE_FAILED", `Checking preservation for patch ${patch.patchId} failed: ${why}`);
       }
       const [assignment] = details.counterexample;
-      const observed: Record<CellKey, CellScalar> = {};
-      for (const change of found) observed[change.key] = change.after;
-      return {
-        holds: false,
-        failure: {
-          jobId: config.jobId,
-          ruleId: patch.ruleId,
-          seed: details.seed,
-          path: details.counterexamplePath,
-          numRuns: details.numRuns,
-          numShrinks: 0,
-          counterexample: assignment,
-          observed,
-          shrinkTrace: [{ depth: 0, assignment, failed: true }],
-          precedents: [],
-          errorMessage:
-            `Patch ${patch.patchId} changes ${describeChanges(found)} ` +
-            "on an assignment where every checked rule passes on the original workbook.",
-        },
-      };
+      const run = { seed: details.seed, path: details.counterexamplePath, numRuns: details.numRuns };
+      return { holds: false, failure: changedReport(assignment, found, "on an assignment", run) };
     }
     if (details.interrupted) {
       return verifyError(
@@ -1009,11 +1186,17 @@ function checkPreservation(
         `The ${before.timeLimitMs} ms time limit stopped the preservation check of patch ${patch.patchId}, so it is not verified.`,
       );
     }
-    return { holds: true };
   } finally {
     before.restore();
     after.restore();
   }
+
+  // The workbook as loaded: both instances hold the loaded inputs again.
+  if (!before.allRulesPass()) return { holds: true }; // the loaded state is itself a failure the patch must change
+  const loadedChanges = changedCells(original, patched, cells);
+  if (loadedChanges.length === 0) return { holds: true };
+  const run = { seed: before.seed, path: "", numRuns: 0 };
+  return { holds: false, failure: changedReport(loadedAssignment(original, config), loadedChanges, "in the workbook as loaded,", run) };
 }
 
 function interrupted(patch: PatchProposal, config: FuzzJobConfig, stage: string): PatchVerifyError {
@@ -1028,6 +1211,7 @@ function runVerification(
   original: Rebuilt,
   patched: Rebuilt,
   patch: PatchProposal,
+  target: WorkbookCell,
   config: FuzzJobConfig,
   now: Clock,
 ): VerificationReceipt | PatchVerifyError {
@@ -1036,12 +1220,15 @@ function runVerification(
   if (isFuzzPreError(baseline)) return fromPreError(patch.patchId, baseline);
   if (baseline.interrupted) return interrupted(patch, config, "the fuzz job on the original workbook");
 
+  // As many fresh runs as the job itself (at least VERIFY_NUM_RUNS): a re-audit with the same
+  // seed, inputs, and rules makes exactly these runs, so it cannot find a break this check missed.
+  const freshRuns = Math.max(VERIFY_NUM_RUNS, config.numRuns);
   const changes = ledgerChanges(original.ledger, patched.ledger);
   const receipt = (passed: boolean, remainingFailure?: FuzzFailureReport): VerificationReceipt => ({
     patchId: patch.patchId,
     sourceSha256: original.model.sha256,
     seed: baseline.seed,
-    numRuns: VERIFY_NUM_RUNS,
+    numRuns: freshRuns,
     ruleIdsChecked: config.rules.map((rule) => rule.id),
     passed,
     ...(remainingFailure === undefined ? {} : { remainingFailure }),
@@ -1060,14 +1247,14 @@ function runVerification(
     if (!isReplayMiss(replayed)) return receipt(false, replayed);
   }
 
-  // Fix_Property, part 2: 200 fresh runs with the job seed for every rule.
-  const verifyConfig: FuzzJobConfig = { ...config, numRuns: VERIFY_NUM_RUNS };
-  const fresh = runFuzzJob(patched.model, patched.hf, patched.ledger, verifyConfig, now);
+  // Fix_Property, part 2: fresh runs with the job seed for every rule.
+  const fresh = runFuzzJob(patched.model, patched.hf, patched.ledger, { ...config, numRuns: freshRuns }, now);
   if (isFuzzPreError(fresh)) return fromPreError(patch.patchId, fresh);
   if (fresh.failures.length > 0) return receipt(false, fresh.failures[0]);
   if (fresh.interrupted) return interrupted(patch, config, "the fresh runs on the patched workbook");
 
-  const preservation = checkPreservation(original, patched, patch, verifyConfig);
+  // Preservation_Property: VERIFY_NUM_RUNS seeded assignments, then the workbook as loaded.
+  const preservation = checkPreservation(original, patched, patch, target, { ...config, numRuns: VERIFY_NUM_RUNS });
   if ("code" in preservation) return preservation;
   return preservation.holds ? receipt(true) : receipt(false, preservation.failure);
 }
@@ -1105,7 +1292,7 @@ export async function verifyPatch(
       const key = cellKey(target.cell);
       return verifyError(patch.patchId, "INVALID_PATCH", `HyperFormula cannot parse ${patch.afterFormula} for ${key}.`, key);
     }
-    return runVerification(original, patched, patch, config, now);
+    return runVerification(original, patched, patch, target.cell, config, now);
   } finally {
     for (const { hf } of built) hf.destroy();
   }

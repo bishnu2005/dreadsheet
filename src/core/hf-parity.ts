@@ -79,7 +79,7 @@ function cellContent(cell: WorkbookCell, cachedOnly: ReadonlySet<CellKey>): RawC
  * Builds one HF_Instance for a workbook model with exactly PARITY_CONFIG:
  * named expressions `TRUE`/`FALSE`, one HF sheet per `WorkbookSheet` (same
  * name, workbook order), every `NamedRange` as a global named expression,
- * then all cell contents in a single `hf.batch()` in sheet order.
+ * then all cell contents in one suspended evaluation, in sheet order.
  *
  * Throws if HyperFormula rejects a sheet name or defined name; the message
  * names the offending item. Callers read values only after this returns.
@@ -113,7 +113,12 @@ export function buildParityInstance(
     }
   }
 
-  hf.batch(() => {
+  // One suspended evaluation instead of `hf.batch()`: HyperFormula 3.5 re-scans every operation
+  // already in a batch's undo entry on each new write (UndoRedo.clearRedoStack), so a batch of n
+  // writes costs O(n^2), about 20 s for 100,000 cells. With `undoLimit: 0` the two give the same
+  // engine state; values are still read only after evaluation resumes.
+  hf.suspendEvaluation();
+  try {
     model.sheets.forEach((sheet, position) => {
       const sheetId = sheetIds[position];
       for (const cell of sheet.cells) {
@@ -122,7 +127,9 @@ export function buildParityInstance(
         hf.setCellContents({ sheet: sheetId, row: cell.ref.row - 1, col: cell.ref.col - 1 }, content);
       }
     });
-  });
+  } finally {
+    hf.resumeEvaluation();
+  }
 
   return hf;
 }

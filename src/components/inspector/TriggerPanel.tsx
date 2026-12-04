@@ -21,6 +21,8 @@ interface Props {
   readonly onAudit: () => void;
   readonly onCancel: () => void;
   readonly onFocusFailure: (ruleId: string) => void;
+  /** Scrolls the grid to a cell and marks it in red ink. */
+  readonly onJump: (key: CellKey) => void;
   readonly onStep: (step: number) => void;
   readonly onPlay: () => void;
   readonly onPause: () => void;
@@ -200,7 +202,11 @@ function Replay(props: Props & { readonly failure: FuzzFailureReport }) {
               const changed = previous !== undefined && previous[key] !== value;
               return (
                 <tr key={key} className="border-t border-grid">
-                  <td className="px-3 py-1">{cellTitle(view, key)}</td>
+                  <td className="px-3 py-1">
+                    <button type="button" onClick={() => props.onJump(key)} title={`Show ${key} in the grid`} className="nb-focus text-left hover:underline">
+                      {cellTitle(view, key)}
+                    </button>
+                  </td>
                   <td className={`px-3 py-1 text-right ${atMinimum ? "font-bold text-red-ink" : changed ? "font-bold" : ""}`}>
                     {value === undefined ? "" : formatScalar(value, view.cells.get(key)?.numFmt)}
                   </td>
@@ -218,9 +224,14 @@ function Replay(props: Props & { readonly failure: FuzzFailureReport }) {
             {[...failure.precedents, ...(subjectKey === undefined ? [] : [subjectKey])].map((key, i, chain) => (
               <li key={key}>
                 <div className={`flex gap-2 ${i === chain.length - 1 ? "font-bold" : ""}`}>
-                  <span className="min-w-0 flex-1 truncate" title={key}>
+                  <button
+                    type="button"
+                    onClick={() => props.onJump(key)}
+                    title={`Show ${key} in the grid`}
+                    className="nb-focus min-w-0 flex-1 truncate text-left hover:underline"
+                  >
                     {cellTitle(view, key)}
-                  </span>
+                  </button>
                   <span className="text-red-ink">{key in failure.observed ? formatScalar(failure.observed[key], view.cells.get(key)?.numFmt) : ""}</span>
                 </div>
                 {i < chain.length - 1 ? <ArrowDown size={12} className="text-pencil" aria-hidden /> : null}

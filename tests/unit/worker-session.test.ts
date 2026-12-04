@@ -4,12 +4,14 @@
  */
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import * as ExcelJS from "exceljs";
 import { afterEach, describe, expect, it } from "vitest";
 import { DEMO_SEED } from "../../src/core/contracts";
 import { isLoadError, loadWorkbook } from "../../src/core/workbook-adapter";
 import { inferDomain, isDateFormat } from "../../src/worker/inputs";
 import type { RuleSpec } from "../../src/worker/protocol";
-import { Session, SessionError } from "../../src/worker/session";
+import { MAX_INFERRED_RULES } from "../../src/worker/rules";
+import { MAX_INPUTS_PER_SUBJECT, Session, SessionError } from "../../src/worker/session";
 
 const FIXTURES_DIR = path.resolve(process.cwd(), "fixtures");
 const NUM_RUNS = 10_000;
@@ -141,7 +143,9 @@ describe("fuzz, verify, export", () => {
     expect(verified.receipt.seed).toBe(DEMO_SEED);
 
     const exported = await session.exportXlsx([candidate.patch.patchId]);
-    expect(exported.fileName).toBe("saas-runway.patched.xlsx");
+    expect(exported.fileName).toBe("saas-runway.verified.xlsx");
+    expect(exported.fullyPatched).toBe(true);
+    expect(exported.coverage).toMatchObject({ failures: 1, patched: 1, patchedRuleIds: ["I1"], unpatchedRuleIds: [] });
     expect(exported.receipts[0].patchedSha256).toMatch(/^[0-9a-f]{64}$/);
     const reloaded = await loadWorkbook(exported.bytes, exported.fileName);
     expect(isLoadError(reloaded)).toBe(false);
@@ -154,7 +158,7 @@ describe("fuzz, verify, export", () => {
     }
   });
 
-  it("finds TermMonths = 0 in loan-irr and reports IRR without a patch template", async () => {
+  it("guards PMT and IRR(range) in loan-irr, and a re-audit of the verified export finds no break", async () => {
     const { session, specs } = await loaded("loan-irr.xlsx");
     const done = await session.runFuzz(DEMO_SEED, NUM_RUNS, specs);
     const failed = done.outcomes.filter((outcome) => outcome.kind === "failed").map((outcome) => outcome.ruleId);
@@ -162,11 +166,56 @@ describe("fuzz, verify, export", () => {
     const payment = done.candidates.find((candidate) => candidate.subjectKey === "Loan!B4");
     expect(payment?.patch?.afterFormula).toBe("IF(TermMonths<=0,0,PMT(AnnualRate/12,TermMonths,-Principal))");
     const irr = done.candidates.find((candidate) => candidate.subjectKey === "Cashflows!E2");
-    expect(irr?.patch).toBeUndefined();
-    expect(irr?.reason).toMatch(/IRR returns #NUM!/);
-    if (payment?.patch === undefined) return;
-    const verified = await session.verify(payment.patch, payment.verifyConfig);
-    expect(verified.receipt.passed).toBe(true);
+    expect(irr?.patch?.afterFormula).toBe("IF(AND(MIN(B2:B7)<0,MAX(B2:B7)>0),IFERROR(IRR(B2:B7),0),0)");
+    if (payment?.patch === undefined || irr?.patch === undefined) return;
+
+    for (const candidate of [payment, irr]) {
+      if (candidate.patch === undefined) continue;
+      const verified = await session.verify(candidate.patch, candidate.verifyConfig);
+      expect(verified.receipt.passed, candidate.subjectKey).toBe(true);
+      // The Fix_Property re-fuzzes with every run of the audit, so a re-audit cannot find more.
+      expect(verified.receipt.numRuns).toBe(NUM_RUNS);
+      expect(verified.receipt.seed).toBe(DEMO_SEED);
+      expect(verified.preservationRuns).toBe(200);
+    }
+
+    const exported = await session.exportXlsx([payment.patch.patchId, irr.patch.patchId]);
+    expect(exported.fileName).toBe("loan-irr.verified.xlsx");
+    expect(exported.fullyPatched).toBe(true);
+    expect(exported.coverage).toMatchObject({ failures: 2, patched: 2, unpatchedRuleIds: [], seed: DEMO_SEED, numRuns: NUM_RUNS, rulesChecked: 3 });
+    expect(exported.coverage.preservedCells).toBe(exported.coverage.formulaCells);
+
+    const again = new Session();
+    sessions.push(again);
+    const reloaded = await again.load(exported.fileName, exported.bytes.slice(0));
+    expect(reloaded.ledger.every((entry) => entry.label === "Verified")).toBe(true);
+    const reaudit = await again.runFuzz(DEMO_SEED, NUM_RUNS, reloaded.rules.map((rule) => rule.spec));
+    expect(reaudit.outcomes.map((outcome) => outcome.kind)).toEqual(["passed", "passed", "passed"]);
+  });
+
+  it("names the export .partially-patched.xlsx while a broken rule has no verified patch", async () => {
+    const { session, specs } = await loaded("loan-irr.xlsx");
+    const done = await session.runFuzz(DEMO_SEED, NUM_RUNS, specs);
+    const payment = done.candidates.find((candidate) => candidate.subjectKey === "Loan!B4");
+    if (payment?.patch === undefined) throw new Error("no Payment patch");
+    await session.verify(payment.patch, payment.verifyConfig);
+    const exported = await session.exportXlsx([payment.patch.patchId]);
+    expect(exported.fileName).toBe("loan-irr.partially-patched.xlsx");
+    expect(exported.fullyPatched).toBe(false);
+    expect(exported.coverage).toMatchObject({ failures: 2, patched: 1, patchedRuleIds: ["I1"], unpatchedRuleIds: ["I2"] });
+  });
+
+  it("refuses to export before an audit, without a patch, and with a patch from an earlier audit", async () => {
+    const { session, specs } = await loaded("saas-runway.xlsx");
+    expect((await rejection(session.exportXlsx(["patch:none"]))).code).toBe("PATCH_NOT_VERIFIED");
+    const first = await session.runFuzz(DEMO_SEED, NUM_RUNS, specs);
+    const patch = first.candidates[0]?.patch;
+    if (patch === undefined) throw new Error("no patch");
+    await session.verify(patch, first.candidates[0].verifyConfig);
+    expect((await rejection(session.exportXlsx([]))).code).toBe("PATCH_NOT_VERIFIED");
+    // A new audit makes the earlier receipt stale.
+    await session.runFuzz(DEMO_SEED, NUM_RUNS, specs);
+    expect((await rejection(session.exportXlsx([patch.patchId]))).code).toBe("PATCH_NOT_VERIFIED");
   });
 
   it("passes the inferred SUM rules on ugly-edge-cases", async () => {
@@ -213,6 +262,59 @@ describe("fuzz, verify, export", () => {
     const fresh = await (await loaded("ugly-edge-cases.xlsx")).session.runFuzz(DEMO_SEED, 200, specs);
     expect(after.outcomes).toEqual(fresh.outcomes);
   });
+});
+
+describe("large workbooks", () => {
+  /** A summary sheet over a 1,248-row table: 12,500 non-empty cells, above the old 10,000-cell limit. */
+  async function largeBytes(): Promise<ArrayBuffer> {
+    const workbook = new ExcelJS.Workbook();
+    const last = 1_249;
+    const summary = workbook.addWorksheet("Summary");
+    const totals: [string, string][] = [
+      ["Total revenue", `SUM(Ledger!G2:G${last})`],
+      ["Total cost", `SUM(Ledger!H2:H${last})`],
+      ["Total profit", "B1-B2"],
+      ["Margin", "B3/B1"],
+      ["Average row margin", `AVERAGE(Ledger!J2:J${last})`],
+    ];
+    totals.forEach(([label, formula], i) => {
+      summary.getCell(i + 1, 1).value = label;
+      summary.getCell(i + 1, 2).value = { formula };
+    });
+    const ledger = workbook.addWorksheet("Ledger");
+    ["Region", "Product", "Units", "Price", "Unit Cost", "Discount", "Revenue", "Cost", "Profit", "Margin"].forEach(
+      (header, i) => (ledger.getCell(1, i + 1).value = header),
+    );
+    for (let r = 2; r <= last; r++) {
+      ledger.getRow(r).values = ["North", "Alpha", 10 + ((r * 37) % 900), 5 + (r % 40), 2 + (r % 17), (r % 10) / 100];
+      ledger.getCell(r, 7).value = { formula: `C${r}*D${r}*(1-F${r})` };
+      ledger.getCell(r, 8).value = { formula: `C${r}*E${r}` };
+      ledger.getCell(r, 9).value = { formula: `G${r}-H${r}` };
+      ledger.getCell(r, 10).value = { formula: `I${r}/G${r}` };
+    }
+    const bytes = new Uint8Array(await workbook.xlsx.writeBuffer());
+    const buffer = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(buffer).set(bytes);
+    return buffer;
+  }
+
+  it("loads 12,500 cells and audits every rule without a time-limit interruption, capping inputs per subject", async () => {
+    const session = new Session();
+    sessions.push(session);
+    const payload = await session.load("large.xlsx", await largeBytes());
+    expect(payload.model.nonEmptyCellCount).toBe(12_500);
+    // Only numbers some formula reads are inputs: the 4,992 Units, Price, Unit Cost, and Discount cells.
+    expect(payload.inputs).toHaveLength(4_992);
+    const done = await session.runFuzz(DEMO_SEED, NUM_RUNS, payload.rules.map((rule) => rule.spec));
+    expect(done.outcomes).toHaveLength(MAX_INFERRED_RULES);
+    expect(done.summary.interrupted).toBe(false);
+    expect(done.outcomes.some((outcome) => outcome.kind === "interrupted" || outcome.kind === "rejected")).toBe(false);
+    const margin = done.outcomes.find((outcome) => outcome.ruleId === "I1");
+    expect(margin).toMatchObject({ kind: "passed", runsCompleted: NUM_RUNS });
+    expect(done.scopes.find((scope) => scope.subjectKey === "Summary!B4")).toEqual({ subjectKey: "Summary!B4", reached: 4_992, fuzzed: MAX_INPUTS_PER_SUBJECT });
+    const rowMargin = done.outcomes.find((outcome) => outcome.ruleId === "I3");
+    expect(rowMargin?.kind).toBe("failed");
+  }, 120_000);
 });
 
 describe("domain inference", () => {

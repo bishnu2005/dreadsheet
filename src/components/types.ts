@@ -8,7 +8,7 @@ import type {
   WorkbookCell,
   WorkbookModel,
 } from "@/core/contracts";
-import type { CompiledRule, DetectedInput, ResponseOf, RuleSpec } from "@/worker/protocol";
+import type { CompiledRule, DetectedInput, ExportCoverage, ResponseOf, RuleSpec } from "@/worker/protocol";
 
 export type Screen = "landing" | "workspace";
 
@@ -61,18 +61,37 @@ export interface RunState {
 
 export type VerifyState =
   | { readonly status: "running" }
-  | { readonly status: "done"; readonly receipt: VerificationReceipt; readonly elapsedMs: number }
+  | {
+      readonly status: "done";
+      readonly receipt: VerificationReceipt;
+      /** Seeded assignments of the preservation check, besides the workbook as loaded. */
+      readonly preservationRuns: number;
+      readonly elapsedMs: number;
+    }
   | { readonly status: "error"; readonly code: string; readonly message: string };
 
+/** One export of the workbook with every verified patch, checked by re-loading the file. */
 export type ExportState =
   | { readonly status: "running" }
   | {
       readonly status: "done";
       readonly fileName: string;
+      readonly fullyPatched: boolean;
       readonly byteLength: number;
-      readonly receipt: VerificationReceipt;
+      readonly coverage: ExportCoverage;
+      readonly receipts: readonly VerificationReceipt[];
+      readonly elapsedMs: number;
     }
   | { readonly status: "error"; readonly code: string; readonly message: string };
+
+/** Broken rules of the last audit against the rules a verified patch covers. */
+export interface PatchCoverage {
+  readonly failures: number;
+  readonly patched: number;
+  /** Patch ids with a passing receipt, in candidate order: what an export writes. */
+  readonly verifiedPatchIds: readonly string[];
+  readonly unpatchedRuleIds: readonly string[];
+}
 
 /** Per-cell highlight state for the grid. */
 export interface Highlight {

@@ -3,7 +3,7 @@ import path from "node:path";
 import * as ExcelJS from "exceljs";
 import JSZip from "jszip";
 import { describe, expect, it, vi } from "vitest";
-import { CONTRACTS_VERSION, UPLOAD_LIMITS } from "../../src/core/contracts";
+import { CONTRACTS_VERSION, MAX_CELLS, MAX_FILE_BYTES, MAX_SHEETS, UPLOAD_LIMITS } from "../../src/core/contracts";
 import { sha256Hex } from "../../src/core/sha256";
 import {
   type ExcelCellLike,
@@ -31,16 +31,29 @@ function expectError(result: LoadResult | LoadError): LoadError {
   return result;
 }
 
-/** Workbook with `sheetCount` sheets and exactly `cellCount` numeric cells spread over them. */
+const builtWorkbooks = new Map<string, Promise<Uint8Array>>();
+
+/**
+ * Workbook with `sheetCount` sheets and exactly `cellCount` numeric cells spread over them.
+ * Memoized per shape: at the limits each one holds 100,000 cells. Callers get a fresh copy.
+ */
 async function workbookBytes(sheetCount: number, cellCount: number): Promise<Uint8Array> {
-  const workbook = new ExcelJS.Workbook();
-  const sheets = Array.from({ length: sheetCount }, (_, i) => workbook.addWorksheet(`S${i + 1}`));
-  for (let i = 0; i < cellCount; i++) {
-    const sheet = sheets[i % sheetCount];
-    const slot = Math.floor(i / sheetCount);
-    sheet.getCell(Math.floor(slot / 50) + 1, (slot % 50) + 1).value = 1;
+  const id = `${sheetCount}x${cellCount}`;
+  let built = builtWorkbooks.get(id);
+  if (built === undefined) {
+    built = (async () => {
+      const workbook = new ExcelJS.Workbook();
+      const sheets = Array.from({ length: sheetCount }, (_, i) => workbook.addWorksheet(`S${i + 1}`));
+      for (let i = 0; i < cellCount; i++) {
+        const sheet = sheets[i % sheetCount];
+        const slot = Math.floor(i / sheetCount);
+        sheet.getCell(Math.floor(slot / 50) + 1, (slot % 50) + 1).value = 1;
+      }
+      return new Uint8Array(await workbook.xlsx.writeBuffer());
+    })();
+    builtWorkbooks.set(id, built);
   }
-  return new Uint8Array(await workbook.xlsx.writeBuffer());
+  return (await built).slice();
 }
 
 /**
@@ -93,7 +106,16 @@ async function withParts(bytes: Uint8Array, parts: Record<string, string>): Prom
 }
 
 describe("upload limits", () => {
-  const { maxBytes, maxSheets, maxNonEmptyCells } = UPLOAD_LIMITS;
+  const maxBytes = MAX_FILE_BYTES;
+  const maxSheets = MAX_SHEETS;
+  const maxNonEmptyCells = MAX_CELLS;
+
+  it("exports the limits once: 15 MB, 50 sheets, 100,000 cells, with UPLOAD_LIMITS derived from them", () => {
+    expect(MAX_FILE_BYTES).toBe(15 * 1024 * 1024);
+    expect(MAX_SHEETS).toBe(50);
+    expect(MAX_CELLS).toBe(100_000);
+    expect(UPLOAD_LIMITS).toEqual({ maxBytes: MAX_FILE_BYTES, maxSheets: MAX_SHEETS, maxNonEmptyCells: MAX_CELLS });
+  });
 
   it("returns FILE_TOO_LARGE one byte over the limit, before ExcelJS sees the bytes", async () => {
     const error = expectError(await loadWorkbook(new Uint8Array(maxBytes + 1), "big.xlsx"));
@@ -161,12 +183,38 @@ describe("upload limits", () => {
       expect(model.formulaCount).toBe(1);
       expect(model.sheets[0].cells.find((c) => c.ref.address === "A2")?.cached).toBe("   ");
 
-      // 9,999 numbers + 1 formula + 1 whitespace string: over only if both special cells count.
+      // MAX_CELLS - 1 numbers + 1 formula + 1 whitespace string: over only if both special cells count.
       const over = expectError(await loadWorkbook(await mixedCellBytes(maxNonEmptyCells + 1), "mixed.xlsx"));
       expect(over.code).toBe("TOO_MANY_CELLS");
     },
     SLOW,
   );
+
+  it(
+    "rejects TOO_MANY_CELLS and TOO_MANY_SHEETS from the package census, before ExcelJS parses a sheet",
+    async () => {
+      const cells = await workbookBytes(maxSheets, maxNonEmptyCells + 1);
+      const sheets = await workbookBytes(maxSheets + 1, maxSheets + 1);
+      const load = spyOnXlsxLoad();
+      try {
+        const tooManyCells = expectError(await loadWorkbook(cells, "cells.xlsx"));
+        expect(tooManyCells.code).toBe("TOO_MANY_CELLS");
+        expect(tooManyCells.message).toContain("100,000");
+        const tooManySheets = expectError(await loadWorkbook(sheets, "sheets.xlsx"));
+        expect(tooManySheets.code).toBe("TOO_MANY_SHEETS");
+        expect(tooManySheets.message).toBe("sheets.xlsx has 51 worksheets; the limit is 50.");
+        expect(load).not.toHaveBeenCalled();
+      } finally {
+        load.mockRestore();
+      }
+    },
+    SLOW,
+  );
+
+  it("names the limit in the FILE_TOO_LARGE message", async () => {
+    const error = expectError(await loadWorkbook(new Uint8Array(maxBytes + 1), "big.xlsx"));
+    expect(error.message).toBe("big.xlsx is 15,728,641 bytes (15.0 MB); the limit is 15,728,640 bytes (15 MB).");
+  });
 
   it(
     "[unconfirmed assumption: sheets before cells] returns TOO_MANY_SHEETS when sheets and cells are both over",

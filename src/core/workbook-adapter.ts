@@ -2,7 +2,11 @@
  * Workbook_Adapter: `.xlsx` bytes -> WorkbookModel + HF_Instance + Trust_Ledger.
  *
  * Pipeline (Requirements 2-6):
- * 1. upload limits: bytes before ExcelJS, then sheets, then non-empty cells
+ * 1. upload limits (`MAX_FILE_BYTES`, `MAX_SHEETS`, `MAX_CELLS`), all before
+ *    any sheet is expanded: the byte length first, then the Workbook_Census
+ *    counts worksheets and non-empty cells from the package XML, all before
+ *    ExcelJS parses anything. After ExcelJS, the same limits are checked again
+ *    on what it parsed (sheets, then cells while reading, with an early exit).
  * 2. defensive parse: one failure boundary per cell
  * 3. package inspection (jszip): VBA project, pivot tables
  * 4. Preflight_Scanner over every formula
@@ -12,15 +16,16 @@
  * Input errors are returned as `LoadError`, never thrown.
  */
 import * as ExcelJS from "exceljs";
-import JSZip from "jszip";
 import {
   type CellKey,
   type CellRef,
   CONTRACTS_VERSION,
   type CellTrustEntry,
   type FormulaKind,
+  MAX_CELLS,
+  MAX_FILE_BYTES,
+  MAX_SHEETS,
   type NamedRange,
-  UPLOAD_LIMITS,
   type WorkbookCell,
   type WorkbookModel,
   type WorkbookSheet,
@@ -32,6 +37,7 @@ import { describeFinding, type PreflightFinding, scanFormula } from "./preflight
 import { normalizeScalar } from "./scalar";
 import { sha256Hex } from "./sha256";
 import { buildLedger } from "./trust-ledger";
+import { countNonEmptyCells, openPackage } from "./workbook-census";
 
 export interface LoadResult {
   readonly model: WorkbookModel;
@@ -68,7 +74,7 @@ export interface ExcelCellLike {
 export interface CellReadResult {
   /** `null` for cells that hold no value (empty, or a merged-range slave). */
   readonly cell: WorkbookCell | null;
-  /** Counts toward `UPLOAD_LIMITS.maxNonEmptyCells` and `nonEmptyCellCount`. */
+  /** Counts toward `MAX_CELLS` and `nonEmptyCellCount`. */
   readonly nonEmpty: boolean;
   readonly warning?: WorkbookWarning;
 }
@@ -182,18 +188,35 @@ function readMerges(worksheet: ExcelJS.Worksheet): string[] {
   }
 }
 
-interface PackageParts {
-  readonly vba: boolean;
-  readonly pivot: boolean;
+/** `1234567` -> `"1,234,567"`, independent of the runtime locale. */
+function grouped(value: number): string {
+  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
-/** OPC part names are case-insensitive, so compare lowercased paths. */
-async function inspectPackage(bytes: Uint8Array): Promise<PackageParts> {
-  const zip = await JSZip.loadAsync(bytes);
-  const names = Object.keys(zip.files).map((name) => name.replace(/^\//, "").toLowerCase());
+function fileTooLarge(fileName: string, byteLength: number): LoadError {
+  const megabytes = (byteLength / (1024 * 1024)).toFixed(1);
   return {
-    vba: names.includes("xl/vbaproject.bin"),
-    pivot: names.some((name) => name.startsWith("xl/pivottables/")),
+    code: "FILE_TOO_LARGE",
+    message:
+      `${fileName} is ${grouped(byteLength)} bytes (${megabytes} MB); ` +
+      `the limit is ${grouped(MAX_FILE_BYTES)} bytes (${MAX_FILE_BYTES / (1024 * 1024)} MB).`,
+  };
+}
+
+function tooManySheets(fileName: string, sheets: number): LoadError {
+  return {
+    code: "TOO_MANY_SHEETS",
+    message: `${fileName} has ${grouped(sheets)} worksheets; the limit is ${grouped(MAX_SHEETS)}.`,
+  };
+}
+
+/** `counted` is how many non-empty cells were seen before counting stopped. */
+function tooManyCells(fileName: string, counted: number): LoadError {
+  return {
+    code: "TOO_MANY_CELLS",
+    message:
+      `${fileName} has more than ${grouped(MAX_CELLS)} non-empty cells ` +
+      `(${grouped(counted)} counted before stopping); the limit is ${grouped(MAX_CELLS)}.`,
   };
 }
 
@@ -206,11 +229,15 @@ export async function loadWorkbook(
   fileName: string,
 ): Promise<LoadResult | LoadError> {
   const byteLength = bytes.byteLength;
-  if (byteLength > UPLOAD_LIMITS.maxBytes) {
-    return {
-      code: "FILE_TOO_LARGE",
-      message: `${fileName} is ${byteLength} bytes; the limit is ${UPLOAD_LIMITS.maxBytes} bytes.`,
-    };
+  if (byteLength > MAX_FILE_BYTES) return fileTooLarge(fileName, byteLength);
+
+  // Workbook_Census on a private copy: sheet and cell limits before ExcelJS expands any sheet.
+  // A package jszip cannot open falls through, so ExcelJS reports its own parse error.
+  const pkg = await openPackage(copyBytes(bytes));
+  if (pkg !== undefined) {
+    if (pkg.worksheetParts.length > MAX_SHEETS) return tooManySheets(fileName, pkg.worksheetParts.length);
+    const counted = await countNonEmptyCells(pkg, MAX_CELLS);
+    if (counted !== undefined && counted > MAX_CELLS) return tooManyCells(fileName, counted);
   }
 
   // Private copies: neither ExcelJS nor jszip ever sees the caller's buffer.
@@ -222,12 +249,7 @@ export async function loadWorkbook(
   }
 
   const worksheets = workbook.worksheets;
-  if (worksheets.length > UPLOAD_LIMITS.maxSheets) {
-    return {
-      code: "TOO_MANY_SHEETS",
-      message: `${fileName} has ${worksheets.length} worksheets; the limit is ${UPLOAD_LIMITS.maxSheets}.`,
-    };
-  }
+  if (worksheets.length > MAX_SHEETS) return tooManySheets(fileName, worksheets.length);
 
   const warnings: WorkbookWarning[] = [];
   const sheets: WorkbookSheet[] = [];
@@ -247,14 +269,9 @@ export async function loadWorkbook(
         if (read.cell.formula !== undefined) formulaCount++;
         cells.push(read.cell);
       });
-      if (nonEmptyCellCount > UPLOAD_LIMITS.maxNonEmptyCells) overLimit = true;
+      if (nonEmptyCellCount > MAX_CELLS) overLimit = true;
     });
-    if (overLimit) {
-      return {
-        code: "TOO_MANY_CELLS",
-        message: `${fileName} has more than ${UPLOAD_LIMITS.maxNonEmptyCells} non-empty cells.`,
-      };
-    }
+    if (overLimit) return tooManyCells(fileName, nonEmptyCellCount);
     sheets.push({
       name: worksheet.name,
       index,
@@ -265,12 +282,9 @@ export async function loadWorkbook(
     });
   }
 
-  let parts: PackageParts;
-  try {
-    parts = await inspectPackage(copyBytes(bytes));
-  } catch (error) {
-    return { code: "PARSE_FAILED", message: errorMessage(error) };
-  }
+  // ExcelJS opened the package, so jszip can too; the census index is reused when it exists.
+  const parts = pkg ?? (await openPackage(copyBytes(bytes)));
+  if (parts === undefined) return { code: "PARSE_FAILED", message: `jszip could not read the package parts of ${fileName}.` };
   if (workbook.properties.date1904) {
     warnings.push({
       code: "DATE_1904",

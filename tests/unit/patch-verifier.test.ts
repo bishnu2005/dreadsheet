@@ -32,6 +32,7 @@ import {
   ENGINE_VERSIONS,
   EXCELJS_VERSION,
   isPatchVerifyError,
+  NO_AUTOMATIC_GUARD,
   type PatchVerifyError,
   synthesizePatch,
   type SynthesisResult,
@@ -635,5 +636,149 @@ describe("Patch_Verifier rejections", () => {
     const error = await verifyError(c.loaded, patch, { ...c.cfg, timeLimitMs: 0 });
     expect(error.code).toBe("INTERRUPTED");
     expect(error.message).toContain(patch.patchId);
+  });
+});
+
+describe("IRR(range) guard template", () => {
+  // Domains as the worker infers them from the loaded cash flows (-100,000 then 25,000 to 40,000).
+  const IRR_DOMAINS = [
+    ["Cashflows!B2", integer(-200_000, 200_000)],
+    ["Cashflows!B3", integer(0, 50_000)],
+    ["Cashflows!B4", integer(0, 60_000)],
+    ["Cashflows!B5", integer(0, 70_000)],
+    ["Cashflows!B6", integer(0, 80_000)],
+    ["Cashflows!B7", integer(0, 40_000)],
+  ] as const;
+  const IRR_GUARD = "IF(AND(MIN(B2:B7)<0,MAX(B2:B7)>0),IFERROR(IRR(B2:B7),0),0)";
+
+  async function irrCase(numRuns = 200): Promise<FixtureCase> {
+    const loaded = await loadFixture(LOAN);
+    const cfg = config({
+      inputs: inputs(loaded.model, IRR_DOMAINS),
+      rules: rules(loaded, ["THE Cashflows!E2 SHALL have no errors"]),
+      numRuns,
+    });
+    return { loaded, cfg, summary: run(loaded, cfg) };
+  }
+
+  it("loan-irr: guards the sign change, catches only IRR's non-convergence, and verifies", async () => {
+    const c = await irrCase();
+    const [failure] = c.summary.failures;
+    expect(failure.observed["Cashflows!E2"]).toEqual({ kind: "error", code: "#NUM!" });
+    const patch = patchOf(synthesize(c));
+    expect(patch.beforeFormula).toBe("IRR(B2:B7)");
+    expect(patch.afterFormula).toBe(IRR_GUARD);
+    expect(patch.rationale).toBe(
+      "Return 0 when the cash flows in B2:B7 have no sign change or IRR does not converge, instead of letting IRR return #NUM! (rule R1).",
+    );
+    const receipt = await receiptOf(c.loaded, patch, c.cfg);
+    expect(receipt).toMatchObject({ passed: true, seed: DEMO_SEED, numRuns: VERIFY_NUM_RUNS, ledgerChanges: [] });
+  });
+
+  it("re-fuzzes with every run of the job, so a 10,000-run re-audit with the same seed finds no break", async () => {
+    const c = await irrCase(10_000);
+    const receipt = await receiptOf(c.loaded, patchOf(synthesize(c)), c.cfg);
+    expect(receipt.passed).toBe(true);
+    expect(receipt.numRuns).toBe(10_000);
+  });
+
+  it("keeps a literal guess and wraps only the IRR call inside a larger expression", async () => {
+    const loaded = await loadBuilt({
+      S: [
+        { address: "A1", value: -100 },
+        { address: "A2", value: 30 },
+        { address: "A3", value: 40 },
+        { address: "A4", value: 50 },
+        { address: "B1", formula: "ROUND(IRR(A1:A4,0.1),4)*100", result: 8.9 },
+      ],
+    });
+    const ruleSet = rules(loaded, ["THE S!B1 SHALL have no errors"]);
+    const failures = [report("R1", { "S!A1": 0, "S!A2": 30, "S!A3": 40, "S!A4": 50 })];
+    const patch = patchOf(synthesizePatch(loaded.model, loaded.ledger, failures, ruleSet));
+    expect(patch.afterFormula).toBe("IF(AND(MIN(A1:A4)<0,MAX(A1:A4)>0),ROUND(IFERROR(IRR(A1:A4,0.1),0),4)*100,0)");
+  });
+
+  it("gives the convergence fallback when the flows change sign but Newton-Raphson finds no rate", async () => {
+    const loaded = await loadBuilt({
+      S: [
+        { address: "A1", value: -100 },
+        { address: "A2", value: 60 },
+        { address: "A3", value: 60 },
+        { address: "B1", formula: "IRR(A1:A3)", result: 0.13 },
+      ],
+    });
+    const sheet = sheetId(loaded.hf, "S");
+    // 1 - x + x^2 = 0 has no real root, so IRR has no rate although the signs change.
+    const counterexample = { "S!A1": 1, "S!A2": -1, "S!A3": 1 };
+    const failures = [report("R1", counterexample)];
+    const patch = patchOf(synthesizePatch(loaded.model, loaded.ledger, failures, rules(loaded, ["THE S!B1 SHALL have no errors"])));
+    expect(patch.afterFormula).toBe("IF(AND(MIN(A1:A3)<0,MAX(A1:A3)>0),IFERROR(IRR(A1:A3),0),0)");
+    const before = snapshot(loaded);
+    try {
+      loaded.hf.batch(() => {
+        loaded.hf.setCellContents({ sheet, row: 0, col: 0 }, 1);
+        loaded.hf.setCellContents({ sheet, row: 1, col: 0 }, -1);
+        loaded.hf.setCellContents({ sheet, row: 2, col: 0 }, 1);
+      });
+      expect(toScalar(loaded.hf.calculateFormula("=IRR(A1:A3)", sheet) as CellValue)).toEqual({ kind: "error", code: "#NUM!" });
+      expect(toScalar(loaded.hf.calculateFormula(`=${patch.afterFormula}`, sheet) as CellValue)).toBe(0);
+    } finally {
+      loaded.hf.batch(() => {
+        for (const [i, key] of ["S!A1", "S!A2", "S!A3"].entries()) {
+          loaded.hf.setCellContents({ sheet, row: i, col: 0 }, before[key].content as RawCellContent);
+        }
+      });
+    }
+  });
+
+  it("returns the plain reason when no guard clears a #NUM!", async () => {
+    const loaded = await loadBuilt({
+      S: [
+        { address: "A1", value: 5 },
+        { address: "A2", value: -50 },
+        { address: "A3", value: 20 },
+        { address: "A4", value: 0.1 },
+        { address: "B1", formula: "FACT(A1)", result: 120 },
+        { address: "B2", formula: "IRR(A2:A3,A4)", result: -0.6 },
+      ],
+    });
+    const fact = synthesizePatch(loaded.model, loaded.ledger, [report("R1", { "S!A1": 500 })], rules(loaded, ["THE S!B1 SHALL have no errors"]));
+    expect(reasonOf(fact)).toBe(NO_AUTOMATIC_GUARD);
+    // A guess read from a cell could hide a bad guess behind the convergence fallback, so no template.
+    const guessed = synthesizePatch(loaded.model, loaded.ledger, [report("R1", { "S!A2": 0 })], rules(loaded, ["THE S!B2 SHALL have no errors"]));
+    expect(reasonOf(guessed)).toBe("No automatic guard available: no boundary condition cleared the counterexample while preserving loaded outputs.");
+  });
+
+  it("evaluates in a supplied HF_Instance and gives every input back", async () => {
+    const c = await irrCase();
+    const before = snapshot(c.loaded);
+    const patch = patchOf(synthesizePatch(c.loaded.model, c.loaded.ledger, c.summary.failures, c.cfg.rules, undefined, { hf: c.loaded.hf }));
+    expect(patch.afterFormula).toBe(IRR_GUARD);
+    expect(snapshot(c.loaded)).toStrictEqual(before);
+  });
+});
+
+describe("Preservation_Property in the workbook as loaded", () => {
+  it("fails a patch that changes only the loaded output, which no seeded assignment reaches", async () => {
+    const domains = [
+      ["Principal", cents(100_000, 100_000_000)],
+      ["AnnualRate", cents(0, 25)],
+      ["TermMonths", integer(61, 360)], // the loaded 60 months is outside the fuzzed domain
+    ] as const;
+    const c = await fixtureCase(LOAN, domains);
+    expect(c.summary.failures).toEqual([]);
+    const sneaky: PatchProposal = {
+      patchId: "patch:job-1:Loan!B4:R1",
+      ruleId: "R1",
+      target: refOf(c.loaded.model, "Payment"),
+      beforeFormula: "PMT(AnnualRate/12,TermMonths,-Principal)",
+      afterFormula: "IF(OR(TermMonths<=0,TermMonths=60),0,PMT(AnnualRate/12,TermMonths,-Principal))",
+      rationale: "Changes the loaded payment.",
+    };
+    const receipt = await receiptOf(c.loaded, sneaky, c.cfg);
+    expect(receipt.passed).toBe(false);
+    expect(receipt.remainingFailure?.errorMessage).toContain("in the workbook as loaded");
+    expect(receipt.remainingFailure?.errorMessage).toContain("Loan!B4 from");
+    expect(receipt.remainingFailure?.counterexample["Loan!B3"]).toBe(60);
   });
 });
