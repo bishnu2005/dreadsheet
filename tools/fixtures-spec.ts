@@ -256,6 +256,79 @@ const loanIrr: FixtureSpec = {
 const edgeColumnB = [10, 20.5, 30, 40] as const;
 const sideSheetValue = 21;
 
+const demoArchiveCells: readonly FixtureCellSpec[] = Array.from({ length: 5_000 }, (_, index) => ({
+  address: `A${index + 2}`,
+  value: index + 1,
+}));
+
+/**
+ * Large, deterministic presentation workbook for the Kiroween Frankenstein
+ * demo. The two formula sheets exercise the local engine, fuzzing, shrinking,
+ * targeted patch verification, and `.xlsx` export. The tall Archive sheet
+ * exercises sheet switching and the virtualized grid without adding thousands
+ * of formula inputs to the audit.
+ */
+const kiroDemoExcelSheet: FixtureSpec = {
+  fileName: "kiro-demo-excelsheet.xlsx",
+  description:
+    "5,027-cell Kiroween demo: locally audit, shrink, patch, export, and re-audit PMT and IRR formula failures.",
+  plantedIssues: [
+    "TermMonths = 0 makes PMT return #NUM!.",
+    "Cash flows with no sign change make IRR return #NUM!.",
+  ],
+  definedNames: [
+    { name: "Principal", range: "Loan!$B$1" },
+    { name: "AnnualRate", range: "Loan!$B$2" },
+    { name: "TermMonths", range: "Loan!$B$3" },
+    { name: "Payment", range: "Loan!$B$4" },
+    { name: "IRRResult", range: "Cashflows!$E$2" },
+  ],
+  sheets: [
+    {
+      name: "Loan",
+      cells: [
+        { address: "A1", value: "Principal" },
+        { address: "B1", value: loanPrincipal },
+        { address: "A2", value: "AnnualRate" },
+        { address: "B2", value: loanRate },
+        { address: "A3", value: "TermMonths" },
+        { address: "B3", value: loanTerm },
+        { address: "A4", value: "Payment" },
+        {
+          address: "B4",
+          formula: "PMT(AnnualRate/12,TermMonths,-Principal)",
+          result: loanPayment,
+          expectedLabel: "Verified",
+        },
+        { address: "A5", value: "TotalInterest" },
+        {
+          address: "B5",
+          formula: "Payment*TermMonths-Principal",
+          result: loanPayment * loanTerm - loanPrincipal,
+          expectedLabel: "Verified",
+        },
+      ],
+    },
+    {
+      name: "Cashflows",
+      cells: [
+        { address: "A1", value: "Period" },
+        { address: "B1", value: "Cash flow" },
+        ...projectFlows.flatMap((flow, index) => [
+          { address: `A${index + 2}`, value: index },
+          { address: `B${index + 2}`, value: flow },
+        ]),
+        { address: "D2", value: "IRR" },
+        { address: "E2", formula: "IRR(B2:B7)", result: irr(projectFlows), expectedLabel: "Verified" },
+      ],
+    },
+    {
+      name: "Archive",
+      cells: [{ address: "A1", value: "Archive value" }, ...demoArchiveCells],
+    },
+  ],
+};
+
 const uglyEdgeCases: FixtureSpec = {
   fileName: "ugly-edge-cases.xlsx",
   description:
@@ -319,4 +392,4 @@ const uglyEdgeCases: FixtureSpec = {
   ],
 };
 
-export const FIXTURE_SPECS: readonly FixtureSpec[] = [saasRunway, unitMargin, loanIrr, uglyEdgeCases];
+export const FIXTURE_SPECS: readonly FixtureSpec[] = [saasRunway, unitMargin, loanIrr, kiroDemoExcelSheet, uglyEdgeCases];

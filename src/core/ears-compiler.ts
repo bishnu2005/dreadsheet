@@ -687,6 +687,8 @@ export interface RuleTranslatorPort {
  *   Revenue = OpEx and the `>= 0` Bound when Revenue > OpEx.
  * - unit-margin: MarginPerNetUnit fails No_Errors when Returns = UnitsSold.
  * - loan-irr: Payment (PMT) fails No_Errors when TermMonths = 0.
+ * - kiro-demo-excelsheet: presentation version of the loan/IRR fixture;
+ *   the production worker infers its PMT and IRR safety rules from the model.
  * - ugly-edge-cases: Conservation and Monotonic rules that hold, because
  *   Edge!D1 is SUM(B3:B6).
  */
@@ -697,6 +699,7 @@ export const FIXTURE_RULE_SETS: ReadonlyMap<string, readonly string[]> = new Map
   ],
   ["unit-margin.xlsx", Object.freeze(["THE MarginPerNetUnit SHALL have no errors"])],
   ["loan-irr.xlsx", Object.freeze(["THE Payment SHALL have no errors"])],
+  ["kiro-demo-excelsheet.xlsx", Object.freeze(["THE Payment SHALL have no errors"])],
   [
     "ugly-edge-cases.xlsx",
     Object.freeze([

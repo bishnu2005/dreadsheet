@@ -931,3 +931,19 @@ dependencies. `tests/properties/` has 0 diff lines; `UNLOCK_PROPERTIES` was neve
 
 1. Spec `01-engine-core`: `src/core/workbook*.ts` (ExcelJS reader with limits), `src/core/ledger*.ts` (Trust Ledger), first property suite.
 2. `src/worker/` entry that bundles ExcelJS + HyperFormula; confirm webpack build.
+
+## Kiroween Frankenstein demo package (2026-12-05)
+
+- Added the deterministic `fixtures/kiro-demo-excelsheet.xlsx` presentation workbook. It has the proven two-sheet loan/IRR model: `PMT(AnnualRate/12,TermMonths,-Principal)` and `IRR(B2:B7)` are both initially Trust-Ledger Verified, then fuzz to independent `#NUM!` failures and targeted, exportable guards.
+- Added it to `tools/fixtures-spec.ts`, the fixture runner plan, and `FIXTURE_RULE_SETS` so every fixture-tool path recognizes the new file. `npm run build` copies it to `public/fixtures/kiro-demo-excelsheet.xlsx` for the deployed sample menu.
+- Added the presenter-ready, 2:40 Frankenstein-focused recording plan at `docs/evidence/kiro-demo-presentation.md`. It includes exact clicks, Hinglish-friendly voiceover, the technology stitching narrative, the accurate zero-new-Network-requests setup, and explicit guardrails against unsupported scale claims.
+- Verified: `npm run fixtures` generated and round-trip verified 5 fixtures; `npm run typecheck`; `npm run stub` (75 checks, 0 failures); `npm test` (545/545); `npm run lint`; `npm run build` all passed. A direct worker-session proof loaded this exact workbook, inferred Payment/IRR/NPV rules, found 2 failures, verified both patches, exported `kiro-demo-excelsheet.verified.xlsx`, and re-audited all 3 rules as passed.
+- Next: record with the local drag-and-drop path, after clearing DevTools Network; do not use the sample menu if the visual proof needs zero new Network rows.
+
+## Large reliable Kiroween demo workbook (2026-12-05)
+
+- Replaced `fixtures/kiro-demo-excelsheet.xlsx` with a deterministic 5,027-cell, three-sheet presentation workbook. `Loan` holds the PMT patch flow, `Cashflows` holds the direct IRR sign-change patch flow, and `Archive!A1:A5001` holds 5,001 literal cells to demonstrate sheet switching and windowed scrolling without feeding thousands of values into fuzzing.
+- The workbook has exactly three formula cells, all Trust Ledger `Verified`, a clean structural scan (zero loops, merged traps, and lost-leading-zero findings), and exactly two worker-inferred safety rules: `Payment` and `IRRResult`. Both fuzz to deterministic `#NUM!` failures with seed 4242, synthesize/verify targeted guards, export as `kiro-demo-excelsheet.verified.xlsx`, then re-audit as two passing rules.
+- Updated `docs/evidence/kiro-demo-presentation.md` for the 5,027-cell workbook and Archive scroll demonstration. The static build copied the new fixture to `public/fixtures/kiro-demo-excelsheet.xlsx`.
+- Verified: `npm run fixtures`; direct worker proof (5,027 cells, 3 sheets, all three ledger entries Verified, exactly two inferred rules/failures, both patches verified, verified export, re-audit both passed); `npm run typecheck`; `npm run stub` (74 checks, 0 failures); `npm test` (545/545); `npm run lint`; and `npm run build` all passed.
+- Next: record the local drag-and-drop demo and use Archive for the scale/virtualization shot before showing the PMT and IRR audit flow.
