@@ -3,7 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "predev": "node scripts/copy-fixtures.mjs",
     "dev": "next dev --webpack",
+    "prebuild": "node scripts/copy-fixtures.mjs",
     "build": "next build --webpack",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",

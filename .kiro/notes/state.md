@@ -4,8 +4,64 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
-2026-12-04, instant scan (`src/core/instant-scan.ts`, contracts 1.2.0, P10-P12). Done and committed as
-`[instant-scan] add structural pre-fuzz scanner and P10-P12`. Spec `01-engine-core` was already complete.
+2026-12-04, offline Web Worker bridge and forensic ledger UI. Committed as
+`[ui-worker] wire offline web worker and forensic ledger frontend`. No spec folder; the user's prompt is the
+spec. `src/core/` and `tests/properties/` unchanged (0 diff lines), contracts still 1.2.0, no new dependencies.
+
+## Worker bridge + UI ([ui-worker])
+
+- Worker (`src/worker/`):
+  - `protocol.ts`: type-only discriminated unions. Requests `LOAD_WORKBOOK`, `COMPILE_RULES`, `RUN_FUZZ`,
+    `VERIFY_PATCH`, `EXPORT_XLSX`, `CANCEL_RUN`; responses `WORKBOOK_LOADED`, `RULES_COMPILED`, `FUZZ_PROGRESS`,
+    `FUZZ_DONE`, `PATCH_VERIFIED`, `XLSX_EXPORTED`, `ERROR`. Built from contracts types. The frozen
+    `WorkerRequest`/`WorkerResponse` in contracts 1.2.0 cannot carry the scan report, inputs, or per-rule
+    outcomes, and core had to stay untouched, so the contract unions are now unused (not removed).
+    `COMPILE_RULES` is a sixth request beyond the prompt's five: the rule builder needs compiler feedback.
+  - `session.ts`: all core calls (`loadWorkbook`, `runInstantScan`, `compileRules`/`printRule`, `runFuzzJob`,
+    `synthesizePatch`, `verifyPatch` with `systemClock`, `exportPatched`). No worker globals; Vitest drives it.
+  - `dreadsheet.worker.ts`: FIFO request queue; `CANCEL_RUN` skips the queue; boundary shape check.
+  - `client.ts`: main-thread wrapper, `new Worker(new URL("./dreadsheet.worker.ts", import.meta.url),
+    { type: "module" })`. Finding: webpack (no `output.module` in Next) rewrites `type` to `undefined`, so the
+    built worker is a classic dedicated worker loading its chunks via `importScripts` (same origin).
+  - `graph.ts`: read-only precedent graph from the HF_Instance (names resolved like the fuzz engine).
+  - `inputs.ts`: inputs = literal numbers read directly by a formula, no read error, not date-formatted.
+    Domains from the loaded value: percent or |v|<1 fraction -> cents [0, max(0.25, 2|v|)]; whole ->
+    integer [0, max(10, 2|v|)]; other -> cents [0, max(10, 2|v|)]; negatives symmetric.
+  - `rules.ts`: inferred rules (ids I1..), max 12, workbook order, compiled by the core: "have no errors" when a
+    formula divides or calls an error-prone function; SUM(range) gets conservation + monotonic. Skips cells fed
+    by Unsupported cells or circular loops. `>= 0` is not inferred (a margin may be negative); the builder adds it.
+- Decisions (not dictated by the prompt; the user may want to review):
+  - One `runFuzzJob` per rule (progress and cancel at rule boundaries; a rule runs up to 2,500 ms). Rules on
+    the same subject share one input set (detected inputs reaching any cell the rule names), so per-rule results
+    equal one job over the subject's rules and the subject's `verifyConfig` reproduces the counterexamples.
+  - Seed 4242 -> mode `demo`, other seeds -> `explore`. 10,000 runs per rule, `INTERACTIVE_TIME_LIMIT_MS`.
+  - Export is one verified patch per file: combined patches are never re-verified by the core (task 9 finding).
+    The session only exports patches it verified itself; the exporter re-checks the receipt anyway.
+  - UI rule ids are stable (`I*` inferred, `R*` analyst); the worker sets `ast.id` to the UI id after compiling.
+  - Fixture picker: `scripts/copy-fixtures.mjs` (npm `predev`/`prebuild`) copies `fixtures/*.xlsx` to the
+    git-ignored `public/fixtures/`; `page.tsx` lists it at build time; the picker fetches the same-origin file.
+    Uploads never touch the network.
+  - Palette: the prompt's hex values override `design-system.md` (`ink` #181A17, `amber` #B86B00, new `grid`
+    #D4D9CC and `red-wash` #FCEBEC; `rule` #B9CBB4 kept for panel lines). The steering file was not edited.
+    Trust "pills" are square tags (rounded pills are banned). Red appears only on failing cells/rules/findings.
+  - Motion: flicker on inputs while fuzzing, red bleed along `precedents -> subject`, timed shrink replay; under
+    reduced motion the first two are static and the replay jumps to the minimal step (Play hidden).
+- UI (`src/components/`): `DreadSheetApp` (state + worker), `TopBar`, `FormulaBar`, `LedgerGrid` (renders at
+  most 1,000 rows x 52 columns per sheet with a note), `SheetTabs`, `StatusBar`, `inspector/` sections 01-04,
+  `format.ts` (Excel number formats subset, 1900 date serials), `types.ts`.
+- Verified (all exit 0): `npm run typecheck`, `npm run lint`, `npm test` (403/403 in 15 files; new
+  `tests/unit/worker-session.test.ts` 14 tests), `npm run test:props` (12/12), `npm run test:hooks` (34/34),
+  `check-core-boundary.mjs --scan`, `npm run build` (static `/`; ExcelJS and HyperFormula only in worker chunks).
+- Browser check: production export served by a self-exiting static server under `/tmp`, driven by headless
+  Chrome 158 over CDP (scripts and server deleted afterward). Five runs: saas-runway (upload), loan-irr
+  (picker, reduced motion), unit-margin (picker, builder adds `>= 0`, 1280x800), ugly-edge-cases, and a
+  scratch workbook with a loop, a merged trap, and lost zeros. All: 0 console errors/warnings or exceptions
+  (page and worker), 0 off-origin requests. saas-runway, loan-irr, and the scratch file verified and downloaded
+  a patched `.xlsx`; unit-margin with `>= 0` correctly fails the Fix property (COGS > Revenue), so download
+  stayed disabled. `npm run dev` was not started (tech.md rule 3).
+- Next / open for the user: run `npm run dev` once by hand; contract bump to carry the scan in the official
+  `WorkerResponse` if wanted; editable input domains; combined-patch verification; finer progress needs a core
+  progress hook; `structure.md` "Current Verified State" still describes the foundation session.
 
 ## Instant scan (P10-P12)
 
