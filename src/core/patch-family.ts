@@ -1,12 +1,17 @@
 /**
- * Formula families: a contiguous run of cells in one column (or one row)
- * whose formulas are the same in relative (R1C1) form, such as `=I2/G2`,
- * `=I3/G3`, ... A guard written into one member leaves its siblings
- * unguarded, so the export counts every member of a patched cell's family.
+ * Formula families: every cell in one column (or one row) of a sheet whose
+ * formula is the same in relative (R1C1) form, such as `=I2/G2`, `=I3/G3`,
+ * ... A guard written into one member leaves its siblings unguarded, so a
+ * fix is written into every member (`translateFormula` restates it for each
+ * position, as Excel's fill does) and the export counts every member.
+ *
+ * A family may skip rows (or columns): subheader rows, blank spacer rows, and
+ * subtotal rows with another formula sit between the blocks of one table, and
+ * every block holds a copy of the same formula. `runs` lists the blocks.
  *
  * Pure text processing over the WorkbookModel; no engine.
  */
-import type { CellKey, WorkbookCell, WorkbookModel } from "./contracts";
+import type { CellKey, PatchProposal, PatchSibling, WorkbookCell, WorkbookModel } from "./contracts";
 
 const MAX_COLUMN = 16_384;
 const MAX_ROW = 1_048_576;
@@ -29,9 +34,6 @@ function columnLetters(col: number): string {
   for (let n = col; n > 0; n = Math.floor((n - 1) / 26)) letters = String.fromCharCode(65 + ((n - 1) % 26)) + letters;
   return letters;
 }
-
-const rowPart = (absolute: string, row: number, base: number): string => (absolute === "$" ? `R${row}` : `R[${row - base}]`);
-const colPart = (absolute: string, col: number, base: number): string => (absolute === "$" ? `C${col}` : `C[${col - base}]`);
 
 /** Index just past the quoted span (`"..."` or `'...'`, doubled quotes escaped) that opens at `start`. */
 function quotedEnd(text: string, start: number): number {
@@ -60,13 +62,24 @@ function bracketEnd(text: string, start: number): number {
   return text.length;
 }
 
+/** One A1 reference part: a row or a column number and whether it carries `$`. */
+interface Part {
+  readonly absolute: boolean;
+  readonly index: number;
+}
+
+/** What `scanReferences` found at one position. Returning `undefined` from the visitor aborts the scan. */
+type Reference =
+  | { readonly kind: "cell"; readonly col: Part; readonly row: Part }
+  | { readonly kind: "columns"; readonly from: Part; readonly to: Part }
+  | { readonly kind: "rows"; readonly from: Part; readonly to: Part };
+
 /**
- * The formula with every A1 reference rewritten relative to the cell at
- * (`row`, `col`), 1-based: `I2/G2` in J2 and `I3/G3` in J3 both give
- * `R[0]C[-1]/R[0]C[-3]`. Absolute parts (`$B$1`) keep their position.
+ * Walks `formula` and replaces every A1 reference with what `visit` returns.
  * Strings, quoted sheet names, and bracketed parts are copied unchanged.
+ * Returns `undefined` when `visit` does.
  */
-export function relativeFormula(formula: string, row: number, col: number): string {
+function scanReferences(formula: string, visit: (reference: Reference) => string | undefined): string | undefined {
   let out = "";
   let i = 0;
   while (i < formula.length) {
@@ -87,14 +100,26 @@ export function relativeFormula(formula: string, row: number, col: number): stri
       COLUMNS.lastIndex = i;
       const columns = COLUMNS.exec(formula);
       if (columns !== null) {
-        out += `${colPart(columns[1], columnNumber(columns[2]), col)}:${colPart(columns[3], columnNumber(columns[4]), col)}`;
+        const text = visit({
+          kind: "columns",
+          from: { absolute: columns[1] === "$", index: columnNumber(columns[2]) },
+          to: { absolute: columns[3] === "$", index: columnNumber(columns[4]) },
+        });
+        if (text === undefined) return undefined;
+        out += text;
         i = COLUMNS.lastIndex;
         continue;
       }
       ROWS.lastIndex = i;
       const rows = ROWS.exec(formula);
       if (rows !== null) {
-        out += `${rowPart(rows[1], Number(rows[2]), row)}:${rowPart(rows[3], Number(rows[4]), row)}`;
+        const text = visit({
+          kind: "rows",
+          from: { absolute: rows[1] === "$", index: Number(rows[2]) },
+          to: { absolute: rows[3] === "$", index: Number(rows[4]) },
+        });
+        if (text === undefined) return undefined;
+        out += text;
         i = ROWS.lastIndex;
         continue;
       }
@@ -104,7 +129,13 @@ export function relativeFormula(formula: string, row: number, col: number): stri
         const c = columnNumber(cell[2]);
         const r = Number(cell[4]);
         if (c <= MAX_COLUMN && r >= 1 && r <= MAX_ROW) {
-          out += `${rowPart(cell[3], r, row)}${colPart(cell[1], c, col)}`;
+          const text = visit({
+            kind: "cell",
+            col: { absolute: cell[1] === "$", index: c },
+            row: { absolute: cell[3] === "$", index: r },
+          });
+          if (text === undefined) return undefined;
+          out += text;
           i = CELL.lastIndex;
           continue;
         }
@@ -116,26 +147,112 @@ export function relativeFormula(formula: string, row: number, col: number): stri
   return out;
 }
 
+const rowPart = (part: Part, base: number): string => (part.absolute ? `R${part.index}` : `R[${part.index - base}]`);
+const colPart = (part: Part, base: number): string => (part.absolute ? `C${part.index}` : `C[${part.index - base}]`);
+
+/**
+ * The formula with every A1 reference rewritten relative to the cell at
+ * (`row`, `col`), 1-based: `I2/G2` in J2 and `I3/G3` in J3 both give
+ * `R[0]C[-1]/R[0]C[-3]`. Absolute parts (`$B$1`) keep their position.
+ * Strings, quoted sheet names, and bracketed parts are copied unchanged.
+ */
+export function relativeFormula(formula: string, row: number, col: number): string {
+  return (
+    scanReferences(formula, (reference) => {
+      switch (reference.kind) {
+        case "columns":
+          return `${colPart(reference.from, col)}:${colPart(reference.to, col)}`;
+        case "rows":
+          return `${rowPart(reference.from, row)}:${rowPart(reference.to, row)}`;
+        case "cell":
+          return `${rowPart(reference.row, row)}${colPart(reference.col, col)}`;
+      }
+    }) ?? formula
+  );
+}
+
+function shifted(part: Part, delta: number, max: number): number | undefined {
+  const index = part.absolute ? part.index : part.index + delta;
+  return index >= 1 && index <= max ? index : undefined;
+}
+
+/**
+ * `formula` as it reads after copying its cell `rows` down and `cols` right,
+ * the way Excel's fill and copy-paste rewrite it: relative row and column
+ * parts move, `$` parts stay. `undefined` when a reference would leave the
+ * sheet (Excel would write `#REF!` there).
+ */
+export function translateFormula(formula: string, rows: number, cols: number): string | undefined {
+  if (rows === 0 && cols === 0) return formula;
+  const dollar = (part: Part): string => (part.absolute ? "$" : "");
+  return scanReferences(formula, (reference) => {
+    switch (reference.kind) {
+      case "columns": {
+        const from = shifted(reference.from, cols, MAX_COLUMN);
+        const to = shifted(reference.to, cols, MAX_COLUMN);
+        if (from === undefined || to === undefined) return undefined;
+        return `${dollar(reference.from)}${columnLetters(from)}:${dollar(reference.to)}${columnLetters(to)}`;
+      }
+      case "rows": {
+        const from = shifted(reference.from, rows, MAX_ROW);
+        const to = shifted(reference.to, rows, MAX_ROW);
+        if (from === undefined || to === undefined) return undefined;
+        return `${dollar(reference.from)}${from}:${dollar(reference.to)}${to}`;
+      }
+      case "cell": {
+        const col = shifted(reference.col, cols, MAX_COLUMN);
+        const row = shifted(reference.row, rows, MAX_ROW);
+        if (col === undefined || row === undefined) return undefined;
+        return `${dollar(reference.col)}${columnLetters(col)}${dollar(reference.row)}${row}`;
+      }
+    }
+  });
+}
+
 export interface FormulaFamily {
-  /** Sheet-qualified A1 range, e.g. `Ledger!J2:J26`; one cell when the formula has no identical neighbors. */
+  /**
+   * Sheet-qualified A1 range from the first to the last member, e.g.
+   * `Ledger!J2:J26`; one cell when the formula has no copy in its column or row.
+   * Rows (or columns) between blocks are inside the range but not members.
+   */
   readonly range: string;
   readonly cells: number;
   /** Every member, top to bottom or left to right. */
   readonly members: readonly CellKey[];
+  /** The contiguous blocks of members, e.g. `["Ledger!J2:J13", "Ledger!J15:J26"]`. */
+  readonly runs: readonly string[];
 }
 
-/** Formula cells by position, with their relative forms computed on demand. */
+/** Formula cells by position and by column and row, with their relative forms computed on demand. */
 export class FamilyIndex {
   private readonly bySheet = new Map<string, Map<string, WorkbookCell>>();
+  /** Sheet -> column -> formula cells in row order. */
+  private readonly columns = new Map<string, Map<number, WorkbookCell[]>>();
+  /** Sheet -> row -> formula cells in column order. */
+  private readonly rows = new Map<string, Map<number, WorkbookCell[]>>();
   private readonly forms = new Map<WorkbookCell, string>();
+  private readonly cache = new Map<string, FormulaFamily>();
 
   constructor(model: Pick<WorkbookModel, "sheets">) {
     for (const sheet of model.sheets) {
       const cells = new Map<string, WorkbookCell>();
+      const columns = new Map<number, WorkbookCell[]>();
+      const rows = new Map<number, WorkbookCell[]>();
       for (const cell of sheet.cells) {
-        if (cell.formula !== undefined && cell.readError === undefined) cells.set(`${cell.ref.row}:${cell.ref.col}`, cell);
+        if (cell.formula === undefined || cell.readError !== undefined) continue;
+        cells.set(`${cell.ref.row}:${cell.ref.col}`, cell);
+        const column = columns.get(cell.ref.col);
+        if (column === undefined) columns.set(cell.ref.col, [cell]);
+        else column.push(cell);
+        const row = rows.get(cell.ref.row);
+        if (row === undefined) rows.set(cell.ref.row, [cell]);
+        else row.push(cell);
       }
+      for (const list of columns.values()) list.sort((a, b) => a.ref.row - b.ref.row);
+      for (const list of rows.values()) list.sort((a, b) => a.ref.col - b.ref.col);
       this.bySheet.set(sheet.name, cells);
+      this.columns.set(sheet.name, columns);
+      this.rows.set(sheet.name, rows);
     }
   }
 
@@ -148,46 +265,97 @@ export class FamilyIndex {
     return found;
   }
 
-  /** The longer of the column run and the row run through `key` (the column run on a tie). */
-  familyOf(key: CellKey): FormulaFamily {
+  /** The formula cell at `key`, when the model has one. */
+  cell(key: CellKey): WorkbookCell | undefined {
     const bang = key.lastIndexOf("!");
-    const sheet = key.slice(0, bang);
-    const cells = this.bySheet.get(sheet);
-    const single: FormulaFamily = { range: key, cells: 1, members: [key] };
     const at = /^([A-Z]{1,3})([0-9]+)$/.exec(key.slice(bang + 1));
-    if (cells === undefined || at === null) return single;
-    const start = cells.get(`${Number(at[2])}:${columnNumber(at[1])}`);
+    if (at === null) return undefined;
+    return this.bySheet.get(key.slice(0, bang))?.get(`${Number(at[2])}:${columnNumber(at[1])}`);
+  }
+
+  /**
+   * Every copy of the cell's formula in its column, or in its row when the
+   * row holds more copies (the column on a tie).
+   */
+  familyOf(key: CellKey): FormulaFamily {
+    const cached = this.cache.get(key);
+    if (cached !== undefined) return cached;
+    const single: FormulaFamily = { range: key, cells: 1, members: [key], runs: [key] };
+    const start = this.cell(key);
     if (start === undefined) return single;
+    const sheet = start.ref.sheet;
     const form = this.form(start);
-    const same = (row: number, col: number): boolean => {
-      const cell = cells.get(`${row}:${col}`);
-      return cell !== undefined && this.form(cell) === form;
-    };
-    const { row, col } = start.ref;
-    let top = row;
-    while (top > 1 && same(top - 1, col)) top--;
-    let bottom = row;
-    while (same(bottom + 1, col)) bottom++;
-    let left = col;
-    while (left > 1 && same(row, left - 1)) left--;
-    let right = col;
-    while (same(row, right + 1)) right++;
-    const down = bottom - top + 1;
-    const across = right - left + 1;
-    if (down === 1 && across === 1) return single;
-    const letters = columnLetters(col);
-    if (down >= across) {
-      const members: CellKey[] = [];
-      for (let r = top; r <= bottom; r++) members.push(`${sheet}!${letters}${r}`);
-      return { range: `${sheet}!${letters}${top}:${letters}${bottom}`, cells: down, members };
+    const down = (this.columns.get(sheet)?.get(start.ref.col) ?? []).filter((cell) => this.form(cell) === form);
+    const across = (this.rows.get(sheet)?.get(start.ref.row) ?? []).filter((cell) => this.form(cell) === form);
+    const members = down.length >= across.length ? down : across;
+    if (members.length <= 1) {
+      this.cache.set(key, single);
+      return single;
     }
-    const members: CellKey[] = [];
-    for (let c = left; c <= right; c++) members.push(`${sheet}!${columnLetters(c)}${row}`);
-    return { range: `${sheet}!${columnLetters(left)}${row}:${columnLetters(right)}${row}`, cells: across, members };
+    const vertical = members === down;
+    const position = (cell: WorkbookCell): number => (vertical ? cell.ref.row : cell.ref.col);
+    const name = (cell: WorkbookCell): string => `${columnLetters(cell.ref.col)}${cell.ref.row}`;
+    const runs: string[] = [];
+    let first = members[0];
+    let last = members[0];
+    for (const cell of [...members.slice(1), undefined]) {
+      if (cell !== undefined && position(cell) === position(last) + 1) {
+        last = cell;
+        continue;
+      }
+      runs.push(first === last ? `${sheet}!${name(first)}` : `${sheet}!${name(first)}:${name(last)}`);
+      if (cell !== undefined) {
+        first = cell;
+        last = cell;
+      }
+    }
+    const family: FormulaFamily = {
+      range: `${sheet}!${name(members[0])}:${name(members[members.length - 1])}`,
+      cells: members.length,
+      members: members.map((cell): CellKey => `${sheet}!${name(cell)}`),
+      runs,
+    };
+    // Only this key: another member's own row may hold more copies, which would make its family a row.
+    this.cache.set(key, family);
+    return family;
   }
 }
 
 /** `FamilyIndex.familyOf` for a single lookup. */
 export function familyOf(model: Pick<WorkbookModel, "sheets">, key: CellKey): FormulaFamily {
   return new FamilyIndex(model).familyOf(key);
+}
+
+/**
+ * `patch` written into every copy of its target's formula: each member of
+ * the target's family gets `afterFormula` translated to its own position.
+ * Members that are array formulas, or whose translation would leave the
+ * sheet, keep their formula. Returns `patch` itself when the family has no
+ * other member. `skip` lists cells another fix already writes.
+ */
+export function familyPatch(index: FamilyIndex, patch: PatchProposal, skip: ReadonlySet<CellKey> = new Set()): PatchProposal {
+  const targetKey: CellKey = `${patch.target.sheet}!${patch.target.address}`;
+  const target = index.cell(targetKey);
+  if (target === undefined || target.formulaKind === "array" || target.formula !== patch.beforeFormula) return patch;
+  const family = index.familyOf(targetKey);
+  if (family.cells <= 1) return patch;
+  const siblings: PatchSibling[] = [];
+  for (const member of family.members) {
+    if (member === targetKey || skip.has(member)) continue;
+    const cell = index.cell(member);
+    if (cell?.formula === undefined || cell.formulaKind === "array") continue;
+    const after = translateFormula(patch.afterFormula, cell.ref.row - target.ref.row, cell.ref.col - target.ref.col);
+    if (after === undefined) continue;
+    siblings.push({ target: cell.ref, beforeFormula: cell.formula, afterFormula: after });
+  }
+  if (siblings.length === 0) return patch;
+  const copies = siblings.length + 1;
+  return {
+    ...patch,
+    patchId: `${patch.patchId}@${family.range}`,
+    siblings,
+    rationale:
+      `${patch.rationale} The same guard is written into all ${copies.toLocaleString("en-US")} copies of this formula in ${family.range}` +
+      `${family.runs.length > 1 ? ` (${family.runs.length} blocks)` : ""}, each with its own row's cells.`,
+  };
 }

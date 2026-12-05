@@ -300,6 +300,36 @@ class WorkbookIndex {
   }
 }
 
+/**
+ * One WorkbookIndex per HF_Instance, model, and ledger. Building one walks
+ * every cell (about 200 ms for 350,000 cells), and a session prepares many
+ * jobs on the same workbook: one per rule, plus each failing example,
+ * verification stage, and export check. Models and ledgers are never
+ * mutated. A caller that writes formulas into an instance writes guards
+ * that read the cells the original formulas read, so the cached
+ * precedents stay valid.
+ */
+const INDEXES = new WeakMap<HfInstance, WeakMap<WorkbookModel, WeakMap<readonly CellTrustEntry[], WorkbookIndex>>>();
+
+function indexFor(model: WorkbookModel, hf: HfInstance, ledger: readonly CellTrustEntry[]): WorkbookIndex {
+  let byModel = INDEXES.get(hf);
+  if (byModel === undefined) {
+    byModel = new WeakMap();
+    INDEXES.set(hf, byModel);
+  }
+  let byLedger = byModel.get(model);
+  if (byLedger === undefined) {
+    byLedger = new WeakMap();
+    byModel.set(model, byLedger);
+  }
+  let index = byLedger.get(ledger);
+  if (index === undefined) {
+    index = new WorkbookIndex(model, hf, ledger);
+    byLedger.set(ledger, index);
+  }
+  return index;
+}
+
 // ---------------------------------------------------------------------------
 // Job preparation: validation and pre-run rejections (Requirement 11.7, 11.8)
 // ---------------------------------------------------------------------------
@@ -609,7 +639,7 @@ function prepareJob(
   }
   const seed = resolveSeed(config);
   const { numRuns, timeLimitMs } = validateLimits(config);
-  const index = new WorkbookIndex(model, hf, ledger);
+  const index = indexFor(model, hf, ledger);
   const seen = new Set<CellKey>();
   const inputs = config.inputs.map((input) => prepareInput(index, hf, input, seen));
   const rules = config.rules.map((ast) => prepareRule(index, inputs, ast));

@@ -1,14 +1,17 @@
 /**
- * DreadSheet Web Worker entry. Owns the ExcelJS + HyperFormula session and
- * answers `WorkerRequestMessage`s with `WorkerResponseMessage`s.
+ * DreadSheet Web Worker entry. Owns the ExcelJS + HyperFormula session of one
+ * workbook tab and answers `WorkerRequestMessage`s with
+ * `WorkerResponseMessage`s. Every open workbook gets its own worker; closing
+ * the tab terminates it, which frees every byte the session held.
  *
- * Requests run one at a time in arrival order, so a load never swaps the
- * HF_Instance under a running fuzz job. CANCEL_RUN skips the queue: the
- * fuzz loop yields between rules and stops at the next rule boundary.
+ * Requests run one at a time in arrival order, so a load or an edit never
+ * swaps engine state under a running job. CANCEL_RUN skips the queue: audits,
+ * verifications, and exports check it between rules and stages.
  * Nothing here performs network I/O.
  */
 import type { WorkerRequestMessage, WorkerResponseMessage } from "./protocol";
 import { Session, SessionError } from "./session";
+import { changesTransfer, snapshotTransfer } from "./snapshot";
 
 /** The part of DedicatedWorkerGlobalScope this file uses (the project compiles against the DOM lib). */
 interface WorkerScope {
@@ -27,6 +30,9 @@ const REQUEST_TYPES: ReadonlySet<string> = new Set([
   "RUN_FUZZ",
   "VERIFY_PATCH",
   "EXPORT_XLSX",
+  "EXPORT_EDITED",
+  "SET_CELLS",
+  "REBASE",
   "CANCEL_RUN",
 ]);
 
@@ -34,13 +40,15 @@ function post(message: WorkerResponseMessage, transfer: Transferable[] = []): vo
   scope.postMessage(message, transfer);
 }
 
-/** Shape check at the boundary; payload fields are validated again by the core. */
+/** Shape check at the boundary; payload fields are validated again by the session and the core. */
 function asRequest(data: unknown): WorkerRequestMessage | undefined {
   if (typeof data !== "object" || data === null) return undefined;
   const record = data as Record<string, unknown>;
   if (typeof record.type !== "string" || !REQUEST_TYPES.has(record.type)) return undefined;
   if (typeof record.requestId !== "string") return undefined;
   if (record.type === "LOAD_WORKBOOK" && !(record.bytes instanceof ArrayBuffer)) return undefined;
+  if (record.type === "SET_CELLS" && !Array.isArray(record.inputs)) return undefined;
+  if (record.type === "VERIFY_PATCH" && typeof record.patchId !== "string") return undefined;
   return data as WorkerRequestMessage;
 }
 
@@ -48,13 +56,21 @@ function yieldControl(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+function stageHooks(requestId: string) {
+  return {
+    onStage: (stage: string, done: number, total: number) => post({ type: "PROGRESS", requestId, stage, done, total }),
+    isCancelled: () => cancelled.has(requestId),
+    yieldControl,
+  };
+}
+
 async function handle(request: WorkerRequestMessage): Promise<void> {
   const { requestId } = request;
   try {
     switch (request.type) {
       case "LOAD_WORKBOOK": {
-        const payload = await session.load(request.fileName, request.bytes);
-        post({ type: "WORKBOOK_LOADED", requestId, ...payload });
+        const { snapshot, scan, rules, coverage, elapsedMs } = await session.load(request.fileName, request.bytes, stageHooks(requestId));
+        post({ type: "WORKBOOK_LOADED", requestId, snapshot, scan, rules, coverage, elapsedMs }, snapshotTransfer(snapshot));
         return;
       }
       case "COMPILE_RULES":
@@ -70,13 +86,28 @@ async function handle(request: WorkerRequestMessage): Promise<void> {
         return;
       }
       case "VERIFY_PATCH": {
-        const payload = await session.verify(request.patch, request.config);
+        const payload = await session.verifyProposal(request.patchId, stageHooks(requestId));
         post({ type: "PATCH_VERIFIED", requestId, ...payload });
         return;
       }
       case "EXPORT_XLSX": {
-        const payload = await session.exportXlsx(request.patchIds);
+        const payload = await session.exportXlsx(request.patchIds, stageHooks(requestId));
         post({ type: "XLSX_EXPORTED", requestId, ...payload }, [payload.bytes]);
+        return;
+      }
+      case "EXPORT_EDITED": {
+        const payload = await session.exportEdits();
+        post({ type: "EDITED_EXPORTED", requestId, ...payload }, [payload.bytes]);
+        return;
+      }
+      case "SET_CELLS": {
+        const payload = session.setCells(request.inputs);
+        post({ type: "CELLS_SET", requestId, ...payload }, changesTransfer(payload.changes));
+        return;
+      }
+      case "REBASE": {
+        const payload = session.rebase();
+        post({ type: "WORKBOOK_REBASED", requestId, ...payload }, snapshotTransfer(payload.snapshot));
         return;
       }
       case "CANCEL_RUN":

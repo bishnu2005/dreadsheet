@@ -511,6 +511,31 @@ const REFERENCE_TEXT = /^(?:'(?:[^']|'')+'!|[A-Za-z_\\\u00C0-\uFFFF][\w.\u00C0-\
 
 const NUMBER_LITERAL_TEXT = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
+const SHEET_PREFIX = String.raw`((?:'(?:[^']|'')+'|[A-Za-z_\\\u00C0-\uFFFF][\w.\u00C0-\uFFFF]*)!)?`;
+const CELL_RANGE_PARTS = new RegExp(String.raw`^${SHEET_PREFIX}(\$?)([A-Za-z]{1,3})(\$?)(\d+):(\$?)([A-Za-z]{1,3})(\$?)(\d+)$`);
+const COLUMN_RANGE_PARTS = new RegExp(String.raw`^${SHEET_PREFIX}(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})$`);
+
+/**
+ * The first column (VLOOKUP) or first row (HLOOKUP) of a range reference,
+ * keeping its sheet and `$` marks: `Data!$A$2:$F$90` -> `Data!$A$2:$A$90`.
+ * `undefined` for anything but a plain range.
+ */
+function edgeOfRange(text: string, edge: "column" | "row"): string | undefined {
+  const cells = CELL_RANGE_PARTS.exec(text.trim());
+  if (cells !== null) {
+    const [, prefix = "", c1abs, c1, r1abs, r1, c2abs, c2, r2abs, r2] = cells;
+    return edge === "column"
+      ? `${prefix}${c1abs}${c1}${r1abs}${r1}:${c1abs}${c1}${r2abs}${r2}`
+      : `${prefix}${c1abs}${c1}${r1abs}${r1}:${c2abs}${c2}${r1abs}${r1}`;
+  }
+  const columns = COLUMN_RANGE_PARTS.exec(text.trim());
+  if (columns !== null && edge === "column") {
+    const [, prefix = "", c1abs, c1] = columns;
+    return `${prefix}${c1abs}${c1}:${c1abs}${c1}`;
+  }
+  return undefined;
+}
+
 /** An IRR guess the template keeps: absent, or a number literal (a cell guess could hide a bad guess). */
 function isLiteralGuess(node: FormulaNode | undefined, source: string): boolean {
   if (node === undefined || node.kind === "empty") return true;
@@ -597,7 +622,78 @@ class Analyzer {
       return this.subject.divisor !== undefined ? this.divisorGuard(counterexample) : this.zeroDivisorGuard(counterexample);
     }
     if (code === "#NUM!") return this.argumentGuard(counterexample);
-    return miss(`${this.subject.label} is ${code} with the failing test values, and automatic fixes cover only #DIV/0! and #NUM!`);
+    if (code === "#N/A") return this.lookupGuard(counterexample);
+    return miss(`${this.subject.label} is ${code} with the failing test values, and automatic fixes cover only #DIV/0!, #NUM!, and #N/A from a lookup`);
+  }
+
+  /**
+   * `#N/A` from a lookup written in the formula whose key is missing from
+   * the lookup column: `IF(ISNA(MATCH(<key>,<first column>,<type>)),...)`,
+   * where MATCH with the lookup's own match type finds exactly the keys the
+   * lookup finds. An explicit test of the cause, not an error wrapper.
+   */
+  private lookupGuard(counterexample: FuzzAssignment): Outcome {
+    this.scratch.use(counterexample);
+    const calls = nodesOf(this.subject.root).filter((node) => node.kind === "call");
+    for (const call of calls) {
+      if (call.kind !== "call") continue;
+      const result = this.evaluate(call);
+      if (!isCellError(result) || result.code !== "#N/A") continue;
+      const lookup = this.lookupParts(call);
+      if (lookup === undefined) continue;
+      const key = this.evaluate(lookup.key);
+      if (key === undefined || isCellError(key)) continue; // the error comes from the key, not a missing key
+      const condition = `ISNA(MATCH(${this.text(lookup.key)},${lookup.vector},${lookup.matchType}))`;
+      if (this.scratch.evaluate(condition, this.subject.sheet) !== true) continue;
+      this.scratch.use(undefined);
+      const loaded = this.scratch.evaluate(condition, this.subject.sheet);
+      const loadedCall = this.evaluate(call);
+      this.scratch.use(counterexample);
+      // The guard must not fire on the workbook as loaded unless the lookup fails there too.
+      if (loaded === true && !(isCellError(loadedCall) && loadedCall.code === "#N/A")) continue;
+      return {
+        kind: "guard",
+        condition,
+        because: `instead of showing #N/A when ${this.text(lookup.key)} is not in ${lookup.vector}`,
+      };
+    }
+    return miss(
+      `${this.subject.label} is #N/A with the failing test values, but no lookup written in its formula misses its key there, ` +
+        "so the error comes from a cell this formula reads",
+    );
+  }
+
+  /** Key, the vector MATCH searches, and the match type of a VLOOKUP, HLOOKUP, MATCH, or XLOOKUP call over a plain range. */
+  private lookupParts(call: FormulaNode & { readonly kind: "call" }): { key: FormulaNode; vector: string; matchType: number } | undefined {
+    const name = call.name.replace(/^_xlfn\./i, "").toUpperCase();
+    const [key, table, third, fourth, fifth] = call.args;
+    if (key === undefined || key.kind === "empty" || table === undefined) return undefined;
+    const tableText = this.text(table);
+    const flag = (node: FormulaNode | undefined, fallback: number): number | undefined => {
+      if (node === undefined || node.kind === "empty") return fallback;
+      const value = this.evaluate(node);
+      if (typeof value === "boolean") return value ? 1 : 0;
+      return typeof value === "number" ? value : undefined;
+    };
+    if (name === "VLOOKUP" || name === "HLOOKUP") {
+      const exact = flag(fourth, 1);
+      const vector = edgeOfRange(tableText, name === "VLOOKUP" ? "column" : "row");
+      if (vector === undefined || exact === undefined) return undefined;
+      return { key, vector, matchType: exact === 0 ? 0 : 1 };
+    }
+    if (name === "MATCH") {
+      const type = flag(third, 1);
+      if (type === undefined || table.kind !== "leaf" || !REFERENCE_TEXT.test(tableText)) return undefined;
+      return { key, vector: tableText, matchType: type > 0 ? 1 : type < 0 ? -1 : 0 };
+    }
+    if (name === "XLOOKUP") {
+      const mode = flag(fifth, 0);
+      if (mode !== 0 || table.kind !== "leaf" || !REFERENCE_TEXT.test(tableText)) return undefined;
+      // An if_not_found argument already handles a missing key.
+      if (fourth !== undefined && fourth.kind !== "empty") return undefined;
+      return { key, vector: tableText, matchType: 0 };
+    }
+    return undefined;
   }
 
   /** Requirement 13.3, 13.4: `IF(<divisor><=0,...)` on a Non_Negative_Division_Subject. */
@@ -677,13 +773,17 @@ class Analyzer {
       const candidates = call.args.filter((arg, i) => arg.kind !== "empty" && (numeric(values[i]) ?? 1) <= 0);
       this.scratch.use(undefined);
       const loaded = candidates.map((arg) => numeric(this.evaluate(arg)));
+      // The call already shows an error in the workbook as loaded (a guarded lookup above it now returns 0):
+      // a guard there replaces that error, so the argument need not be positive at the loaded values.
+      const brokenAsLoaded = isCellError(this.evaluate(call));
       this.scratch.use(counterexample);
       for (const [i, arg] of candidates.entries()) {
         const restored = loaded[i];
-        if (restored === undefined || restored <= 0) continue;
+        const probe = restored !== undefined && restored > 0 ? restored : brokenAsLoaded && restored !== undefined ? 1 : undefined;
+        if (probe === undefined) continue;
         const source = this.subject.cell.formula;
         const substituted =
-          source.slice(call.start, arg.start) + `(${formatNumber(restored)})` + source.slice(arg.end, call.end);
+          source.slice(call.start, arg.start) + `(${formatNumber(probe)})` + source.slice(arg.end, call.end);
         if (isCellError(this.scratch.evaluate(substituted, this.subject.sheet))) continue;
         return {
           kind: "guard",
@@ -948,53 +1048,83 @@ function fromPreError(patchId: string, error: FuzzPreError): PatchVerifyError {
   return { ...error, patchId };
 }
 
-/** The model cell `patch` replaces, after checking that the patch fits the workbook. */
-function patchTarget(model: WorkbookModel, patch: PatchProposal): { cell: WorkbookCell } | PatchVerifyError {
+/** One cell a patch rewrites: the model cell and its new formula. */
+interface PatchedCell {
+  readonly cell: WorkbookCell;
+  readonly after: string;
+}
+
+/**
+ * The model cells `patch` replaces (the target first, then every sibling),
+ * after checking that each one fits the workbook.
+ */
+function patchTargets(model: WorkbookModel, patch: PatchProposal): PatchedCell[] | PatchVerifyError {
   const raw: unknown = patch;
   const patchId = isRecord(raw) && typeof raw.patchId === "string" ? raw.patchId : "(no id)";
   const invalid = (message: string, cell?: CellKey) => verifyError(patchId, "INVALID_PATCH", message, cell);
   if (!isRecord(raw) || !isRecord(raw.target)) return invalid(`Patch ${patchId} has no target cell.`);
-  const { sheet, address } = raw.target;
-  if (typeof sheet !== "string" || typeof address !== "string") return invalid(`Patch ${patchId} has no target cell.`);
-  const key = operandKey(model, { kind: "cell", ref: { sheet, address, row: 0, col: 0 } }) ?? `${sheet}!${address}`;
-  const cell = cellsByKey(model).get(key);
-  if (cell?.formula === undefined || cell.readError !== undefined) {
-    return invalid(`Patch ${patchId} targets ${key}, which holds no readable formula.`, key);
+  const cells = cellsByKey(model);
+  const one = (target: unknown, before: unknown, after: unknown): PatchedCell | PatchVerifyError => {
+    if (!isRecord(target)) return invalid(`Patch ${patchId} has no target cell.`);
+    const { sheet, address } = target;
+    if (typeof sheet !== "string" || typeof address !== "string") return invalid(`Patch ${patchId} has no target cell.`);
+    const key = operandKey(model, { kind: "cell", ref: { sheet, address, row: 0, col: 0 } }) ?? `${sheet}!${address}`;
+    const cell = cells.get(key);
+    if (cell?.formula === undefined || cell.readError !== undefined) {
+      return invalid(`Patch ${patchId} targets ${key}, which holds no readable formula.`, key);
+    }
+    if (before !== cell.formula) {
+      return invalid(`Patch ${patchId} expects ${key} to hold ${String(before)}, but it holds ${cell.formula}.`, key);
+    }
+    if (typeof after !== "string" || after.trim() === "" || after.trimStart().startsWith("=")) {
+      return invalid(`Patch ${patchId} needs an afterFormula without a leading "=".`, key);
+    }
+    if (cannotEvaluate(cell.formula)) {
+      return invalid(`Patch ${patchId} targets ${key}, which is Unsupported and never evaluated.`, key);
+    }
+    if (cannotEvaluate(after)) {
+      return invalid(`Patch ${patchId} uses a construct DreadSheet does not evaluate: ${after}.`, key);
+    }
+    return { cell, after };
+  };
+  const first = one(raw.target, raw.beforeFormula, raw.afterFormula);
+  if ("code" in first) return first;
+  const targets: PatchedCell[] = [first];
+  const seen = new Set<CellKey>([cellKey(first.cell)]);
+  const siblings: unknown = raw.siblings;
+  if (siblings !== undefined) {
+    if (!Array.isArray(siblings)) return invalid(`Patch ${patchId} lists its siblings in an unreadable form.`);
+    for (const sibling of siblings as unknown[]) {
+      if (!isRecord(sibling)) return invalid(`Patch ${patchId} lists a sibling with no target cell.`);
+      const next = one(sibling.target, sibling.beforeFormula, sibling.afterFormula);
+      if ("code" in next) return next;
+      const key = cellKey(next.cell);
+      if (seen.has(key)) return invalid(`Patch ${patchId} writes ${key} twice.`, key);
+      seen.add(key);
+      targets.push(next);
+    }
   }
-  if (raw.beforeFormula !== cell.formula) {
-    return invalid(
-      `Patch ${patchId} expects ${key} to hold ${String(raw.beforeFormula)}, but it holds ${cell.formula}.`,
-      key,
-    );
-  }
-  const after = raw.afterFormula;
-  if (typeof after !== "string" || after.trim() === "" || after.trimStart().startsWith("=")) {
-    return invalid(`Patch ${patchId} needs an afterFormula without a leading "=".`, key);
-  }
-  if (cannotEvaluate(cell.formula)) {
-    return invalid(`Patch ${patchId} targets ${key}, which is Unsupported and never evaluated.`, key);
-  }
-  if (cannotEvaluate(after)) {
-    return invalid(`Patch ${patchId} uses a construct DreadSheet does not evaluate: ${after}.`, key);
-  }
-  return { cell };
+  return targets;
 }
 
-function withFormula(model: WorkbookModel, target: WorkbookCell, formula: string): WorkbookModel {
+function withFormulas(model: WorkbookModel, targets: readonly PatchedCell[]): WorkbookModel {
   // A patched shared master or child becomes a single formula (Requirement 15.4).
-  const patched: WorkbookCell = {
-    ref: target.ref,
-    cached: target.cached,
-    formula,
-    formulaKind: "single",
-    ...(target.numFmt === undefined ? {} : { numFmt: target.numFmt }),
-  };
+  const replaced = new Map<WorkbookCell, WorkbookCell>();
+  const sheets = new Set<string>();
+  for (const { cell, after } of targets) {
+    sheets.add(cell.ref.sheet);
+    replaced.set(cell, {
+      ref: cell.ref,
+      cached: cell.cached,
+      formula: after,
+      formulaKind: "single",
+      ...(cell.numFmt === undefined ? {} : { numFmt: cell.numFmt }),
+    });
+  }
   return {
     ...model,
     sheets: model.sheets.map((sheet) =>
-      sheet.name !== target.ref.sheet
-        ? sheet
-        : { ...sheet, cells: sheet.cells.map((cell) => (cell === target ? patched : cell)) },
+      !sheets.has(sheet.name) ? sheet : { ...sheet, cells: sheet.cells.map((cell) => replaced.get(cell) ?? cell) },
     ),
   };
 }
@@ -1053,9 +1183,25 @@ function affectedAddresses(hf: HfInstance, target: SimpleCellAddress): Set<strin
   return reached;
 }
 
-/** Formula cells to compare: the patched cell and its dependents, or every formula cell as a fallback. */
-function comparedCells(original: Rebuilt, patched: Rebuilt, target: WorkbookCell): ComparedCell[] {
-  const start = hfAddress(original.hf, target);
+/**
+ * Formula cells to compare. One patched cell: it and its dependents, or every
+ * formula cell as a fallback. A family patch: every patched cell. A dependent
+ * changes only through a patched cell, and a column total over the family
+ * legitimately changes when a sibling's own error is fixed, so the patched
+ * cells carry the whole check (see `checkPreservation`).
+ */
+function comparedCells(original: Rebuilt, patched: Rebuilt, targets: readonly WorkbookCell[]): ComparedCell[] {
+  if (targets.length > 1) {
+    const compared: ComparedCell[] = [];
+    for (const cell of targets) {
+      const a = hfAddress(original.hf, cell);
+      const b = hfAddress(patched.hf, cell);
+      if (a !== undefined && b !== undefined) compared.push({ key: cellKey(cell), original: a, patched: b });
+    }
+    return compared;
+  }
+  const target = targets[0];
+  const start = target === undefined ? undefined : hfAddress(original.hf, target);
   const affected = start === undefined ? undefined : affectedAddresses(original.hf, start);
   const compared: ComparedCell[] = [];
   for (const sheet of original.model.sheets) {
@@ -1079,7 +1225,27 @@ function describeChanges(changes: readonly Change[]): string {
   return joinList(extra > 0 ? [...named, `${extra} more cells`] : named);
 }
 
-type PreservationOutcome = { readonly holds: true } | { readonly holds: false; readonly failure: FuzzFailureReport };
+type PreservationOutcome =
+  | { readonly holds: true; readonly loadedFixed: readonly CellKey[] }
+  | { readonly holds: false; readonly failure: FuzzFailureReport };
+
+/** Rule shapes a sibling's value is judged by: the No_Errors and Bound rules of the patch. */
+type SiblingShape = Exclude<RuleShape, { readonly kind: "other" }>;
+
+/** Whether `value` breaks one of `shapes`: an error for No_Errors, outside the bound (or not a number) for Bound. */
+function violates(value: CellScalar, shapes: readonly SiblingShape[]): boolean {
+  for (const shape of shapes) {
+    if (isCellError(value)) return true;
+    if (shape.kind === "bound") {
+      const number = numeric(value);
+      if (number === undefined) return true;
+      const ok =
+        shape.op === ">=" ? number >= shape.value : shape.op === ">" ? number > shape.value : shape.op === "<=" ? number <= shape.value : shape.op === "<" ? number < shape.value : true;
+      if (!ok) return true;
+    }
+  }
+  return false;
+}
 
 /** Values both workbooks hold now for `cells` that are not Scalar_Equal. */
 function changedCells(original: Rebuilt, patched: Rebuilt, cells: readonly ComparedCell[]): Change[] {
@@ -1118,14 +1284,22 @@ function checkPreservation(
   original: Rebuilt,
   patched: Rebuilt,
   patch: PatchProposal,
-  target: WorkbookCell,
+  targets: readonly WorkbookCell[],
   config: FuzzJobConfig,
+  shapes: readonly SiblingShape[],
+  checkLoaded = true,
 ): PreservationOutcome | PatchVerifyError {
   const before = assignmentChecker(original.model, original.hf, original.ledger, config);
   if (isFuzzPreError(before)) return fromPreError(patch.patchId, before);
   const after = assignmentChecker(patched.model, patched.hf, patched.ledger, config);
   if (isFuzzPreError(after)) return fromPreError(patch.patchId, after);
-  const cells = comparedCells(original, patched, target);
+  const allCells = comparedCells(original, patched, targets);
+  // A sibling (any patched cell but the target) may change only where its own value breaks the
+  // patch's rules on the original: that is the copy of the bug the family patch fixes there.
+  const siblings = new Set<CellKey>(targets.slice(1).map((cell) => cellKey(cell)));
+  const disallowed = (changes: readonly Change[]): Change[] =>
+    changes.filter((change) => !(siblings.has(change.key) && violates(change.before, shapes)));
+  const cells = allCells;
   const changedReport = (assignment: FuzzAssignment, changes: readonly Change[], where: string, run: Pick<FuzzFailureReport, "seed" | "path" | "numRuns">): FuzzFailureReport => {
     const observed: Record<CellKey, CellScalar> = {};
     for (const change of changes) observed[change.key] = change.after;
@@ -1149,7 +1323,7 @@ function checkPreservation(
     before.write(assignment);
     after.write(assignment);
     if (!before.allRulesPass()) return true;
-    const changes = changedCells(original, patched, cells);
+    const changes = disallowed(changedCells(original, patched, cells));
     if (changes.length > 0) found = changes;
     return changes.length === 0;
   });
@@ -1182,9 +1356,11 @@ function checkPreservation(
   }
 
   // The workbook as loaded: both instances hold the loaded inputs again.
-  if (!before.allRulesPass()) return { holds: true }; // the loaded state is itself a failure the patch must change
-  const loadedChanges = changedCells(original, patched, cells);
-  if (loadedChanges.length === 0) return { holds: true };
+  if (!checkLoaded || !before.allRulesPass()) return { holds: true, loadedFixed: [] }; // the loaded state is itself a failure the patch must change
+  const all = changedCells(original, patched, cells);
+  const loadedChanges = disallowed(all);
+  const loadedFixed = all.filter((change) => !loadedChanges.includes(change)).map((change) => change.key);
+  if (loadedChanges.length === 0) return { holds: true, loadedFixed };
   const run = { seed: before.seed, path: "", numRuns: 0 };
   return { holds: false, failure: changedReport(loadedAssignment(original, config), loadedChanges, "in the workbook as loaded,", run) };
 }
@@ -1206,34 +1382,141 @@ function interrupted(patch: PatchProposal, config: FuzzJobConfig, stage: string)
   return verifyError(patch.patchId, "INTERRUPTED", interruptedMessage(config.timeLimitMs, stage));
 }
 
-function runVerification(
+/** Outcome of `checkFamilyPreservation`. */
+export type FamilyPreservation =
+  | { readonly holds: true; readonly loadedFixed: readonly CellKey[] }
+  | { readonly holds: false; readonly failure: FuzzFailureReport };
+
+/**
+ * The Preservation_Property of a family patch over every cell it writes, on
+ * the whole workbook: in the workbook as loaded and on `assignments` seeded
+ * assignments of `config`'s inputs, each patched cell keeps its value unless
+ * its own value breaks the patch's rules there (an error a copy of the guard
+ * clears). The fix itself is proven per cell by `verifyPatch` on scoped
+ * workbooks; this check covers what a scope cannot see: copies the rules
+ * never name, and inputs they share (a rate table every row reads).
+ */
+export function checkFamilyPreservation(
+  model: WorkbookModel,
+  patch: PatchProposal,
+  config: FuzzJobConfig,
+  assignments: number,
+): FamilyPreservation | PatchVerifyError {
+  const targets = patchTargets(model, patch);
+  if (!Array.isArray(targets)) return targets;
+  const built: Rebuilt[] = [];
+  try {
+    try {
+      built.push(rebuild(model));
+      built.push(rebuild(withFormulas(model, targets)));
+    } catch (error) {
+      return verifyError(patch.patchId, "ENGINE_FAILED", `The formula engine could not rebuild the workbook: ${errorText(error)}`);
+    }
+    const [original, patched] = built;
+    const shapes = config.rules.map(ruleShape).filter((shape): shape is SiblingShape => shape.kind !== "other");
+    const outcome = checkPreservation(original, patched, patch, targets.map((target) => target.cell), { ...config, numRuns: Math.max(1, assignments) }, shapes);
+    if ("code" in outcome) return outcome;
+    return outcome.holds ? { holds: true, loadedFixed: outcome.loadedFixed } : { holds: false, failure: outcome.failure };
+  } finally {
+    for (const { hf } of built) hf.destroy();
+  }
+}
+
+/** Options of `verifyPatch` beyond the Requirement 14 job. Every field is optional. */
+export interface VerifyOptions {
+  /**
+   * More jobs whose every rule must also pass on the patched workbook, each
+   * with its own inputs: the rules of other cells the same patch fixes (a
+   * family patch fixes every copy of the formula). Their rule ids join
+   * `ruleIdsChecked`. Each also gets a shorter Preservation_Property check.
+   */
+  readonly extraConfigs?: readonly FuzzJobConfig[];
+  /**
+   * Fix_Property jobs for family siblings: the patch's rules restated for a
+   * sibling, with that sibling's inputs. Their ids stay off `ruleIdsChecked`;
+   * the siblings are listed in `familyCellsChecked`.
+   */
+  readonly siblingChecks?: readonly { readonly cell: CellKey; readonly config: FuzzJobConfig }[];
+  /** Replaces `timeLimitMs` of every job: verification gets its own budget per rule. */
+  readonly timeLimitMs?: number;
+  /**
+   * Seeded assignments of the Preservation_Property (VERIFY_NUM_RUNS when
+   * absent). A caller proving the same fix for another failing cell, whose
+   * copies of the guard a full check already covers, asks for fewer.
+   */
+  readonly preservationRuns?: number;
+  /**
+   * Fresh runs a rule must complete when the time limit stops it before
+   * `numRuns`: below this the verification is INTERRUPTED, at or above it the
+   * receipt states the smaller `numRuns`. Defaults to the full count.
+   */
+  readonly minFreshRuns?: number;
+  /** Checked between stages; `true` stops with INTERRUPTED. */
+  readonly isCancelled?: () => boolean;
+  /** Awaited between stages so a worker can read a cancel message. */
+  readonly yieldControl?: () => Promise<void>;
+  /** Called before each stage with a plain description of it. */
+  readonly onStage?: (stage: string, done: number, total: number) => void;
+}
+
+/** Thrown inside `runVerification` to stop it with a PatchVerifyError. */
+class Stop extends Error {
+  constructor(readonly error: PatchVerifyError) {
+    super(error.message);
+  }
+}
+
+async function runVerification(
   original: Rebuilt,
   patched: Rebuilt,
   patch: PatchProposal,
-  target: WorkbookCell,
+  targets: readonly WorkbookCell[],
   config: FuzzJobConfig,
   now: Clock,
-): VerificationReceipt | PatchVerifyError {
+  options: VerifyOptions,
+): Promise<VerificationReceipt | PatchVerifyError> {
+  const budget = (job: FuzzJobConfig): FuzzJobConfig =>
+    options.timeLimitMs === undefined ? job : { ...job, timeLimitMs: options.timeLimitMs };
+  const primary = budget(config);
+  const extras = (options.extraConfigs ?? []).map(budget);
+  const siblingJobs = (options.siblingChecks ?? []).map((check) => ({ cell: check.cell, config: budget(check.config) }));
+  const stages = 3 + extras.length + siblingJobs.length;
+  let stage = 0;
+  const checkpoint = async (description: string): Promise<void> => {
+    await options.yieldControl?.();
+    if (options.isCancelled?.() === true) {
+      throw new Stop(verifyError(patch.patchId, "INTERRUPTED", "Verification was stopped before it finished, so the fix is not verified."));
+    }
+    options.onStage?.(description, stage++, stages);
+  };
+
+  await checkpoint("Re-running the failing tests on your original workbook");
   // The same job on the original workbook recovers each shrunk counterexample and its Replay_Token.
-  const baseline = runFuzzJob(original.model, original.hf, original.ledger, config, now);
+  // A time limit here only means fewer counterexamples to replay; the fresh runs below decide.
+  const baseline = runFuzzJob(original.model, original.hf, original.ledger, primary, now);
   if (isFuzzPreError(baseline)) return fromPreError(patch.patchId, baseline);
-  if (baseline.interrupted) return interrupted(patch, config, "re-running the audit on your original workbook");
 
   // As many fresh runs as the job itself (at least VERIFY_NUM_RUNS): a re-audit with the same
   // seed, inputs, and rules makes exactly these runs, so it cannot find a break this check missed.
-  const freshRuns = Math.max(VERIFY_NUM_RUNS, config.numRuns);
+  const freshRuns = (job: FuzzJobConfig): number => Math.max(VERIFY_NUM_RUNS, job.numRuns);
+  let leastRuns = freshRuns(primary);
   const changes = ledgerChanges(original.ledger, patched.ledger);
+  const ruleIds = [...primary.rules, ...extras.flatMap((job) => job.rules)].map((rule) => rule.id);
+  let loadedFixed: readonly CellKey[] = [];
   const receipt = (passed: boolean, remainingFailure?: FuzzFailureReport): VerificationReceipt => ({
     patchId: patch.patchId,
     sourceSha256: original.model.sha256,
     seed: baseline.seed,
-    numRuns: freshRuns,
-    ruleIdsChecked: config.rules.map((rule) => rule.id),
+    numRuns: leastRuns,
+    ruleIdsChecked: [...new Set(ruleIds)],
     passed,
     ...(remainingFailure === undefined ? {} : { remainingFailure }),
     ledgerChanges: changes,
     engines: { ...ENGINE_VERSIONS },
     createdAt: now(),
+    ...(targets.length > 1 ? { cellsPatched: targets.length } : {}),
+    ...(loadedFixed.length > 0 ? { loadedErrorsFixed: loadedFixed } : {}),
+    ...(siblingJobs.length > 0 ? { familyCellsChecked: siblingJobs.map((job) => job.cell) } : {}),
   });
 
   // Fix_Property, part 1: every shrunk counterexample passes on the patched workbook.
@@ -1241,21 +1524,64 @@ function runVerification(
   // and the token was produced from this same config just above, so it cannot be stale.
   for (const failure of baseline.failures) {
     const token = { seed: failure.seed, path: failure.path };
-    const replayed = replayRule(patched.model, patched.hf, patched.ledger, config, failure.ruleId, token);
+    const replayed = replayRule(patched.model, patched.hf, patched.ledger, primary, failure.ruleId, token);
     if (isFuzzPreError(replayed)) return fromPreError(patch.patchId, replayed);
     if (!isReplayMiss(replayed)) return receipt(false, replayed);
   }
 
-  // Fix_Property, part 2: fresh runs with the job seed for every rule.
-  const fresh = runFuzzJob(patched.model, patched.hf, patched.ledger, { ...config, numRuns: freshRuns }, now);
-  if (isFuzzPreError(fresh)) return fromPreError(patch.patchId, fresh);
-  if (fresh.failures.length > 0) return receipt(false, fresh.failures[0]);
-  if (fresh.interrupted) return interrupted(patch, config, "running new tests on the fixed workbook");
+  /** Fresh runs, one rule at a time, so a rule the time limit stops early is still judged by its own runs. */
+  const fresh = (job: FuzzJobConfig, stageName: string): FuzzFailureReport | PatchVerifyError | undefined => {
+    const wanted = freshRuns(job);
+    const least = Math.min(wanted, Math.max(VERIFY_NUM_RUNS, options.minFreshRuns ?? wanted));
+    for (const rule of job.rules) {
+      const summary = runFuzzJob(patched.model, patched.hf, patched.ledger, { ...job, rules: [rule], numRuns: wanted }, now);
+      if (isFuzzPreError(summary)) return fromPreError(patch.patchId, summary);
+      if (summary.failures.length > 0) return summary.failures[0];
+      if (summary.interrupted) {
+        if (summary.runsCompleted < least) return interrupted(patch, job, stageName);
+        leastRuns = Math.min(leastRuns, summary.runsCompleted);
+      }
+    }
+    return undefined;
+  };
 
-  // Preservation_Property: VERIFY_NUM_RUNS seeded assignments, then the workbook as loaded.
-  const preservation = checkPreservation(original, patched, patch, target, { ...config, numRuns: VERIFY_NUM_RUNS });
-  if ("code" in preservation) return preservation;
-  return preservation.holds ? receipt(true) : receipt(false, preservation.failure);
+  try {
+    // Fix_Property, part 2: fresh runs with the job seed for every rule, then for every extra job.
+    await checkpoint("Running new tests on the fixed workbook");
+    const outcome = fresh(primary, "running new tests on the fixed workbook");
+    if (outcome !== undefined) return "code" in outcome ? outcome : receipt(false, outcome);
+    for (const job of extras) {
+      await checkpoint("Running new tests for the other cells this fix covers");
+      const extra = fresh(job, "running new tests for the other cells this fix covers");
+      if (extra !== undefined) return "code" in extra ? extra : receipt(false, extra);
+    }
+    for (const job of siblingJobs) {
+      await checkpoint(`Testing the copy of the fix in ${job.cell}`);
+      const sibling = fresh(job.config, `testing the copy of the fix in ${job.cell}`);
+      if (sibling !== undefined) return "code" in sibling ? sibling : receipt(false, sibling);
+    }
+
+    // Preservation_Property: VERIFY_NUM_RUNS seeded assignments, then the workbook as loaded;
+    // a shorter seeded check under each extra job's inputs.
+    await checkpoint("Checking that your current results stay the same");
+    const shapes = [...primary.rules, ...extras.flatMap((job) => job.rules)]
+      .map(ruleShape)
+      .filter((shape): shape is SiblingShape => shape.kind !== "other");
+    const assignments = Math.max(1, Math.min(VERIFY_NUM_RUNS, options.preservationRuns ?? VERIFY_NUM_RUNS));
+    const preservation = checkPreservation(original, patched, patch, targets, { ...primary, numRuns: assignments }, shapes);
+    if ("code" in preservation) return preservation;
+    if (!preservation.holds) return receipt(false, preservation.failure);
+    loadedFixed = preservation.loadedFixed;
+    for (const job of extras) {
+      const more = checkPreservation(original, patched, patch, targets, { ...job, numRuns: Math.min(50, VERIFY_NUM_RUNS) }, shapes, false);
+      if ("code" in more) return more;
+      if (!more.holds) return receipt(false, more.failure);
+    }
+    return receipt(true);
+  } catch (error) {
+    if (error instanceof Stop) return error.error;
+    throw error;
+  }
 }
 
 /**
@@ -1265,8 +1591,10 @@ function runVerification(
  * `PatchVerifyError` instead of a receipt when the patch does not fit the
  * workbook, the config is rejected, or the time limit interrupts a run.
  *
- * Every rule in `config.rules` must pass on the patched workbook, so a
- * caller verifying one cell's patch passes the rules of that cell.
+ * Every rule in `config.rules` (and in `options.extraConfigs`) must pass on
+ * the patched workbook, so a caller verifying one cell's patch passes the
+ * rules of that cell. A family patch (`siblings`) writes every listed cell;
+ * a sibling may change only where its own value breaks the patch's rules.
  * The WorkbookModel and the caller's HF_Instance are never touched.
  */
 export async function verifyPatch(
@@ -1274,10 +1602,11 @@ export async function verifyPatch(
   patch: PatchProposal,
   config: FuzzJobConfig,
   now: Clock,
+  options: VerifyOptions = {},
 ): Promise<VerificationReceipt | PatchVerifyError> {
-  const target = patchTarget(model, patch);
-  if ("code" in target) return target;
-  const patchedModel = withFormula(model, target.cell, patch.afterFormula);
+  const targets = patchTargets(model, patch);
+  if (!Array.isArray(targets)) return targets;
+  const patchedModel = withFormulas(model, targets);
   const built: Rebuilt[] = [];
   try {
     try {
@@ -1287,11 +1616,13 @@ export async function verifyPatch(
       return verifyError(patch.patchId, "ENGINE_FAILED", `The formula engine could not rebuild the workbook: ${errorText(error)}`);
     }
     const [original, patched] = built;
-    if (!patched.hf.validateFormula(`=${engineFormula(patch.afterFormula)}`)) {
-      const key = cellKey(target.cell);
-      return verifyError(patch.patchId, "INVALID_PATCH", `The formula engine cannot parse the fixed formula ${patch.afterFormula} for ${key}.`, key);
+    for (const { cell, after } of targets) {
+      if (!patched.hf.validateFormula(`=${engineFormula(after)}`)) {
+        const key = cellKey(cell);
+        return verifyError(patch.patchId, "INVALID_PATCH", `The formula engine cannot parse the fixed formula ${after} for ${key}.`, key);
+      }
     }
-    return runVerification(original, patched, patch, target.cell, config, now);
+    return await runVerification(original, patched, patch, targets.map((target) => target.cell), config, now, options);
   } finally {
     for (const { hf } of built) hf.destroy();
   }

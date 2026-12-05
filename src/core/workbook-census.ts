@@ -18,6 +18,7 @@
  * read gives `undefined`, and ExcelJS then reports the parse error.
  */
 import JSZip from "jszip";
+import type { PackageKind } from "./workbook-signature";
 
 /** The parts of an `.xlsx` package the census and the adapter need. */
 export interface PackageIndex {
@@ -30,6 +31,8 @@ export interface PackageIndex {
   readonly vba: boolean;
   /** A part under `xl/pivotTables/` is present. */
   readonly pivot: boolean;
+  /** What the package holds, from its main part: an `.xlsx`, `.xlsb`, Word, or PowerPoint file. */
+  readonly kind: PackageKind;
 }
 
 /** ExcelJS loads a part as a worksheet when its name matches this (xlsx.js, unanchored). */
@@ -98,12 +101,23 @@ export async function openPackage(bytes: Uint8Array): Promise<PackageIndex | und
       seenIds.add(id);
       parts.push(byName.get(part) ?? part);
     }
+    const kind: PackageKind =
+      workbookText !== undefined
+        ? "xlsx"
+        : lower.includes("xl/workbook.bin")
+          ? "xlsb"
+          : lower.includes("word/document.xml")
+            ? "docx"
+            : lower.includes("ppt/presentation.xml")
+              ? "pptx"
+              : "other";
     return {
       zip,
       worksheetParts: parts,
       hasWorkbookPart: workbookText !== undefined,
       vba: lower.includes("xl/vbaproject.bin"),
       pivot: lower.some((name) => name.startsWith("xl/pivottables/")),
+      kind,
     };
   } catch {
     return undefined;

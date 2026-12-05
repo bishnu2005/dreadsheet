@@ -22,7 +22,8 @@ import type {
   WorkbookModel,
 } from "./contracts";
 import { isExcelFunction } from "./excel-functions";
-import { engineGapConstructs, type PreflightFinding, scanFormula, withConstructs } from "./preflight-scanner";
+import { registerParityFunctions } from "./hf-functions";
+import { calledFunctions, engineGapConstructs, type PreflightFinding, scanFormula, withConstructs } from "./preflight-scanner";
 
 export type HfInstance = HyperFormula;
 
@@ -153,6 +154,8 @@ export function buildParityInstance(
   options: ParityBuildOptions = {},
 ): HfInstance {
   const cachedOnly = options.cachedOnly ?? new Set<CellKey>();
+  // IRR that matches Excel on long series (see hf-functions.ts); before the first instance.
+  registerParityFunctions();
   const hf = HyperFormula.buildEmpty({ ...PARITY_CONFIG, nullDate: { ...PARITY_CONFIG.nullDate } });
 
   // HyperFormula 3.5 does not parse bare TRUE/FALSE the way Excel does.
@@ -244,15 +247,24 @@ function unknownNameFindings(
       if (cell.cached === undefined || (typeof cell.cached === "object" && cell.cached !== null)) continue;
       const value = hf.getCellValue({ sheet: sheetId, row: cell.ref.row - 1, col: cell.ref.col - 1 });
       if (!(value instanceof DetailedCellError) || value.type !== ErrorType.NAME) continue;
+      // Functions neither Excel's list nor the engine knows: Excel computed a value, so it knew them
+      // (an add-in or a newer function), and DreadSheet cannot evaluate them.
+      const unknownFunctions = calledFunctions(cell.formula).filter((name) => !engineHasFunction(name) && !isExcelFunction(name));
       let names: string[];
       try {
         names = hf.getNamedExpressionsFromFormula(`=${engineFormula(cell.formula)}`);
       } catch {
-        continue;
+        names = [];
       }
       const unknown = [...new Set(names.filter((name) => !defined.has(name.toLowerCase())))];
-      if (unknown.length === 0) continue;
-      late.set(cellKey(cell), { unsupportedFunctions: [], constructs: unknown.map((name) => ({ kind: "unknownName", text: name })) });
+      if (unknown.length === 0 && unknownFunctions.length === 0) continue;
+      late.set(cellKey(cell), {
+        unsupportedFunctions: unknownFunctions,
+        constructs: [
+          ...unknownFunctions.map((name) => ({ kind: "unknownFunc" as const, text: name })),
+          ...unknown.map((name) => ({ kind: "unknownName" as const, text: name })),
+        ],
+      });
     }
   }
   return late;

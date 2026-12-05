@@ -41,7 +41,7 @@ import { normalizeScalar } from "./scalar";
 import { sha256Hex } from "./sha256";
 import { buildLedger } from "./trust-ledger";
 import { countNonEmptyCells, openPackage } from "./workbook-census";
-import { byteSignature, LOAD_MESSAGES } from "./workbook-signature";
+import { byteSignature, LOAD_MESSAGES, looksLikeText, ole2Message, zipMessage } from "./workbook-signature";
 
 export interface LoadResult {
   readonly model: WorkbookModel;
@@ -192,6 +192,37 @@ function readMerges(worksheet: ExcelJS.Worksheet): string[] {
   }
 }
 
+/** Most columns whose saved width is read; wider sheets use default widths past it. */
+const MAX_WIDTH_COLUMNS = 1_024;
+
+/** Saved column widths (Excel character units) up to the last used column; 0 where none is set. */
+function readColumnWidths(worksheet: ExcelJS.Worksheet, columns: number): number[] {
+  const widths: number[] = [];
+  try {
+    for (let col = 1; col <= Math.min(columns, MAX_WIDTH_COLUMNS); col++) {
+      const width: unknown = worksheet.getColumn(col).width;
+      widths.push(typeof width === "number" && Number.isFinite(width) && width > 0 ? width : 0);
+    }
+  } catch {
+    return [];
+  }
+  while (widths.length > 0 && widths[widths.length - 1] === 0) widths.pop();
+  return widths;
+}
+
+/** Load stages reported to `LoadOptions.onStage`, in order. */
+export const LOAD_STAGES = Object.freeze([
+  "Checking the file",
+  "Reading cells",
+  "Building the formula engine",
+  "Comparing with Excel's saved values",
+] as const);
+
+export interface LoadOptions {
+  /** Called as each of `LOAD_STAGES` begins. */
+  readonly onStage?: (stage: (typeof LOAD_STAGES)[number], index: number) => void;
+}
+
 /** `1234567` -> `"1,234,567"`, independent of the runtime locale. */
 function grouped(value: number): string {
   return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
@@ -231,26 +262,30 @@ function tooManyCells(fileName: string, counted: number): LoadError {
 export async function loadWorkbook(
   bytes: ArrayBuffer | Uint8Array,
   fileName: string,
+  options: LoadOptions = {},
 ): Promise<LoadResult | LoadError> {
+  options.onStage?.(LOAD_STAGES[0], 0);
   if (/\.xlsm$/i.test(fileName.trim())) return parseFailed(LOAD_MESSAGES.xlsm);
   const byteLength = bytes.byteLength;
+  if (byteLength === 0) return parseFailed(LOAD_MESSAGES.empty);
   if (byteLength > MAX_FILE_BYTES) return fileTooLarge(fileName, byteLength);
 
   // Byte signature first: an encrypted or legacy file is OLE2, and every .xlsx is a zip ("PK").
-  const head = ArrayBuffer.isView(bytes) ? bytes.subarray(0, 8) : new Uint8Array(bytes, 0, Math.min(8, byteLength));
-  const signature = byteSignature(head);
-  if (signature === "ole2") return parseFailed(LOAD_MESSAGES.ole2);
-  if (signature === "other") return parseFailed(LOAD_MESSAGES.notXlsx);
+  const view = ArrayBuffer.isView(bytes) ? bytes : new Uint8Array(bytes);
+  const signature = byteSignature(view.subarray(0, 8));
+  if (signature === "ole2") return parseFailed(ole2Message(view));
+  if (signature === "other") return parseFailed(looksLikeText(view) ? LOAD_MESSAGES.text : LOAD_MESSAGES.notXlsx);
 
   // Workbook_Census on a private copy: sheet and cell limits before ExcelJS expands any sheet.
   const pkg = await openPackage(copyBytes(bytes));
   if (pkg === undefined) return parseFailed(LOAD_MESSAGES.damagedZip);
-  if (!pkg.hasWorkbookPart) return parseFailed(LOAD_MESSAGES.zipNotWorkbook);
+  if (!pkg.hasWorkbookPart) return parseFailed(zipMessage(pkg.kind));
   if (pkg.worksheetParts.length > MAX_SHEETS) return tooManySheets(fileName, pkg.worksheetParts.length);
   const counted = await countNonEmptyCells(pkg, MAX_CELLS);
   if (counted !== undefined && counted > MAX_CELLS) return tooManyCells(fileName, counted);
 
   // Private copies: neither ExcelJS nor jszip ever sees the caller's buffer.
+  options.onStage?.(LOAD_STAGES[1], 1);
   const workbook = new ExcelJS.Workbook();
   try {
     await workbook.xlsx.load(copyBytes(bytes) as unknown as Parameters<ExcelJS.Xlsx["load"]>[0]);
@@ -259,7 +294,7 @@ export async function loadWorkbook(
   }
 
   try {
-    return await modelFromWorkbook(workbook, pkg, bytes, fileName, byteLength);
+    return await modelFromWorkbook(workbook, pkg, bytes, fileName, byteLength, options);
   } catch (error) {
     // Input errors are returned, never thrown: a part ExcelJS accepted but left half-built ends here.
     return error instanceof EngineBuildError
@@ -281,6 +316,7 @@ async function modelFromWorkbook(
   bytes: ArrayBuffer | Uint8Array,
   fileName: string,
   byteLength: number,
+  options: LoadOptions,
 ): Promise<LoadResult | LoadError> {
   const worksheets = workbook.worksheets;
   if (worksheets.length > MAX_SHEETS) return tooManySheets(fileName, worksheets.length);
@@ -306,6 +342,9 @@ async function modelFromWorkbook(
       if (nonEmptyCellCount > MAX_CELLS) overLimit = true;
     });
     if (overLimit) return tooManyCells(fileName, nonEmptyCellCount);
+    let lastColumn = 0;
+    for (const cell of cells) lastColumn = Math.max(lastColumn, cell.ref.col);
+    const columnWidths = readColumnWidths(worksheet, lastColumn);
     sheets.push({
       name: worksheet.name,
       index,
@@ -313,6 +352,7 @@ async function modelFromWorkbook(
       columnCount: worksheet.columnCount,
       cells,
       merges: readMerges(worksheet),
+      ...(columnWidths.length > 0 ? { columnWidths } : {}),
     });
   }
 
@@ -337,6 +377,7 @@ async function modelFromWorkbook(
   }
 
   const namedRanges = readNamedRanges(workbook);
+  options.onStage?.(LOAD_STAGES[2], 2);
   let built: ReturnType<typeof buildEvaluatedInstance>;
   try {
     built = buildEvaluatedInstance({ sheets, namedRanges });
@@ -356,6 +397,13 @@ async function modelFromWorkbook(
         cell: cell.ref,
       });
       for (const construct of finding.constructs) {
+        if (construct.kind === "ddeLink") {
+          warnings.push({
+            code: "EXTERNAL_LINK",
+            message: `${key} holds a DDE link to another program ("${construct.text}"). DreadSheet never runs it; Excel may ask to start that program.`,
+            cell: cell.ref,
+          });
+        }
         if (construct.kind !== "externalRef") continue;
         warnings.push({
           code: "EXTERNAL_LINK",
@@ -379,6 +427,7 @@ async function modelFromWorkbook(
   };
 
   // buildEvaluatedInstance has returned, so every batch is complete.
+  options.onStage?.(LOAD_STAGES[3], 3);
   const ledger = buildLedger(model, hf, findings);
   return { model, ledger, hf };
 }
