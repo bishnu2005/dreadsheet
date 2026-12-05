@@ -59,16 +59,21 @@ After building, add named expressions `TRUE` (`=TRUE()`) and `FALSE`
 
 ## Upload limits (reject before parsing)
 
-Max 15 MB, max 50 sheets, max 100,000 non-empty cells: `MAX_FILE_BYTES`,
+Max 50 MB, max 50 sheets, max 500,000 non-empty cells: `MAX_FILE_BYTES`,
 `MAX_SHEETS`, `MAX_CELLS` in `contracts.ts`, the only place the numbers live
 (`UPLOAD_LIMITS` derives from them). Return `FILE_TOO_LARGE`,
 `TOO_MANY_SHEETS`, or `TOO_MANY_CELLS`. Sheets and cells are counted from the
 package XML (`workbook-census.ts`) before ExcelJS parses anything.
-Reason: the worker must stay responsive on a laptop.
+Reason: the worker must stay responsive on a laptop. Verified on
+`tests/stress-workbooks/06-mega-scale-350k.xlsx` (350,087 cells): load about
+3 s, audit about 7 s, Verify all about 22 s (see `docs/ARCHITECTURE.md`).
 
 Build HF instances with `buildParityInstance` only. It writes cells inside
 `suspendEvaluation()`, not `hf.batch()`: HyperFormula 3.5 makes a batch of n
-writes cost O(n^2) (about 20 s for 100,000 cells).
+writes cost O(n^2) (about 20 s for 100,000 cells). Bulk writes into a built
+instance (an edit, verified fixes written in for a combined re-test) use
+`suspendEvaluation()` / `resumeEvaluation()` too; fuzz assignments (a few
+dozen inputs) keep `hf.batch()`.
 
 ## Trust Ledger labels (exactly 4)
 

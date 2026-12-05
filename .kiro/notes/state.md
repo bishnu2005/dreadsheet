@@ -4,6 +4,58 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Last updated
 
+2026-12-05, production-hardening pass on branch `feat/production-hardening` (from `main` at `b2d0532`;
+`main` untouched), committed in four commits tagged `[production-hardening]` (engine, UI, stress
+workbooks and tests, docs). Not pushed. The spec is the user's "Kiro Master Prompt" plus its STEP 0-6
+follow-up. No new dependencies. `tests/properties/` has 0 diff lines.
+
+## Production-hardening pass
+
+- Done: STEP 0 (branch), STEP 1 (multi-cause fixes), STEP 2 (350k speed), STEP 3 (tests),
+  STEP 4 (docs: `docs/ARCHITECTURE.md`, `KNOWN_LIMITATIONS.md`, `INDEX.md`, steering
+  `spreadsheet-engines.md`, `structure.md`, `design-system.md`, and `v2_deferred.md`), STEP 5, STEP 6
+  (four commits on `feat/production-hardening`; `main` untouched; not pushed).
+- STEP 5 is complete by the user's decision: the full-flow browser runs on the run-2 workbooks
+  02, 05, and 06 legacy were skipped, since Node tests and the probe sweep cover them.
+- Headless Chrome results on the production build (raw CDP driver in `/private/tmp`, since deleted):
+  start page at 1024/1280/1440 px 18 of 18 checks; 5 tabs at once (03, 04, 05, xss, 350k) 16 of 16,
+  worker heap 195 MB -> 16 MB after closing the 350k tab; live editing 10 of 10; 350k full flow
+  11 of 11 (load 2.3 s, audit 5.4 s, Verify all 18.5 s, download 6.9 s `.verified.xlsx` 12/12,
+  re-audit 29.3 s "No break found"; worker heap after GC 179 MB loaded, 263 MB after Verify all,
+  0 MB after closing both tabs; page heap 23 -> 4 MB). 0 console errors, 0 exceptions, 0 requests
+  to another origin in every run.
+- Bugs found in the browser and fixed: Enter in the formula bar committed twice (two undo steps)
+  and Escape committed the draft (`FormulaBar.tsx` `leave()`); a no-op edit no longer records an
+  undo step (`applyEdit`).
+- Never commit `.kiro/hook-audit.log`, `out/`, `public/fixtures/`, or temp files.
+- Verified 2026-12-05: `npx tsc --noEmit` clean, `npx eslint .` clean, `npx vitest run` 28 files,
+  659 tests (566 before this step), 112 s. The 350k case alone takes about 75 s.
+- Engine (src/worker/session.ts):
+  - Multi-cause: `refine` (second cause in the same formula: combined guards, `refinedFrom`);
+    `prerequisiteFor` (second cause upstream, e.g. LN over a VLOOKUP that can miss: the lookup's
+    guard is verified first, then the fix again; `PATCH_VERIFIED.prerequisites`,
+    `PatchCandidate.prerequisiteOf`); follow-ups after a verified fix (`retestOpen`, `followUpOf`).
+  - `failedPatchIds`: a failed proposal stops blocking cells (`pendingCells`); `recheckWaiting` tests
+    the cells that waited on it under the fix they waited with. `settleWaiting` keeps every verified
+    fix's waiting/uncovered lists current; changes go to the UI as `PATCH_VERIFIED.rechecked`.
+  - Retests credit each rule that held (`RetestOutcome.held`), so a cliff rule on the same cell no
+    longer hides a proven no-error rule.
+  - Bug fixed: `siblingChecks` hung forever for a family with exactly 4 sampled copies (float LCG
+    multiply). Now `sampleIndexes` with `Math.imul` and a bounded fallback.
+  - 350k: pilot-sized plans (`runRule`, min 200 runs, disclosed via `planned`/`costMs`), combined
+    consolidation retest on the session instance (`withFixesWritten` + `retestTogether`).
+- UI: `tab-state.ts` (pure tab transitions, used by DreadSheetApp); `candidatesAfterVerify` and
+  `verificationsAfterVerify` in audit-state.ts (used by WorkbookWorkspace); `~origin` rule ids are
+  named after the guarded cell (`withOriginRules`, `ruleIdsText`); PatchPanel lists only cells still
+  open (`fixedSubjects`).
+- New tests: `tests/unit/{workbook-tabs,live-editing,chained-fixes,stress-workbooks,
+  production-helpers,landing}.test.ts`, helper `tests/unit/support/flow.ts` (Verify all as the UI runs it).
+- Probes (not in the repo): `/private/tmp/ds-probe/` (`audit-all.mts`, `multi.mts`, `stress-facts.mts`).
+  Sweep on 2026-12-05: stress 01-05 and run-2 01-06 match the results above (run-2 04 14/14, 05
+  16/16, 06 legacy 9/9 verified; run-2 02 3/4, cliff open by design).
+
+## Earlier pass
+
 2026-12-05, TDD hardening pass on branch `kiro/final-fixes`, committed as
 `[fix-tdd-master] fix P0 truthfulness, _xlfn.XLOOKUP, hostile files, and UX clarity`. Not pushed, not
 merged. The user's prompt is the spec (audits #1-#3 in `../dreadsheet-audits/repo-audits/`). No new

@@ -2,6 +2,23 @@
 
 What DreadSheet v1 does not get right, or does not try to. Deliberate scope cuts
 are listed in `v2_deferred.md`; this file covers behavior a user might hit.
+How the app is built is in `docs/ARCHITECTURE.md`.
+
+## Size and speed
+
+- **Limits.** Up to 50 MB per file, 50 sheets, and 500,000 non-empty cells
+  (`MAX_FILE_BYTES`, `MAX_SHEETS`, `MAX_CELLS` in `src/core/contracts.ts`).
+  Larger files are refused before parsing, with the number that was over.
+- **Large models are slow, not wrong.** On the 350,087-cell stress workbook
+  (`tests/stress-workbooks/06-mega-scale-350k.xlsx`) a load takes about 3 s,
+  an audit of 12 rules about 7 s, Verify all about 22 s, and the download
+  about 9 s, in Node on an Apple-silicon laptop. A browser tab is in the same
+  range; the end-to-end report has its numbers.
+- **Memory.** Each open workbook tab has its own worker. A 350,000-cell
+  workbook holds a few hundred MB in its worker after load and can reach
+  about 2.5 GB during Verify all. Several such tabs at once can exceed what
+  the browser allows a page; close tabs you are done with (closing a tab
+  ends its worker and frees its memory).
 
 ## Excel parity
 
@@ -10,12 +27,15 @@ are listed in `v2_deferred.md`; this file covers behavior a user might hit.
   in this file", not "correct for every input".
 - **Unsupported cells.** These are labeled `Unsupported`, load Excel's cached
   value, and are never evaluated:
-  - `INDIRECT`, `OFFSET`, `GETPIVOTDATA`, `CUBEVALUE`, `WEBSERVICE`, 3D
-    references, structured table references, and external workbook links.
+  - `INDIRECT`, `OFFSET`, `GETPIVOTDATA`, `CUBEVALUE`, `WEBSERVICE`, DDE links
+    (`cmd|'...'!A0`, which also get an external-link warning), 3D references,
+    structured table references, and external workbook links.
   - Excel functions HyperFormula 3.5 does not have, such as `LET`, `LAMBDA`,
     `XMATCH`, `TEXTBEFORE`, `CONCAT`, and `FORECAST.LINEAR`. The reason names
     the function.
-  - Add-in and macro functions (`_xludf.` and `_xll.` in the file).
+  - Add-in and macro functions (`_xludf.` and `_xll.` in the file), and calls
+    to a function name neither list knows when Excel saved a normal value for
+    them (Excel knew the function, so it probably came from an add-in).
   - Defined names Excel knew but the file does not define in a form
     DreadSheet can read (the engine returns `#NAME?` where Excel saved a
     normal value).
@@ -28,16 +48,16 @@ are listed in `v2_deferred.md`; this file covers behavior a user might hit.
   evaluating, so `XLOOKUP`, `IFS`, `TEXTJOIN`, `MAXIFS`, `FILTER`, and the like
   are checked. The workbook keeps the prefixes, so an exported patch still
   opens correctly in Excel.
-- **Unknown names stay Divergent.** A call to a function neither Excel nor
-  HyperFormula lists (for example an add-in saved without a prefix) is
-  compared as is: `#NAME?` against Excel's value gives `Divergent`, with the
-  unrecognized name in the reason. Property 3 of the test suite pins this.
-- **Long IRR series.** HyperFormula's `IRR` runs Newton's method from a 10%
-  guess for at most 50 steps. On long monthly series (60 to 360 cash flows)
-  it can fail to converge and return `#NUM!` where Excel found a rate. The
-  cell is then `Divergent`, rules on it carry a parity warning, and a "no
-  errors" rule on it fails at the file's own values. Not fixed in v1; check
-  such IRRs in Excel.
+- **Unknown names without a saved value stay Divergent.** A call to a function
+  neither Excel nor HyperFormula lists, where Excel itself saved `#NAME?` or
+  nothing usable, is compared as is, with the unrecognized name in the reason.
+  Property 3 of the test suite pins this.
+- **IRR.** DreadSheet replaces HyperFormula's `IRR`, whose Newton's method from
+  a 10% guess fails to converge on long monthly series (60 to 360 flows), with
+  its own (`src/core/hf-functions.ts`): Newton's method from the guess, then
+  the sign change of NPV nearest the guess when Newton fails. A series with
+  several sign changes can have several rates; DreadSheet and Excel may then
+  pick different ones, and the cell shows `Divergent`.
 - **Floating point.** HyperFormula smart rounding returns `0.3` for `0.1+0.2`,
   while Excel caches `0.30000000000000004`. Numbers compare with a relative
   tolerance of `1e-9`, so tiny drift is `Verified`, not `Divergent`.
@@ -54,15 +74,30 @@ are listed in `v2_deferred.md`; this file covers behavior a user might hit.
 
 - Only `.xlsx` is read. `.xlsm` files are refused by name with "Save a copy as
   .xlsx"; a macro project found inside an `.xlsx` shows a banner and is never
-  run. Password-protected files and `.xls` (both OLE2 files) are refused with
-  a plain message, as are zip files without `xl/workbook.xml` (`.docx`,
-  `.xlsb`, an empty zip).
+  run. Password-protected files and `.xls` (both OLE2 files), `.xlsb`, Word
+  and PowerPoint files, text renamed to `.xlsx`, empty files, and damaged zips
+  are refused with a plain message that says what the file is.
 - Shared formulas are expanded from the master cell. Array (CSE) formulas are
   read but spill geometry may differ from Excel 365.
 - Rich text, hyperlinks, and comments are read as plain text and not audited.
+  Text that looks like HTML or script is shown as text and never run.
 - Conditional formatting, data validation, charts, and images are ignored and
   not preserved on patch export beyond what ExcelJS round-trips.
 - Cells that ExcelJS fails to read are recorded with `readError` and skipped.
+
+## Editing
+
+- Typing in the grid recalculates every dependent at once, Excel style
+  (`=` starts a formula; numbers may carry thousands separators, a currency
+  sign, or `%`; a leading apostrophe keeps text). One change writes at most
+  20,000 cells (a large paste).
+- There is no insert or delete of rows and columns, no moving ranges, and no
+  formatting. Edits change values and formulas only.
+- A formula an edit recalculated has no Excel value any more, so its Trust
+  Ledger label becomes `No oracle` until Excel saves the file again.
+- An edit makes the last audit, its fixes, and their verified badges stale;
+  the download stays blocked until the audit runs again. "Download edited
+  copy" writes the edits without any fix.
 
 ## Structural scan
 
@@ -74,47 +109,71 @@ are listed in `v2_deferred.md`; this file covers behavior a user might hit.
   "No. of Dependents", "# of Units", "Month Number") are never ID columns. A
   column whose every ID lost its zeros in the same way, with no padded text
   or format left, is not flagged.
-- A data table ends at its first blank row, so findings below blank spacer
-  rows are missed.
+- A data table continues across up to 3 blank rows and one section title row
+  when the rows below have the same layout. A longer gap, or rows of another
+  layout, start a new table, so a finding there is reported against that table.
 
 ## Suggested rules
 
-- At most 12 suggested rules per workbook. They go first to one cell of each
+- At most 16 suggested rules per workbook. They go first to one cell of each
   distinct formula (same sheet, same relative formula), "no errors" formulas
-  before SUM checks, taking sheets in turn; only then to more rows of the same
+  before SUM checks, taking sheets in turn; then to a second row of the same
   formula. Divisions by a non-zero constant (`/12`, `/100`) get no rule. Add
   rules for other cells in Logic Rules.
+- Up to 3 "never decreases" rules, for outputs that rise with an input at your
+  values while a formula they read tests a threshold that input feeds (a tax
+  band, a bulk-discount quantity). Index axes (month numbers, years, cohort
+  starts) are never the varied input.
 
 ## Fuzzing
 
-- **Input ranges are not editable.** Each input is varied from 0 to about
-  twice its loaded value (at least 10, or 0.25 for fractions and percents;
-  negative inputs get the mirrored range). A rule that passes means no breaking
-  example was found inside those ranges in 10,000 tests, so a cliff further
-  out (a discount at 100 units for an input of 7) can be missed.
+- **Input ranges are not editable.** A whole-number input is varied from 0 to
+  about twice its loaded value (at least 10); a fraction or percent from 0 to
+  twice its value (at least 0.25); other numbers in cents up to twice their
+  value (at least 10). A negative input is varied from minus to plus that
+  bound. A rule that passes means no breaking example was found inside those
+  ranges, so a cliff further out (a discount at 100 units for an input of 7)
+  can be missed.
 - **Every number a formula reads is an input**, including thresholds and
   rates, so a breaking example can change a constant you consider fixed.
 - The rules on one cell vary at most 24 inputs together. A formula over a
   large data range (`SUM(D2:D701)`) reaches hundreds of inputs; the 24 kept
-  are the ones a rule names, then the nearest, then cells a formula names
-  directly. A break that needs many rows to change at once (a column total
-  reaching 0) can be missed.
-- **2.5 s per rule.** A rule stops at 2.5 s. On large models (tens of
-  thousands of formulas) several rules can stop early; they show "Timed out"
-  and count as "couldn't check", never as a pass. Verifying a fix has the
-  same limit, so a fix on such a model can fail to verify.
-- **Stop is coarse.** Stop takes effect between rules: the rule that is
-  running finishes first (up to 2.5 s).
+  are the ones a rule names, then cells a formula names directly (a lookup
+  key), then the nearest. A break that needs many rows to change at once (a
+  column total reaching 0) can be missed.
+- **Time budget.** A rule gets 4 s for its 10,000 planned tests. A rule whose
+  single test is slow (a total that recalculates tens of thousands of
+  formulas) runs a plan sized to its measured cost instead, never fewer than
+  200 tests, with up to 15 s to finish them. Such a rule holds "in N of 10,000
+  planned tests" and says so; it never counts as a full pass silently. On the
+  350k stress workbook the consolidation rules hold on 200 to 421 tests.
+- **Stop is coarse.** Stop takes effect between rules, and between stages of
+  a verification or download: the step that is running finishes first (up to
+  about 15 s on a slow rule).
 
-## Patch guards
+## Automatic fixes
 
+- Fixes cover "never shows an error" rules and rules that keep an output above
+  or below a number. A "never decreases" rule (a cliff) has no automatic fix: where
+  the drop belongs is a business decision. The audit shows both points of the
+  drop it found, shrunk to the smallest example.
+- A guard is written into every copy of the formula: the same relative formula
+  down a column or along a row, across blank spacer rows and section titles.
+  When a copy cannot take it, "Fix only <cell>" guards the one cell and the
+  download is named partially patched with the count of unguarded copies.
+- When the error starts in a cell the formula reads, the guard goes there
+  (a lookup miss is guarded with `IF(ISNA(MATCH(...)),0,...)`), proven against
+  that cell's own "no errors" rule.
+- A second cause found while verifying (`LN(A/B)`: `B=0`, then `A/B<=0`) is
+  added to the same guard, or, when it starts in a cell the formula reads,
+  guarded there first; at most 2 such extra steps per verification. A cell
+  still broken after a fix verifies gets a follow-up fix (a DSCR whose debt
+  service can still be 0 after the payment's guard).
 - `IRR(<range>)` gets a sign-change guard plus `IFERROR` on the IRR call
-  alone: Newton-Raphson can fail to converge even when the cash flows change
-  sign, and no formula predicts that. A non-converging IRR then shows the
-  fallback (0) instead of `#NUM!`. Errors inside the cash-flow range still
-  show, since `MIN`/`MAX` return them first.
-- An error raised in a cell a formula reads gets no fix on the formula
-  itself; fix (and add a rule for) the cell that raises it.
+  alone: no formula predicts when a rate search fails, even when the cash
+  flows change sign. A rate that cannot be found then shows the fallback (0)
+  instead of `#NUM!`. Errors inside the cash-flow range still show, since
+  `MIN`/`MAX` return them first.
 
 ## Patch export
 
@@ -122,14 +181,10 @@ are listed in `v2_deferred.md`; this file covers behavior a user might hit.
   loads the written bytes again and fuzzes every audited rule with the audit's
   seed and runs. The file is named:
   - `<name>.verified.xlsx` only when every broken rule has a verified patch of
-    its own and passes there, every identical sibling formula of a patched cell
-    is patched too, and no broken or patched cell is `Divergent`;
+    its own and passes there, every copy of a patched formula is patched too,
+    and no broken or patched cell is `Divergent`;
   - `<name>.patched.xlsx` when only a parity warning stands in the way;
   - `<name>.partially-patched.xlsx` otherwise.
-- **Identical sibling formulas are counted, not patched.** A fix on `J2` of a
-  `=I/G` column leaves `J3:J26` unguarded; the report says "Patched 1 of 25
-  matching formula cells" and the file is not named verified. Add a rule per
-  row to fix them.
 - A rule that passes on the exported file only because another cell was
   patched is listed, but not counted as patched.
 - Rules added after the audit are not part of the export check; changing the
@@ -144,5 +199,5 @@ are listed in `v2_deferred.md`; this file covers behavior a user might hit.
 ## Environment
 
 - Webpack build only. Turbopack is not supported.
-- Checked in desktop Chrome only. Firefox and Safari have not been tested.
-  Mobile is not a target.
+- Checked in desktop Chrome (headless, at 1024, 1280, and 1440 px wide).
+  Firefox and Safari have not been tested. Mobile is not a target.
