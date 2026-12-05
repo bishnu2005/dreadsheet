@@ -13,7 +13,12 @@ import { isLoadError, type LoadResult, loadWorkbook } from "../../src/core/workb
 import type { RuleSpec } from "../../src/worker/protocol";
 import { Session } from "../../src/worker/session";
 
-type Spec = { readonly address: string; readonly value?: number | string; readonly formula?: string; readonly result?: number | string | boolean };
+type Spec = {
+  readonly address: string;
+  readonly value?: number | string;
+  readonly formula?: string;
+  readonly result?: number | string | boolean | ExcelJS.CellErrorValue;
+};
 
 async function bytesOf(sheets: Readonly<Record<string, readonly Spec[]>>, names: readonly { name: string; range: string }[] = []): Promise<Uint8Array> {
   const workbook = new ExcelJS.Workbook();
@@ -146,11 +151,27 @@ describe("Trust Ledger: modern Excel functions", () => {
     expect(name.engineValue).toBeUndefined();
   });
 
-  it("keeps a name neither Excel nor the engine knows Divergent (Property 3), and names it in the reason", async () => {
+  it("labels a function neither Excel's list nor the engine knows Unsupported when Excel saved a value, and names it", async () => {
+    // Excel computed 5, so it knew the function (an add-in or a newer Excel); DreadSheet cannot check the cell.
     const result = await load({ S: [{ address: "A1", formula: "NO_SUCH_FUNCTION()", result: 5 }] });
     const e = entry(result, "S!A1");
-    expect(e.label).toBe("Divergent");
+    expect(e.label).toBe("Unsupported");
+    expect(e.unsupportedFunctions).toEqual(["NO_SUCH_FUNCTION"]);
     expect(e.reason).toContain("NO_SUCH_FUNCTION");
+    expect(e.engineValue).toBeUndefined();
+  });
+
+  it("keeps an unknown function Verified when Excel saved #NAME? too: Excel did not know it either", async () => {
+    const result = await load({ S: [{ address: "A1", formula: "NO_SUCH_FUNCTION()", result: { error: "#NAME?" } }] });
+    expect(entry(result, "S!A1")).toMatchObject({ label: "Verified", engineValue: { kind: "error", code: "#NAME?" } });
+  });
+
+  it("flags a DDE formula as never run, with an external-link warning", async () => {
+    const result = await load({ S: [{ address: "A1", formula: "cmd|'/C calc'!A0", result: 0 }] });
+    const e = entry(result, "S!A1");
+    expect(e.label).toBe("Unsupported");
+    expect(e.reason).toContain("DDE link");
+    expect(result.model.warnings.some((warning) => warning.code === "EXTERNAL_LINK" && warning.message.includes("DDE"))).toBe(true);
   });
 });
 
