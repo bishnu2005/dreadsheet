@@ -3,11 +3,11 @@
  */
 import type { CellKey, ComparisonOp, EarsOperand, EarsPredicate, EarsRuleAst } from "@/core/contracts";
 import { splitKey } from "./format";
-import type { WorkbookView } from "./types";
+import type { WorkbookView } from "./workbook-view";
 
-/** Defined name, input label, or row label of a cell; "" when none. */
+/** Defined name, or "row label · column header" of a cell; "" when none. */
 export function cellName(view: WorkbookView, key: CellKey): string {
-  return view.names.get(key) ?? (view.inputByKey.get(key)?.label || undefined) ?? view.rowLabels.get(key) ?? "";
+  return view.labelOf(key);
 }
 
 /** "Revenue B2", or "Runway!B2" when the cell has no name. */

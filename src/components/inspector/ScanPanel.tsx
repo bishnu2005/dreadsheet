@@ -1,19 +1,37 @@
 "use client";
 
+import { RefreshCw } from "lucide-react";
 import type { ReactNode } from "react";
-import type { CellKey } from "@/core/contracts";
+import type { CellKey, InstantScanReport } from "@/core/contracts";
 import { expandRange, formatCount } from "../format";
-import type { Focus, WorkbookView } from "../types";
-import { HEADING } from "./ui";
+import type { Focus } from "../types";
+import type { WorkbookView } from "../workbook-view";
+import { BUTTON_SMALL, HEADING } from "./ui";
 
 interface Props {
   readonly view: WorkbookView;
+  readonly scan: InstantScanReport;
   readonly focus: Focus | undefined;
   readonly intentional: ReadonlySet<string>;
+  /** Edits since the scan ran: it describes the workbook before them. */
+  readonly needsRecheck: boolean;
+  readonly busy: boolean;
+  readonly busyReason: string | undefined;
+  readonly onRecheck: () => void;
   readonly onFocus: (focus: Focus & { kind: "scan" }) => void;
   readonly onToggleIntentional: (id: string) => void;
   /** Jumps the grid to a load warning's cell and marks it in red ink, as every scan item does. */
   readonly onSelectCell: (key: CellKey) => void;
+}
+
+/** Loops longer than this many cells are summarized on one line, with the chain behind a toggle. */
+const LONG_LOOP = 8;
+
+/** "181 cells across PnL_60m and Dashboard" */
+function loopSummary(cells: readonly { readonly sheet: string }[]): string {
+  const sheets = [...new Set(cells.map((cell) => cell.sheet))];
+  const list = sheets.length <= 3 ? sheets.join(sheets.length === 2 ? " and " : ", ") : `${sheets.slice(0, 2).join(", ")}, and ${sheets.length - 2} more sheets`;
+  return `${formatCount(cells.length)} cells across ${list}`;
 }
 
 function refKey(ref: { readonly sheet: string; readonly address: string }): CellKey {
@@ -46,15 +64,22 @@ function firstSentence(text: string): string {
   return end < 0 ? text : text.slice(0, end + 1);
 }
 
-export default function ScanPanel({ view, focus, intentional, onFocus, onToggleIntentional, onSelectCell }: Props) {
-  const { scan } = view;
+export default function ScanPanel({ view, scan, focus, intentional, needsRecheck, busy, busyReason, onRecheck, onFocus, onToggleIntentional, onSelectCell }: Props) {
   const activeId = focus?.kind === "scan" ? focus.id : undefined;
   const total = scan.counts.loops + scan.counts.mergedTraps + scan.counts.lostLeadingZeros;
-  const warnings = view.model.warnings;
+  const warnings = view.warnings;
   const itemClass = (id: string) => `${ITEM} ${activeId === id ? "bg-lime" : "bg-paper hover:bg-lime/30"}`;
 
   return (
     <div className="space-y-5">
+      {needsRecheck ? (
+        <div className="ds-warning flex flex-wrap items-center gap-2 px-2 py-1.5 text-xs font-semibold">
+          <span className="min-w-0 flex-1">This scan describes the workbook before your edits.</span>
+          <button type="button" onClick={onRecheck} disabled={busy} title={busy ? busyReason : "Scan the edited workbook again"} className={BUTTON_SMALL}>
+            <RefreshCw size={12} aria-hidden /> Re-check
+          </button>
+        </div>
+      ) : null}
       <div className="grid grid-cols-3 gap-2">
         <CountTile label="Circular loops" count={scan.counts.loops} />
         <CountTile label="Merged cells in tables" count={scan.counts.mergedTraps} />
@@ -63,7 +88,7 @@ export default function ScanPanel({ view, focus, intentional, onFocus, onToggleI
 
       {total === 0 ? (
         <p className="text-sm font-semibold">
-          No structural issues in {view.model.sheets.length} {view.model.sheets.length === 1 ? "sheet" : "sheets"}.
+          No structural issues in {view.sheets.length} {view.sheets.length === 1 ? "sheet" : "sheets"}.
         </p>
       ) : null}
 
@@ -71,15 +96,40 @@ export default function ScanPanel({ view, focus, intentional, onFocus, onToggleI
         <Group title="Circular loops: each cell feeds back into itself, so Excel only shows the last iteration">
           {scan.loops.map((loop) => {
             const muted = intentional.has(loop.id);
+            const long = loop.cells.length > LONG_LOOP;
             return (
               <li key={loop.id} className={muted ? "opacity-50" : undefined}>
                 <button
                   type="button"
-                  onClick={() => onFocus({ kind: "scan", id: loop.id, title: loop.chainText, cells: loop.cells.map(refKey) })}
+                  onClick={() => onFocus({ kind: "scan", id: loop.id, title: long ? loopSummary(loop.cells) : loop.chainText, cells: loop.cells.map(refKey) })}
                   className={itemClass(loop.id)}
                 >
-                  <span className={`block font-semibold ${muted ? "text-pencil line-through" : "text-red-ink"}`}>{loop.chainText}</span>
+                  {long ? (
+                    <span className={`block font-semibold ${muted ? "text-pencil line-through" : "text-red-ink"}`}>
+                      Loop of {loopSummary(loop.cells)}
+                      <span className="block text-xs font-normal text-ink">
+                        Starts at {loop.labels[0] !== "" ? `${loop.labels[0]} (${refKey(loop.cells[0])})` : refKey(loop.cells[0])}. Click to mark every cell in the grid.
+                      </span>
+                    </span>
+                  ) : (
+                    <span className={`block font-semibold ${muted ? "text-pencil line-through" : "text-red-ink"}`}>{loop.chainText}</span>
+                  )}
                 </button>
+                {long ? (
+                  <details className="border-x-2 border-ink px-3 py-1 text-xs">
+                    <summary className="cursor-pointer font-bold select-none">Show the {formatCount(loop.cells.length)} cells</summary>
+                    <ol className="mt-1 max-h-48 list-decimal space-y-0.5 overflow-y-auto pl-5">
+                      {loop.cells.map((ref, i) => (
+                        <li key={refKey(ref)}>
+                          <button type="button" onClick={() => onSelectCell(refKey(ref))} className="nb-focus text-left hover:underline">
+                            {loop.labels[i] !== "" ? `${loop.labels[i]} · ` : ""}
+                            {refKey(ref)}
+                          </button>
+                        </li>
+                      ))}
+                    </ol>
+                  </details>
+                ) : null}
                 <div className="flex items-center gap-2 border-x-2 border-b-2 border-ink px-3 py-1.5 text-xs">
                   {loop.isPossibleLoop ? (
                     <span

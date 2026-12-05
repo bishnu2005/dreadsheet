@@ -60,9 +60,6 @@ export const CAPABILITIES: readonly Capability[] = [
   },
 ];
 
-/** The steps the landing page shows. Patch & Export happens only after a stress test, inside the workspace. */
-export const LANDING_STEPS: readonly Capability[] = CAPABILITIES.filter((capability) => capability.tab !== "patch");
-
 export function capabilityOf(tab: InspectorTab): Capability {
   return CAPABILITIES.find((capability) => capability.tab === tab) ?? CAPABILITIES[0];
 }

@@ -3,17 +3,21 @@
 import { Check, Plus, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { CellKey } from "@/core/contracts";
-import type { CompiledRule, RuleOutcome } from "@/worker/protocol";
+import type { CompiledRule, RuleCoverage, RuleOutcome } from "@/worker/protocol";
 import { cellOperand, expandRange, formatCount, splitKey } from "../format";
-import { nameRules } from "../audit-state";
+import { heldReducedText, nameRules } from "../audit-state";
 import { cellTitle, describeRule } from "../labels";
-import type { FuzzResult, RuleRow, WorkbookView } from "../types";
+import type { FuzzResult, RuleRow } from "../types";
+import type { WorkbookView } from "../workbook-view";
+import CellPicker from "./CellPicker";
 import { BUTTON_PRIMARY, BUTTON_SMALL, FIELD, HEADING } from "./ui";
 
 interface Props {
   readonly view: WorkbookView;
   readonly rules: readonly RuleRow[];
   readonly result: FuzzResult | undefined;
+  /** How many formulas that can fail the suggested rules cover. */
+  readonly coverage: RuleCoverage;
   readonly selected: CellKey | undefined;
   readonly busy: boolean;
   /** What the locked rule controls are waiting for. */
@@ -35,7 +39,12 @@ function Status({ outcome, onOpen }: { readonly outcome: RuleOutcome | undefined
   switch (outcome.kind) {
     case "passed":
       return (
-        <span className={`${base} inline-flex items-center gap-1 bg-paper`} title={`${formatCount(outcome.runsCompleted)} runs`}>
+        <span
+          className={`${base} inline-flex items-center gap-1 bg-paper`}
+          title={
+            outcome.planned === undefined ? `${formatCount(outcome.runsCompleted)} tests` : heldReducedText(outcome.runsCompleted, outcome.planned, outcome.costMs)
+          }
+        >
           <Check size={12} aria-hidden /> Holds
         </span>
       );
@@ -64,7 +73,10 @@ function Status({ outcome, onOpen }: { readonly outcome: RuleOutcome | undefined
 /** Why a rule did not finish, shown under it rather than only in a tooltip. */
 function reasonOf(outcome: RuleOutcome | undefined, sentenceOf: (ruleId: string) => string | undefined): string | undefined {
   if (outcome === undefined) return undefined;
-  if (outcome.kind === "interrupted") return `Timed out after ${formatCount(outcome.runsCompleted)} tests (2.5 s per rule). Not a pass.`;
+  if (outcome.kind === "interrupted") {
+    return `Timed out after ${formatCount(outcome.runsCompleted)} tests: too few to count, so it is not a pass. Large ranges make each test slow.`;
+  }
+  if (outcome.kind === "passed" && outcome.planned !== undefined) return heldReducedText(outcome.runsCompleted, outcome.planned, outcome.costMs);
   if (outcome.kind === "rejected" || outcome.kind === "skipped") return nameRules(outcome.message, sentenceOf);
   return undefined;
 }
@@ -146,7 +158,23 @@ export default function RulesPanel(props: Props) {
           </ul>
         )}
       </section>
-      <RuleBuilder key={view.model.sha256} view={view} rules={rules} selected={props.selected} busy={props.busy} onAdd={props.onAdd} />
+      {props.coverage.riskyTemplates > props.coverage.coveredTemplates ? (
+        <section className="ds-warning space-y-1 px-2 py-1.5 text-xs font-semibold">
+          <p>
+            {formatCount(props.coverage.riskyTemplates - props.coverage.coveredTemplates)} more{" "}
+            {props.coverage.riskyTemplates - props.coverage.coveredTemplates === 1 ? "kind of formula" : "kinds of formulas"} can show an error but no
+            suggested rule tests {props.coverage.riskyTemplates - props.coverage.coveredTemplates === 1 ? "it" : "them"}. Add a rule for any you care about:
+          </p>
+          <p className="flex flex-wrap gap-1.5">
+            {props.coverage.uncoveredExamples.map((key) => (
+              <button key={key} type="button" onClick={() => props.onJump(key)} className="nb-focus underline" title={`Show ${key} in the grid`}>
+                {cellTitle(view, key)}
+              </button>
+            ))}
+          </p>
+        </section>
+      ) : null}
+      <RuleBuilder key={view.sha256} view={view} rules={rules} selected={props.selected} busy={props.busy} onAdd={props.onAdd} />
     </div>
   );
 }
@@ -162,12 +190,6 @@ const KINDS: readonly { readonly kind: Kind; readonly label: string }[] = [
 
 const ANY_INPUT = "";
 
-/** Formula cells listed in the output menu; any other one is picked through the grid selection. */
-const MAX_OUTPUT_OPTIONS = 2_000;
-
-/** Inputs listed in the input menu, for the same reason. */
-const MAX_INPUT_OPTIONS = 2_000;
-
 function RuleBuilder({
   view,
   rules,
@@ -181,28 +203,19 @@ function RuleBuilder({
   readonly busy: boolean;
   readonly onAdd: (text: string) => Promise<CompiledRule | undefined>;
 }) {
-  // Every formula cell can be an output; the menu lists the first MAX_OUTPUT_OPTIONS (a large
-  // workbook has tens of thousands), and "Use <cell>" picks any other one selected in the grid.
-  const allOutputs = useMemo(
-    () =>
-      new Set(
-        [...view.cells.entries()]
-          .filter(([key, cell]) => cell.formula !== undefined && view.trust.get(key)?.label !== "Unsupported")
-          .map(([key]) => key),
-      ),
-    [view],
+  // Every evaluated formula cell can be an output and every input can rise: both pickers search all of them.
+  // Listed once per snapshot (a load or a re-check), not on every edit: a 300,000-formula sheet takes a moment.
+  const snapshot = view.snapshot;
+  const outputs = useMemo(
+    () => [...view.formulaKeys()].filter((key) => view.cell(key)?.label !== "Unsupported"),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [snapshot],
   );
+  const outputSet = useMemo(() => new Set(outputs), [outputs]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const inputs = useMemo(() => [...view.inputKeys()], [snapshot]);
   const firstSubject = rules.map((row) => (row.compiled.ok ? row.compiled.subjectKey : undefined)).find((key) => key !== undefined);
-  const [output, setOutput] = useState<CellKey | "">(() => firstSubject ?? allOutputs.values().next().value ?? "");
-  const outputs = useMemo(() => {
-    const listed: CellKey[] = [];
-    for (const key of allOutputs) {
-      if (listed.length >= MAX_OUTPUT_OPTIONS) break;
-      listed.push(key);
-    }
-    if (output !== "" && allOutputs.has(output) && !listed.includes(output)) listed.push(output);
-    return listed;
-  }, [allOutputs, output]);
+  const [output, setOutput] = useState<CellKey | "">(() => firstSubject ?? outputs[0] ?? "");
   const [input, setInput] = useState<string>(ANY_INPUT);
   const [kind, setKind] = useState<Kind>("noError");
   const [bound, setBound] = useState("0");
@@ -212,7 +225,7 @@ function RuleBuilder({
   const [pending, setPending] = useState(false);
 
   const operand = (key: CellKey): string => view.names.get(key) ?? cellOperand(key);
-  const selectedOutput = selected !== undefined && selected !== output && allOutputs.has(selected) ? selected : undefined;
+  const selectedOutput = selected !== undefined && selected !== output && outputSet.has(selected) ? selected : undefined;
 
   let body: string | undefined;
   let problem: string | undefined;
@@ -234,7 +247,7 @@ function RuleBuilder({
       const sheet = bang >= 0 ? trimmed.slice(0, bang).replace(/^'(.*)'$/, "$1").replace(/''/g, "'") : output === "" ? "" : splitKey(output).sheet;
       const keys = expandRange(bang >= 0 ? trimmed.slice(bang + 1) : trimmed)
         .map((address): CellKey => `${sheet}!${address.toUpperCase()}`)
-        .filter((key) => view.cells.has(key));
+        .filter((key) => view.cell(key) !== undefined);
       if (trimmed === "") problem = "Type the range to add up, such as B3:B6.";
       else if (keys.length === 0) problem = `No cell in ${trimmed} holds a value.`;
       else body = `equal the sum of ${keys.map(operand).join(", ")}`;
@@ -273,24 +286,25 @@ function RuleBuilder({
 
       <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold">
         <span>When</span>
-        <select
-          aria-label="Input"
-          value={kind === "monotonic" ? input : ANY_INPUT}
-          disabled={kind !== "monotonic"}
-          title={kind === "monotonic" ? undefined : "The audit varies every input that feeds the output."}
-          aria-describedby={kind === "monotonic" ? undefined : "input-fixed"}
-          onChange={(event) => setInput(event.target.value)}
-          className={`${FIELD} max-w-[12rem]`}
-        >
-          <option value={ANY_INPUT}>any input</option>
-          {view.inputs
-            .filter((candidate, i) => i < MAX_INPUT_OPTIONS || candidate.key === input)
-            .map((candidate) => (
-              <option key={candidate.key} value={candidate.key}>
-                {cellTitle(view, candidate.key)}
-              </option>
-            ))}
-        </select>
+        {kind === "monotonic" ? (
+          <CellPicker
+            view={view}
+            label="Input"
+            candidates={inputs}
+            value={input === ANY_INPUT ? "" : (input as CellKey)}
+            onChange={(key) => setInput(key)}
+            placeholder="Search inputs"
+            className="w-48"
+          />
+        ) : (
+          <span
+            aria-describedby="input-fixed"
+            title="The audit varies every input that feeds the output."
+            className={`${FIELD} inline-flex items-center border-dashed text-pencil`}
+          >
+            any input
+          </span>
+        )}
         <span>{kind === "monotonic" ? "rises," : "changes,"}</span>
       </div>
       {kind !== "monotonic" ? (
@@ -301,13 +315,7 @@ function RuleBuilder({
       ) : null}
 
       <div className="flex flex-wrap items-center gap-1.5 text-sm font-semibold">
-        <select aria-label="Output" value={output} onChange={(event) => setOutput(event.target.value as CellKey)} className={`${FIELD} max-w-[13rem]`}>
-          {outputs.map((key) => (
-            <option key={key} value={key}>
-              {cellTitle(view, key)}
-            </option>
-          ))}
-        </select>
+        <CellPicker view={view} label="Output" candidates={outputs} value={output} onChange={setOutput} placeholder="Search formulas" className="w-52" />
         {selectedOutput !== undefined ? (
           <button type="button" onClick={() => setOutput(selectedOutput)} className={BUTTON_SMALL} title="Use the cell selected in the grid">
             Use {splitKey(selectedOutput).address}
@@ -320,7 +328,7 @@ function RuleBuilder({
           onChange={(event) => {
             const next = event.target.value as Kind;
             setKind(next);
-            if (next === "monotonic" && input === ANY_INPUT && view.inputs[0] !== undefined) setInput(view.inputs[0].key);
+            if (next === "monotonic" && input === ANY_INPUT && inputs[0] !== undefined) setInput(inputs[0]);
           }}
           className={FIELD}
         >

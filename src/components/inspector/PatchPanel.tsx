@@ -1,20 +1,25 @@
 "use client";
 
-import { Check, Download, ListChecks, Minus, ShieldCheck, TriangleAlert, X } from "lucide-react";
+import { Check, Download, ListChecks, Minus, ShieldCheck, Square, TriangleAlert, X } from "lucide-react";
 import type { ReactNode } from "react";
-import type { CellKey, VerificationReceipt } from "@/core/contracts";
+import type { CellKey, PatchProposal, VerificationReceipt } from "@/core/contracts";
 import type { PatchCandidate } from "@/worker/protocol";
-import { type ExportReadiness, familyCoverageText, isVerified, nameRules, verifyFailureText } from "../audit-state";
+import { type ExportReadiness, familyCoverageText, isVerified, nameRules, ruleIdsText, verifyFailureText, withOriginRules } from "../audit-state";
 import { formatCount, formatMs, formatScalar } from "../format";
 import { cellTitle } from "../labels";
-import type { ExportState, FuzzResult, PatchCoverage, VerifyState, WorkbookView } from "../types";
-import { BUTTON_PRIMARY, BUTTON_SECONDARY, HEADING } from "./ui";
+import type { ExportState, FuzzResult, PatchCoverage, VerifyState } from "../types";
+import type { WorkbookView } from "../workbook-view";
+import { BUTTON_PRIMARY, BUTTON_SECONDARY, BUTTON_SMALL, HEADING } from "./ui";
 
 interface Props {
   readonly view: WorkbookView;
   readonly result: FuzzResult | undefined;
+  /** Why the last audit's fixes no longer apply (an edit or a rule change after it). */
+  readonly staleText: string | undefined;
   readonly candidate: PatchCandidate | undefined;
   readonly verifications: ReadonlyMap<string, VerifyState>;
+  /** Failing cells whose every broken rule a verified fix proves: never listed as waiting or still broken. */
+  readonly fixedSubjects: ReadonlySet<CellKey>;
   readonly coverage: PatchCoverage | undefined;
   readonly exportState: ExportState | undefined;
   readonly readiness: ExportReadiness;
@@ -26,9 +31,11 @@ interface Props {
   readonly onPickSubject: (subjectKey: CellKey) => void;
   /** Scrolls the grid to a cell and marks it. */
   readonly onJump: (key: CellKey) => void;
-  readonly onVerify: (candidate: PatchCandidate) => void;
+  readonly onVerify: (patchId: string) => void;
+  readonly onCancelVerify: (patchId: string) => void;
   readonly onVerifyAll: () => void;
   readonly onExport: () => void;
+  readonly onCancelExport: () => void;
 }
 
 type Proof = "passed" | "failed" | "not reached";
@@ -36,7 +43,7 @@ type Proof = "passed" | "failed" | "not reached";
 /** The Preservation_Property report names the patch and the changed cells (see patch-verifier.ts). */
 function proofs(receipt: VerificationReceipt): { readonly fix: Proof; readonly preservation: Proof } {
   if (receipt.passed) return { fix: "passed", preservation: "passed" };
-  const preservationFailed = receipt.remainingFailure?.errorMessage?.startsWith(`Patch ${receipt.patchId} changes`) === true;
+  const preservationFailed = receipt.remainingFailure?.errorMessage?.includes(" changes ") === true && receipt.remainingFailure.errorMessage.startsWith("Patch ");
   return preservationFailed ? { fix: "passed", preservation: "failed" } : { fix: "failed", preservation: "not reached" };
 }
 
@@ -102,12 +109,17 @@ function FixedFormula({ before, after }: { readonly before: string; readonly aft
 
 type CandidateStatus = "verified" | "running" | "not verified" | "ready" | "no fix";
 
+/** The fix of a candidate that holds a passing receipt: the family fix, or its single-cell form. */
+function verifiedOf(candidate: PatchCandidate, verifications: ReadonlyMap<string, VerifyState>): PatchProposal | undefined {
+  return [candidate.patch, candidate.singlePatch].find((patch) => patch !== undefined && isVerified(verifications.get(patch.patchId)));
+}
+
 function statusOf(candidate: PatchCandidate, verifications: ReadonlyMap<string, VerifyState>): CandidateStatus {
   if (candidate.patch === undefined) return "no fix";
-  const state = verifications.get(candidate.patch.patchId);
-  if (state?.status === "running") return "running";
-  if (state?.status === "done") return state.receipt.passed ? "verified" : "not verified";
-  if (state?.status === "error") return "not verified";
+  if (verifiedOf(candidate, verifications) !== undefined) return "verified";
+  const states = [candidate.patch, candidate.singlePatch].map((patch) => (patch === undefined ? undefined : verifications.get(patch.patchId)));
+  if (states.some((state) => state?.status === "running")) return "running";
+  if (states.some((state) => state !== undefined)) return "not verified";
   return "ready";
 }
 
@@ -126,6 +138,14 @@ function TechnicalDetails({ children }: { readonly children: ReactNode }) {
       <dl className="mt-1.5 grid grid-cols-[8rem_1fr] gap-x-2 gap-y-0.5 tabular-nums">{children}</dl>
     </details>
   );
+}
+
+/** "every copy in Employees!N5:N3009 (3,000 cells, 6 blocks)" */
+function familyPhrase(candidate: PatchCandidate): string {
+  const family = candidate.family;
+  if (family === undefined || family.cells <= 1) return "";
+  const blocks = family.blocks !== undefined && family.blocks > 1 ? `, ${family.blocks} blocks` : "";
+  return `${formatCount(family.cells)} copies of this formula in ${family.range}${blocks}`;
 }
 
 /** Fixed X of Y, the verdict badge, the broken cells, Verify all, and the one export button for the workbook. */
@@ -154,6 +174,7 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
   const fileName =
     coverage.verdict === "verified" ? `${base}.verified.xlsx` : coverage.verdict === "patched" ? `${base}.patched.xlsx` : `${base}.partially-patched.xlsx`;
   const remaining = coverage.failures - coverage.patched;
+  const running = exportState?.status === "running" ? exportState : undefined;
   return (
     <section className="space-y-2.5" aria-label="Patch coverage">
       <div className="flex flex-wrap items-center gap-2">
@@ -162,6 +183,9 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
         </p>
         {badge}
       </div>
+      {coverage.familyCells > coverage.verifiedPatchIds.length ? (
+        <p className="text-xs font-semibold text-cool">{familyCoverageText(coverage)}: every copy of a fixed formula gets the same guard.</p>
+      ) : null}
       {coverage.verdict === "partial" || coverage.verdict === "patched" ? (
         <div className="ds-warning space-y-1 px-2 py-1.5 text-xs font-semibold">
           {remaining > 0 ? (
@@ -172,8 +196,8 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
           ) : null}
           {coverage.uncoveredFamilies.map((family) => (
             <p key={family.range}>
-              {familyCoverageText({ familyCells: family.cells, patchedFamilyCells: family.patched })} in {family.range}: the other rows
-              copy the same formula and still break the same way.
+              {familyCoverageText({ familyCells: family.cells, patchedFamilyCells: family.patched })} in {family.range}: the other copies of this
+              formula still break the same way.
             </p>
           ))}
           {coverage.parityWarnings.map((warning) => (
@@ -187,10 +211,10 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
         <ul className="divide-y divide-grid border-y-2 border-ink">
           {candidates.map((entry) => {
             const status = statusOf(entry, verifications);
-            const isActive = entry.subjectKey === active?.subjectKey;
+            const isActive = active !== undefined && entry.subjects.includes(active.subjectKey);
             const fixed = status === "verified";
             return (
-              <li key={entry.subjectKey} className={`flex items-center gap-2 py-1.5 ${isActive ? (fixed ? "bg-cool-wash" : "bg-red-wash") : ""}`}>
+              <li key={`${entry.subjectKey}:${entry.patch?.patchId ?? "none"}`} className={`flex items-center gap-2 py-1.5 ${isActive ? (fixed ? "bg-cool-wash" : "bg-red-wash") : ""}`}>
                 <button
                   type="button"
                   onClick={() => props.onPickSubject(entry.subjectKey)}
@@ -199,10 +223,16 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
                 >
                   {fixed ? <Check size={12} className="mr-1 inline-block" aria-hidden /> : null}
                   {cellTitle(view, entry.subjectKey)}
+                  {entry.subjects.length > 1 ? <span className="text-pencil"> +{entry.subjects.length - 1}</span> : null}
+                  {entry.followUpOf !== undefined ? (
+                    <span className="ml-1 text-[11px] font-normal text-pencil" title="Proposed after another fix verified: this cell still broke for a second reason.">
+                      second fix
+                    </span>
+                  ) : null}
                 </button>
-                {entry.family !== undefined && entry.family.cells > 1 ? (
-                  <span className="shrink-0 text-[11px] text-pencil tabular-nums" title={`${entry.family.range} repeats this formula`}>
-                    +{formatCount(entry.family.cells - 1)} same formula
+                {entry.patch?.siblings !== undefined ? (
+                  <span className="shrink-0 text-[11px] text-pencil tabular-nums" title={familyPhrase(entry)}>
+                    all {formatCount(entry.patch.siblings.length + 1)} copies
                   </span>
                 ) : null}
                 <span
@@ -220,13 +250,7 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
 
       <div className="flex flex-wrap items-center gap-3">
         {toVerify > 0 ? (
-          <button
-            type="button"
-            onClick={props.onVerifyAll}
-            disabled={props.busy}
-            aria-describedby={props.busy ? "patch-busy" : undefined}
-            className={BUTTON_SECONDARY}
-          >
+          <button type="button" onClick={props.onVerifyAll} disabled={props.busy} aria-describedby={props.busy ? "patch-busy" : undefined} className={BUTTON_SECONDARY}>
             <ListChecks size={14} aria-hidden />
             Verify all ({toVerify})
           </button>
@@ -239,7 +263,7 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
           className={coverage.verdict === "verified" ? BUTTON_PRIMARY : BUTTON_SECONDARY}
         >
           <Download size={14} aria-hidden />
-          {exportState?.status === "running"
+          {running !== undefined
             ? "Writing and re-checking…"
             : coverage.verdict === "verified"
               ? "Download verified .xlsx"
@@ -247,9 +271,19 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
                 ? "Download patched .xlsx"
                 : "Download partially patched .xlsx"}
         </button>
+        {running !== undefined ? (
+          <button type="button" onClick={props.onCancelExport} disabled={running.cancelling === true} className={BUTTON_SMALL}>
+            <Square size={10} aria-hidden /> {running.cancelling === true ? "Stopping" : "Stop"}
+          </button>
+        ) : null}
       </div>
+      {running?.stage !== undefined ? (
+        <p className="text-xs font-semibold" role="status">
+          {running.stage.stage} ({running.stage.done + 1} of {running.stage.total})
+        </p>
+      ) : null}
       {/* Every disabled button here gets its reason in words: busy first, then why the download waits. */}
-      {props.busy && props.busyReason !== undefined ? (
+      {props.busy && props.busyReason !== undefined && running === undefined ? (
         <p id="patch-busy" className="text-xs font-semibold text-pencil">
           {props.busyReason}
         </p>
@@ -294,7 +328,22 @@ function ExportReport({
           ? ` ${alsoPassing} also ${coverage.alsoPassingRuleIds.length === 1 ? "passes" : "pass"} now, through a fix on a cell ${coverage.alsoPassingRuleIds.length === 1 ? "it reads" : "they read"}, but ${coverage.alsoPassingRuleIds.length === 1 ? "has" : "have"} no verified fix of ${coverage.alsoPassingRuleIds.length === 1 ? "its" : "their"} own.`
           : ""}
       </p>
-      {coverage.familyCells > 0 ? <p className="text-ink">{familyCoverageText(coverage)}.</p> : null}
+      {coverage.familyCells > 0 ? (
+        <p className="text-ink">
+          {familyCoverageText(coverage)}; the file rewrites {formatCount(coverage.cellsPatched)} {coverage.cellsPatched === 1 ? "cell" : "cells"} in all.
+        </p>
+      ) : null}
+      {coverage.loadedErrorsFixed > 0 ? (
+        <p className="text-ink">
+          {formatCount(coverage.loadedErrorsFixed)} {coverage.loadedErrorsFixed === 1 ? "cell that already showed an error in your file now shows" : "cells that already showed an error in your file now show"} the
+          guard&apos;s value instead.
+        </p>
+      ) : null}
+      {coverage.editsWritten > 0 ? (
+        <p className="text-ink">
+          The file also holds your {formatCount(coverage.editsWritten)} edited {coverage.editsWritten === 1 ? "cell" : "cells"}; the audit and the re-check ran on them.
+        </p>
+      ) : null}
       {coverage.parityWarnings.map((warning) => (
         <p key={warning.cell} className="font-semibold">
           {warning.message} The file stores DreadSheet&apos;s value; Excel recalculates it on open.
@@ -312,7 +361,7 @@ function ExportReport({
       <TechnicalDetails>
         <dt className="text-pencil">Rules re-checked</dt>
         <dd className="font-semibold">
-          {coverage.rulesChecked}, {formatCount(coverage.numRuns)} tests each
+          {coverage.rulesChecked}, up to {formatCount(coverage.numRuns)} tests each
         </dd>
         <dt className="text-pencil">Test ID (seed)</dt>
         <dd className="font-semibold">{coverage.seed}</dd>
@@ -326,8 +375,14 @@ function ExportReport({
 export default function PatchPanel(props: Props) {
   const { view, result, candidate, verifications, coverage } = props;
   const candidates = result?.candidates ?? [];
-  const verification = candidate?.patch === undefined ? undefined : verifications.get(candidate.patch.patchId);
 
+  if (props.staleText !== undefined) {
+    return (
+      <p className="ds-warning px-2 py-1.5 text-sm font-semibold" role="alert">
+        {props.staleText}
+      </p>
+    );
+  }
   if (result === undefined) {
     return <p className="text-sm font-semibold">Run a stress test first to generate verified fixes.</p>;
   }
@@ -341,16 +396,17 @@ export default function PatchPanel(props: Props) {
       {candidate === undefined ? (
         <p className="text-sm font-semibold">{candidates.length > 0 ? "Pick a broken cell to see its fix." : ""}</p>
       ) : (
-        <CandidateDetail {...props} candidate={candidate} verification={verification} view={view} />
+        <CandidateDetail {...props} candidate={candidate} verifications={verifications} view={view} />
       )}
     </div>
   );
 }
 
-function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; readonly verification: VerifyState | undefined }) {
-  const { view, candidate, verification } = props;
+function CandidateDetail(props: Props & { readonly candidate: PatchCandidate }) {
+  const { view, candidate, verifications } = props;
   const patch = candidate.patch;
-  const fixed = isVerified(verification);
+  const verifiedPatch = verifiedOf(candidate, verifications);
+  const fixed = verifiedPatch !== undefined;
   const title = (
     <button
       type="button"
@@ -375,15 +431,55 @@ function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; re
     );
   }
 
+  const familyState = verifications.get(patch.patchId);
+  const singleState = candidate.singlePatch === undefined ? undefined : verifications.get(candidate.singlePatch.patchId);
+  // What the panel describes: the verified fix, else the one being verified or last tried.
+  const shownPatch = verifiedPatch ?? (singleState !== undefined && familyState === undefined ? candidate.singlePatch : patch) ?? patch;
+  const verification = verifications.get(shownPatch.patchId);
   const receipt = verification?.status === "done" ? verification.receipt : undefined;
   const status = receipt === undefined ? undefined : proofs(receipt);
-  const yours = formatScalar(view.cells.get(candidate.subjectKey)?.cached, view.cells.get(candidate.subjectKey)?.numFmt);
+  const target = `${patch.target.sheet}!${patch.target.address}` as CellKey;
+  // A guard in a cell the failing cell reads is proven against that cell's own "no errors" rule.
+  const sentenceOf = withOriginRules(props.sentenceOf, `${cellTitle(view, target)} (${target})`);
+  const yours = formatScalar(view.cell(candidate.subjectKey)?.value, view.cell(candidate.subjectKey)?.numFmt);
+  const fixedValue =
+    verification?.status === "done" ? (verification.fixedValues?.[candidate.subjectKey] ?? verification.fixedValue) : undefined;
+  const familyFailed = familyState?.status === "error" || (familyState?.status === "done" && !familyState.receipt.passed);
+  const running = verification?.status === "running" ? verification : undefined;
+  // A later fix may prove a cell this one left waiting or broken; the lists show only cells still open.
+  const waitingList = verification?.status === "done" ? (verification.waitingSubjects ?? []).filter((key) => !props.fixedSubjects.has(key)) : [];
+  const waiting = new Set(waitingList);
+  const stillBroken =
+    verification?.status === "done" ? (verification.uncoveredSubjects ?? []).filter((key) => !waiting.has(key) && !props.fixedSubjects.has(key)) : [];
+  const followUps = (props.result?.candidates ?? []).filter((entry) => entry.followUpOf === shownPatch.patchId).length;
+
   return (
     <section className="space-y-4">
       {title}
+      {candidate.followUpOf !== undefined ? (
+        <p className="text-xs font-semibold">
+          A second fix: with the first fix in place this cell still broke for another reason, and this guard is for that reason. It is verified with
+          the first fix written in.
+        </p>
+      ) : null}
+      {candidate.prerequisiteOf !== undefined ? (
+        <p className="text-xs font-semibold">
+          Added while verifying the fix for {cellTitle(view, candidate.subjectKey)}: that fix still broke on an error that starts in {target}. DreadSheet
+          verified this guard first, then that fix again with this guard in place.
+        </p>
+      ) : null}
+      {candidate.upstream !== undefined ? (
+        <p className="text-xs font-semibold">
+          The error starts in{" "}
+          <button type="button" onClick={() => props.onJump(target)} className="nb-focus underline">
+            {cellTitle(view, target)} ({target})
+          </button>
+          , which {candidate.subjectKey} reads, so the guard goes there.
+        </p>
+      ) : null}
       <div className="grid grid-cols-2 border-2 border-ink text-sm tabular-nums">
         <div className="min-w-0 border-r-2 border-ink">
-          <p className="ds-condensed border-b-2 border-ink bg-red-wash px-2 py-1 text-[11px] font-bold text-red-ink">Original</p>
+          <p className="ds-condensed border-b-2 border-ink bg-red-wash px-2 py-1 text-[11px] font-bold text-red-ink">Original · {patch.target.address}</p>
           <p className="px-2 py-2 break-words">
             <Breakable text={`=${patch.beforeFormula}`} />
           </p>
@@ -395,42 +491,66 @@ function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; re
           </p>
         </div>
       </div>
-      <p className="text-xs text-pencil">{nameRules(patch.rationale, props.sentenceOf)}</p>
-      {candidate.family !== undefined && candidate.family.cells > 1 ? (
-        <p className="ds-warning px-2 py-1.5 text-xs font-semibold">
-          {candidate.family.range} repeats this formula in {formatCount(candidate.family.cells)} cells. This fix changes {candidate.subjectKey} only, so
-          the download cannot be named verified until each of those cells has its own verified fix.
+      <p className="text-xs text-pencil">{nameRules(patch.rationale, sentenceOf)}</p>
+      {patch.siblings !== undefined ? (
+        <p className="border-2 border-cool bg-cool-wash px-2 py-1.5 text-xs font-semibold text-cool">
+          One fix for the whole formula: the same guard is written into all {familyPhrase(candidate)}, each reading its own cells, and the
+          verification tests the first, last, and a few copies in between.
+          {candidate.subjects.length > 1 ? ` It covers the ${candidate.subjects.length} failing cells listed above.` : ""}
         </p>
       ) : null}
 
-      <div className="flex flex-wrap gap-3">
+      <div className="flex flex-wrap items-center gap-3">
         {fixed ? (
           <span className="inline-flex h-10 items-center gap-1.5 border-2 border-cool bg-cool-wash px-4 text-xs font-extrabold text-cool uppercase">
             <Check size={14} aria-hidden />
-            Fix verified
+            {verifiedPatch === candidate.singlePatch ? `Fix verified for ${patch.target.address} only` : "Fix verified"}
           </span>
+        ) : running !== undefined ? (
+          <>
+            <span className="inline-flex h-10 items-center gap-1.5 border-2 border-ink bg-lime px-4 text-xs font-extrabold uppercase">Verifying…</span>
+            <button type="button" onClick={() => props.onCancelVerify(shownPatch.patchId)} disabled={running.cancelling === true} className={BUTTON_SMALL}>
+              <Square size={10} aria-hidden /> {running.cancelling === true ? "Stopping" : "Stop"}
+            </button>
+          </>
         ) : (
           <button
             type="button"
-            onClick={() => props.onVerify(candidate)}
+            onClick={() => props.onVerify(patch.patchId)}
             disabled={props.busy}
             aria-describedby={props.busy ? "verify-busy" : undefined}
             className={BUTTON_PRIMARY}
           >
             <ShieldCheck size={14} aria-hidden />
-            {verification?.status === "running" ? "Verifying…" : "Verify fix"}
+            {patch.siblings === undefined ? "Verify fix" : `Verify fix for all ${formatCount(patch.siblings.length + 1)} copies`}
           </button>
         )}
-        {!fixed && props.busy && props.busyReason !== undefined ? (
+        {!fixed && familyFailed && candidate.singlePatch !== undefined && singleState === undefined ? (
+          <button type="button" onClick={() => props.onVerify(candidate.singlePatch?.patchId ?? "")} disabled={props.busy} className={BUTTON_SECONDARY}>
+            Fix only {patch.target.address}
+          </button>
+        ) : null}
+        {!fixed && props.busy && props.busyReason !== undefined && running === undefined ? (
           <p id="verify-busy" className="self-center text-xs font-semibold text-pencil">
             {props.busyReason}
           </p>
         ) : null}
       </div>
+      {running?.stage !== undefined ? (
+        <p className="text-xs font-semibold" role="status">
+          {running.stage.stage} ({running.stage.done + 1} of {running.stage.total})
+        </p>
+      ) : null}
+      {!fixed && familyFailed && candidate.singlePatch !== undefined ? (
+        <p className="text-xs font-semibold text-pencil">
+          The fix did not verify for every copy. “Fix only {patch.target.address}” guards that cell alone; the download is then partially patched
+          and says how many copies stay unguarded.
+        </p>
+      ) : null}
 
       {verification?.status === "error" ? (
         <p role="alert" className="text-xs font-bold">
-          Not verified: {nameRules(verification.message, props.sentenceOf)}
+          Not verified: {nameRules(verification.message, sentenceOf)}
         </p>
       ) : null}
 
@@ -444,10 +564,12 @@ function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; re
               status={status.fix}
               title={status.fix === "passed" ? "The break can no longer happen." : "The fix does not hold."}
               detail={`DreadSheet re-ran the failing example${
-                verification.fixedValue !== undefined
-                  ? ` (the fixed formula now gives ${formatScalar(verification.fixedValue, view.cells.get(candidate.subjectKey)?.numFmt)})`
+                fixedValue !== undefined ? ` (the cell now gives ${formatScalar(fixedValue, view.cell(candidate.subjectKey)?.numFmt)})` : ""
+              }, then ${formatCount(receipt.numRuns)} new tests per rule${
+                receipt.familyCellsChecked !== undefined && receipt.familyCellsChecked.length > 0
+                  ? `, and tested ${receipt.familyCellsChecked.length} other copies of the formula (${receipt.familyCellsChecked.join(", ")})`
                   : ""
-              }, then ${formatCount(receipt.numRuns)} new tests per rule.`}
+              }.`}
             />
             <ProofRow
               status={status.preservation}
@@ -461,16 +583,35 @@ function CandidateDetail(props: Props & { readonly candidate: PatchCandidate; re
               detail={
                 status.preservation === "not reached"
                   ? "This check runs only after the fix holds."
-                  : `With your values${yours === "" ? "" : ` (${yours} today)`} and ${formatCount(verification.preservationRuns)} other test inputs where the original works, both formulas give the same results.`
+                  : `With your values${yours === "" ? "" : ` (${yours} today)`} and ${formatCount(verification.preservationRuns)} other test inputs where the original works, both formulas give the same results${
+                      receipt.cellsPatched !== undefined ? ` in all ${formatCount(receipt.cellsPatched)} copies` : ""
+                    }.${
+                      receipt.loadedErrorsFixed !== undefined && receipt.loadedErrorsFixed.length > 0
+                        ? ` ${formatCount(receipt.loadedErrorsFixed.length)} ${receipt.loadedErrorsFixed.length === 1 ? "copy already shows" : "copies already show"} an error in your file (${receipt.loadedErrorsFixed.slice(0, 3).join(", ")}${receipt.loadedErrorsFixed.length > 3 ? ", …" : ""}); the fix clears ${receipt.loadedErrorsFixed.length === 1 ? "it" : "them"} too.`
+                        : ""
+                    }`
               }
             />
           </ul>
-          {receipt.remainingFailure !== undefined ? (
-            <p className="font-semibold text-red-ink">{verifyFailureText(receipt, props.sentenceOf)}</p>
+          {receipt.remainingFailure !== undefined ? <p className="font-semibold text-red-ink">{verifyFailureText(receipt, sentenceOf)}</p> : null}
+          {receipt.passed && waitingList.length > 0 ? (
+            <p className="border-2 border-dashed border-ink px-2 py-1.5 font-semibold">
+              Not tested yet: {waitingList.map((key) => `${cellTitle(view, key)} (${key})`).join(", ")}. They also read cells that other fixes in
+              this list change, so DreadSheet tests them again once each of those fixes is verified or fails.
+            </p>
+          ) : null}
+          {receipt.passed && stillBroken.length > 0 ? (
+            <p className="border-2 border-dashed border-ink px-2 py-1.5 font-semibold">
+              Still broken with this fix: {stillBroken.map((key) => `${cellTitle(view, key)} (${key})`).join(", ")}. Their errors also have another
+              cause.{" "}
+              {followUps > 0
+                ? "A second fix for them is listed above; verify it next (Verify all does)."
+                : "DreadSheet found no automatic fix for that cause, so their rules stay unfixed."}
+            </p>
           ) : null}
           <TechnicalDetails>
             <dt className="text-pencil">Rules checked</dt>
-            <dd className="font-semibold">{receipt.ruleIdsChecked.join(", ")}</dd>
+            <dd className="font-semibold">{ruleIdsText(receipt.ruleIdsChecked, target)}</dd>
             <dt className="text-pencil">Test ID (seed)</dt>
             <dd className="font-semibold">{receipt.seed}</dd>
             <dt className="text-pencil">Source SHA-256</dt>

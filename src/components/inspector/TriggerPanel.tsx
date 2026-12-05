@@ -2,10 +2,12 @@
 
 import { ArrowDown, Check, ChevronLeft, ChevronRight, Pause, Play, Square, TriangleAlert } from "lucide-react";
 import type { CellKey, CellScalar, FuzzFailureReport } from "@/core/contracts";
-import { type AuditVerdict, nameRules } from "../audit-state";
+import type { FailureExample } from "@/worker/protocol";
+import { type AuditVerdict, nameRules, type StaleReason, staleText } from "../audit-state";
 import { formatCount, formatMonotonicDrop, formatMs, formatScalar } from "../format";
 import { cellName, cellTitle, describeRule } from "../labels";
-import type { FuzzResult, RuleRow, RunState, WorkbookView } from "../types";
+import type { FuzzResult, RuleRow, RunState } from "../types";
+import type { WorkbookView } from "../workbook-view";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY, BUTTON_SMALL, HEADING } from "./ui";
 
 interface Props {
@@ -13,11 +15,13 @@ interface Props {
   readonly run: RunState | undefined;
   readonly result: FuzzResult | undefined;
   readonly verdict: AuditVerdict | undefined;
-  /** The rules or the test ID changed after this audit. */
-  readonly stale: boolean;
+  /** Why the results no longer describe the workbook (rules, test ID, or edits changed). */
+  readonly stale: StaleReason | undefined;
   readonly rules: readonly RuleRow[];
   readonly focusedRuleId: string | undefined;
   readonly failure: FuzzFailureReport | undefined;
+  /** The failing example with every input that does not matter back at your value. */
+  readonly example: FailureExample | undefined;
   readonly subjectKey: CellKey | undefined;
   /** Set when the focused failure's cell has a verified fix; `value` is what the fix gives under the test values. */
   readonly fixed: { readonly value: CellScalar | undefined } | undefined;
@@ -73,7 +77,7 @@ function Progress({ run, onCancel }: { readonly run: RunState; readonly onCancel
         <Square size={12} aria-hidden />
         {run.cancelling ? "Stopping after this rule" : "Stop"}
       </button>
-      <p className="text-xs text-pencil">Stop takes effect between rules, so the current rule finishes first.</p>
+      <p className="text-xs text-pencil">Stop takes effect between rules (at most a few seconds), so the current rule finishes first.</p>
     </div>
   );
 }
@@ -90,7 +94,7 @@ function Unchecked({ view, result, rules, sentenceOf }: Pick<Props, "view" | "ru
         const sentence = row?.compiled.ok === true ? describeRule(view, row.compiled.ast) : (row?.spec.text ?? outcome.ruleId);
         const why =
           outcome.kind === "interrupted"
-            ? `Timed out after ${formatCount(outcome.runsCompleted)} tests (2.5 s per rule), so it is not a pass.`
+            ? `Timed out after ${formatCount(outcome.runsCompleted)} tests, too few to count, so it is not a pass.`
             : nameRules(outcome.message, sentenceOf);
         return (
           <li key={outcome.ruleId} className="border-l-2 border-amber pl-2">
@@ -128,11 +132,12 @@ export default function TriggerPanel(props: Props) {
     );
   }
 
-  const stale = props.stale ? (
-    <p className="ds-warning px-2 py-1.5 text-xs font-semibold" role="alert">
-      These results are out of date: the rules or the test ID changed after this audit. Start audit again.
-    </p>
-  ) : null;
+  const stale =
+    props.stale !== undefined ? (
+      <p className="ds-warning px-2 py-1.5 text-xs font-semibold" role="alert">
+        These results are out of date. {staleText(props.stale)}
+      </p>
+    ) : null;
   const meta = `${formatCount(result.summary.runsCompleted)} tests · ${formatMs(result.elapsedMs)}`;
 
   if (verdict.kind === "nothing") {
@@ -155,6 +160,12 @@ export default function TriggerPanel(props: Props) {
           <p className="mt-1 text-xs font-semibold tabular-nums">
             {formatCount(verdict.total)} {verdict.total === 1 ? "rule" : "rules"} held · {meta}
           </p>
+          {verdict.reduced > 0 ? (
+            <p className="mt-1 text-xs font-semibold">
+              {formatCount(verdict.reduced)} {verdict.reduced === 1 ? "rule" : "rules"} ran fewer tests than planned because each test is slow on this
+              workbook; the Logic Rules list shows how many.
+            </p>
+          ) : null}
         </div>
         <ParityNotes result={result} />
       </div>
@@ -243,19 +254,24 @@ function ParityNotes({ result, ruleId }: { readonly result: FuzzResult; readonly
 }
 
 function Replay(props: Props & { readonly failure: FuzzFailureReport }) {
-  const { view, failure, step, subjectKey, fixed } = props;
+  const { view, failure, step, subjectKey, fixed, example } = props;
   const trace = failure.shrinkTrace;
   const last = trace.length - 1;
   const current = trace[step] ?? trace[last];
   const previous = step > 0 ? trace[step - 1]?.assignment : undefined;
-  const keys = Object.keys(current?.assignment ?? failure.counterexample) as CellKey[];
-  const row = props.rules.find((candidate) => candidate.spec.id === failure.ruleId);
   const atMinimum = step >= last;
+  // At the end, the readable example: only the inputs that cause the break differ from your values.
+  const shownAssignment = atMinimum && example !== undefined ? example.assignment : (current?.assignment ?? failure.counterexample);
+  const allKeys = Object.keys(shownAssignment) as CellKey[];
+  const keys = atMinimum && example !== undefined ? example.changed : allKeys;
+  const kept = allKeys.length - keys.length;
+  const row = props.rules.find((candidate) => candidate.spec.id === failure.ruleId);
   const label = (i: number) => (i === last ? "Smallest example" : `Step ${i + 1}`);
-  const pair = failure.monotonicPair;
+  const pair = example?.monotonicPair ?? failure.monotonicPair;
+  const observed = atMinimum && example !== undefined ? example.observed : failure.observed;
   const yours = (key: CellKey): string => {
-    const cell = view.cells.get(key);
-    return cell === undefined ? "" : formatScalar(cell.cached, cell.numFmt);
+    const cell = view.cell(key);
+    return cell === undefined ? "" : formatScalar(cell.value, cell.numFmt);
   };
 
   return (
@@ -277,7 +293,7 @@ function Replay(props: Props & { readonly failure: FuzzFailureReport }) {
         <p className="border-2 border-cool bg-cool-wash px-3 py-2 text-xs font-semibold text-cool">
           The fixed formula is verified.
           {fixed.value !== undefined
-            ? ` With these test values ${cellTitle(view, subjectKey)} now gives ${formatScalar(fixed.value, view.cells.get(subjectKey)?.numFmt)}`
+            ? ` With these test values ${cellTitle(view, subjectKey)} now gives ${formatScalar(fixed.value, view.cell(subjectKey)?.numFmt)}`
             : ` With these test values ${cellTitle(view, subjectKey)} no longer breaks`}
           ; your current value ({yours(subjectKey) || "empty"}) is unchanged.
         </p>
@@ -288,8 +304,8 @@ function Replay(props: Props & { readonly failure: FuzzFailureReport }) {
           {formatMonotonicDrop(pair, {
             inputLabel: cellName(view, pair.input) || pair.input,
             outputLabel: pair.subject === undefined ? "Output" : cellName(view, pair.subject) || pair.subject,
-            inputFormat: view.cells.get(pair.input)?.numFmt,
-            outputFormat: pair.subject === undefined ? undefined : view.cells.get(pair.subject)?.numFmt,
+            inputFormat: view.cell(pair.input)?.numFmt,
+            outputFormat: pair.subject === undefined ? undefined : view.cell(pair.subject)?.numFmt,
           })}
         </p>
       ) : null}
@@ -376,8 +392,8 @@ function Replay(props: Props & { readonly failure: FuzzFailureReport }) {
           </thead>
           <tbody>
             {keys.map((key) => {
-              const value = current?.assignment[key];
-              const changed = previous !== undefined && previous[key] !== value;
+              const value = shownAssignment[key];
+              const changed = previous !== undefined && !atMinimum && previous[key] !== value;
               return (
                 <tr key={key} className="border-t border-grid">
                   <td className="px-3 py-1">
@@ -386,7 +402,7 @@ function Replay(props: Props & { readonly failure: FuzzFailureReport }) {
                     </button>
                   </td>
                   <td className={`px-3 py-1 text-right italic ${changed ? "font-bold" : ""}`}>
-                    {value === undefined ? "" : formatScalar(value, view.cells.get(key)?.numFmt)}
+                    {value === undefined ? "" : formatScalar(value, view.cell(key)?.numFmt)}
                   </td>
                   <td className="px-3 py-1 text-right text-pencil">{yours(key)}</td>
                 </tr>
@@ -394,6 +410,12 @@ function Replay(props: Props & { readonly failure: FuzzFailureReport }) {
             })}
           </tbody>
         </table>
+        {atMinimum && example !== undefined && kept > 0 ? (
+          <p className="border-t border-grid px-3 py-1 text-[11px] text-pencil">
+            The other {formatCount(kept)} {kept === 1 ? "input keeps" : "inputs keep"} your values: changing only {keys.length === 1 ? "this one" : "these"} is
+            enough to break it.
+          </p>
+        ) : null}
       </section>
 
       {atMinimum ? (
@@ -414,7 +436,7 @@ function Replay(props: Props & { readonly failure: FuzzFailureReport }) {
                       {cellTitle(view, key)}
                     </button>
                     <span className={isSubject ? (fixed !== undefined ? "text-cool line-through" : "text-red-ink") : "text-pencil"}>
-                      {key in failure.observed ? formatScalar(failure.observed[key], view.cells.get(key)?.numFmt) : ""}
+                      {key in observed ? formatScalar(observed[key], view.cell(key)?.numFmt) : ""}
                     </span>
                   </div>
                   {i < chain.length - 1 ? <ArrowDown size={12} className="text-pencil" aria-hidden /> : null}
