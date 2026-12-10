@@ -19,7 +19,18 @@ export interface UnsupportedConstruct {
    * `engineFunc`, `addInFunc`, and `unknownName` come from the engine checks
    * (`engineGapConstructs`, and the adapter's `#NAME?` check), never from `scanFormula`.
    */
-  readonly kind: "func" | "ref3d" | "tableRef" | "externalRef" | "engineFunc" | "addInFunc" | "unknownName";
+  readonly kind:
+    | "func"
+    | "ref3d"
+    | "tableRef"
+    | "externalRef"
+    | "engineFunc"
+    | "addInFunc"
+    | "unknownName"
+    /** A function neither Excel's list nor the engine knows, in a cell Excel saved a value for. */
+    | "unknownFunc"
+    /** A DDE link (`cmd|'/C calc'!A0`): a request to another program, never run. */
+    | "ddeLink";
   /** Exact source text from the formula, quoted in the ledger reason. */
   readonly text: string;
 }
@@ -239,6 +250,10 @@ export function describeConstruct(construct: UnsupportedConstruct): string {
       return `add-in function ${construct.text.replace(ADD_IN_PREFIX, "").toUpperCase()}`;
     case "unknownName":
       return `defined name ${construct.text}`;
+    case "unknownFunc":
+      return `unknown function ${construct.text.replace(FUTURE_FUNCTION_PREFIX, "").toUpperCase()}`;
+    case "ddeLink":
+      return `DDE link "${construct.text}"`;
     case "ref3d":
       return `3D reference "${construct.text}"`;
     case "tableRef":
@@ -289,6 +304,16 @@ export function engineGapConstructs(
   const masked = mask(formula, quotedSpans(formula));
   const found: UnsupportedConstruct[] = [];
   const seen = new Set<string>();
+  // DDE: `server|topic!item`, e.g. `cmd|'/C calc'!A0`. A `|` outside strings appears in no other formula.
+  const pipe = masked.indexOf("|");
+  if (pipe >= 0) {
+    let start = pipe;
+    while (start > 0 && /[A-Za-z0-9_.\\]/.test(masked[start - 1])) start--;
+    let end = pipe + 1;
+    while (end < formula.length && !/[,;)]/.test(masked[end])) end++;
+    found.push({ kind: "ddeLink", text: formula.slice(start, end) });
+    seen.add("dde");
+  }
   for (const match of masked.matchAll(TOKEN)) {
     let after = match.index + match[0].length;
     while (after < masked.length && /\s/.test(masked[after])) after++;
@@ -312,7 +337,9 @@ export function engineGapConstructs(
 
 /** Canonical function name of a call construct: prefixes stripped, upper case. `undefined` for other kinds. */
 export function constructFunctionName(construct: UnsupportedConstruct): string | undefined {
-  if (construct.kind === "func" || construct.kind === "engineFunc") return construct.text.replace(FUTURE_FUNCTION_PREFIX, "").toUpperCase();
+  if (construct.kind === "func" || construct.kind === "engineFunc" || construct.kind === "unknownFunc") {
+    return construct.text.replace(FUTURE_FUNCTION_PREFIX, "").toUpperCase();
+  }
   if (construct.kind === "addInFunc") return construct.text.replace(ADD_IN_PREFIX, "").toUpperCase();
   return undefined;
 }

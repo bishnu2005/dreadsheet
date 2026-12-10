@@ -180,6 +180,260 @@ body {
     background-color: color-mix(in srgb, var(--color-pencil) 12%, transparent);
     color: var(--color-pencil);
   }
+
+  /* A multi-cell selection: a lime wash; the active cell keeps its own outline. */
+  .ds-range {
+    background-color: color-mix(in srgb, var(--color-lime) 38%, transparent);
+  }
+
+  /* A cell the analyst typed into: a small ink corner, like a comment marker. */
+  .ds-edited::after {
+    content: "";
+    position: absolute;
+    top: 0;
+    right: 0;
+    border-top: 6px solid var(--color-ink);
+    border-left: 6px solid transparent;
+    pointer-events: none;
+  }
+
+  /* The in-place cell editor. */
+  .ds-editor {
+    border: 2px solid var(--color-ink);
+    background: var(--color-paper);
+    box-shadow: var(--shadow-brutal-sm);
+    outline: none;
+  }
+
+  /* Column resize handle on a header's right edge. */
+  .ds-col-resize:hover,
+  .ds-col-resize:active {
+    background-color: var(--color-ink);
+  }
+
+  /* Hero backdrop: faint ledger gridlines, one SVG tile instead of hundreds of cells. */
+  .ds-grid-paper {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='72' height='28'%3E%3Cpath d='M71.5 0V28M0 27.5H72' stroke='%23d4d9cc' stroke-width='1' fill='none'/%3E%3C/svg%3E");
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Landing feature demos (illustrations): a 6 s loop each, static under reduced motion.
+ * `--lp-i` staggers items of one demo.
+ * ------------------------------------------------------------------------- */
+
+@keyframes lp-step-in {
+  0%,
+  15% {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  30%,
+  92% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.lp-step,
+.lp-stamp {
+  animation: lp-step-in 6s ease-out infinite both;
+  animation-delay: calc(var(--lp-i, 0) * 0.45s);
+}
+
+@keyframes lp-flag-on {
+  0%,
+  12% {
+    background-color: transparent;
+    box-shadow: none;
+  }
+  25%,
+  92% {
+    background-color: var(--color-red-wash);
+    box-shadow: inset 0 0 0 2px var(--color-red-ink);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: none;
+  }
+}
+
+.lp-flag {
+  animation: lp-flag-on 6s ease-out infinite both;
+  animation-delay: calc(var(--lp-i, 0) * 0.45s);
+}
+
+@keyframes lp-count-in {
+  0%,
+  15% {
+    opacity: 0.25;
+  }
+  30%,
+  100% {
+    opacity: 1;
+  }
+}
+
+.lp-count {
+  animation: lp-count-in 6s ease-out infinite both;
+  animation-delay: calc(var(--lp-i, 0) * 0.45s);
+}
+
+/* The stress demo: four tries flicker through the input, the fourth (0) breaks the output. */
+@keyframes lp-try-show {
+  0% {
+    opacity: 0;
+  }
+  4%,
+  20% {
+    opacity: 1;
+  }
+  24%,
+  100% {
+    opacity: 0;
+  }
+}
+
+.lp-tries {
+  background-color: color-mix(in srgb, var(--color-lime) 45%, transparent);
+}
+
+.lp-try {
+  position: absolute;
+  right: 0.375rem;
+  opacity: 0;
+  animation: lp-try-show 6s steps(1, end) infinite;
+  animation-delay: calc(var(--lp-i, 0) * 0.9s);
+}
+
+@keyframes lp-try-last {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  4%,
+  60% {
+    opacity: 1;
+  }
+}
+
+.lp-try-last {
+  animation: lp-try-last 6s steps(1, end) infinite;
+  animation-delay: 2.7s;
+}
+
+@keyframes lp-break-on {
+  0%,
+  44% {
+    background-color: transparent;
+    box-shadow: none;
+  }
+  45%,
+  90% {
+    background-color: var(--color-red-wash);
+    box-shadow: inset 0 0 0 2px var(--color-red-ink);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
+.lp-break {
+  animation: lp-break-on 6s steps(1, end) infinite;
+}
+
+@keyframes lp-show-late {
+  0%,
+  44% {
+    opacity: 0;
+  }
+  45%,
+  90% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes lp-hide-late {
+  0%,
+  44% {
+    opacity: 1;
+  }
+  45%,
+  90% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.lp-runway-bad,
+.lp-result {
+  animation: lp-show-late 6s steps(1, end) infinite;
+}
+
+.lp-runway-ok {
+  animation: lp-hide-late 6s steps(1, end) infinite;
+}
+
+/* The patch demo counter fills from 0 to all copies. */
+@keyframes lp-copies-in {
+  0%,
+  10% {
+    opacity: 0.2;
+  }
+  35%,
+  100% {
+    opacity: 1;
+  }
+}
+
+.lp-copies {
+  animation: lp-copies-in 6s ease-out infinite both;
+}
+
+/* The tabs demo: the third tab closes and its memory drops. */
+@keyframes lp-close-tab {
+  0%,
+  55% {
+    opacity: 1;
+  }
+  65%,
+  92% {
+    opacity: 0.18;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.lp-closing {
+  animation: lp-close-tab 6s ease-in-out infinite;
+}
+
+@keyframes lp-memory-free {
+  0%,
+  55% {
+    transform: scaleX(1);
+  }
+  65%,
+  92% {
+    transform: scaleX(0.02);
+  }
+  100% {
+    transform: scaleX(1);
+  }
+}
+
+.lp-memory {
+  transform-origin: left;
+  animation: lp-memory-free 6s ease-in-out infinite;
 }
 
 /* ---------------------------------------------------------------------------
@@ -564,5 +818,44 @@ body {
 
   .ds-motion-only {
     display: none;
+  }
+
+  /* Landing demos freeze on their end state: every finding shown, the break and the fix visible. */
+  .lp-step,
+  .lp-stamp,
+  .lp-count,
+  .lp-copies {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+
+  .lp-flag,
+  .lp-break {
+    animation: none;
+    background-color: var(--color-red-wash);
+    box-shadow: inset 0 0 0 2px var(--color-red-ink);
+  }
+
+  .lp-try {
+    animation: none;
+    opacity: 0;
+  }
+
+  .lp-try-last,
+  .lp-runway-bad,
+  .lp-result {
+    animation: none;
+    opacity: 1;
+  }
+
+  .lp-runway-ok {
+    animation: none;
+    opacity: 0;
+  }
+
+  .lp-closing,
+  .lp-memory {
+    animation: none;
   }
 }

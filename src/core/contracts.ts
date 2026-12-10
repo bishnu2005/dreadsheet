@@ -13,7 +13,7 @@
  * - Workbook bytes cross the worker boundary as ArrayBuffer (transferable).
  */
 
-export const CONTRACTS_VERSION = "1.4.0" as const;
+export const CONTRACTS_VERSION = "1.5.0" as const;
 
 // ---------------------------------------------------------------------------
 // Limits and fixed settings
@@ -21,15 +21,18 @@ export const CONTRACTS_VERSION = "1.4.0" as const;
 
 // Upload limits: the single source of truth. 1.3.0 raised them from 5 MB,
 // 20 sheets, and 10,000 non-empty cells, and added these three exports.
+// 1.5.0 raised them from 15 MB and 100,000 cells. Every consumer reads these
+// constants (census, adapter, messages, UI copy), so raising them again is a
+// one-line change here.
 
-/** Largest accepted `.xlsx` package: 15 MB (15,728,640 bytes). */
-export const MAX_FILE_BYTES = 15 * 1024 * 1024;
+/** Largest accepted `.xlsx` package: 50 MB (52,428,800 bytes). */
+export const MAX_FILE_BYTES = 50 * 1024 * 1024;
 
 /** Most worksheets an accepted workbook may hold. Chart sheets do not count. */
 export const MAX_SHEETS = 50;
 
 /** Most non-empty cells (values and formulas, over every sheet) an accepted workbook may hold. */
-export const MAX_CELLS = 100_000;
+export const MAX_CELLS = 500_000;
 
 /** The same limits under their pre-1.3.0 names. Derived from the constants above; do not edit here. */
 export const UPLOAD_LIMITS = Object.freeze({
@@ -116,6 +119,11 @@ export interface WorkbookSheet {
   readonly columnCount: number;
   readonly cells: readonly WorkbookCell[];
   readonly merges: readonly string[];
+  /**
+   * Added in 1.5.0. Column widths saved in the file, in Excel character
+   * units, by 0-based column; 0 where the file sets none. Display only.
+   */
+  readonly columnWidths?: readonly number[];
 }
 
 export interface NamedRange {
@@ -361,6 +369,23 @@ export interface PatchProposal {
   /** Replacement formula, WITHOUT leading `=`, comma separators. */
   readonly afterFormula: string;
   readonly rationale: string;
+  /**
+   * Added in 1.5.0. Every other copy of `beforeFormula` in the target's
+   * formula family (same sheet, same column or row, same relative form),
+   * each with the guard translated to its own position, as Excel's fill
+   * would write it. The patch writes the target and every sibling, and is
+   * verified and exported as one unit. Absent for a single-cell patch.
+   */
+  readonly siblings?: readonly PatchSibling[];
+}
+
+/** Added in 1.5.0. One more cell a family patch rewrites. */
+export interface PatchSibling {
+  readonly target: CellRef;
+  /** The sibling's current formula, WITHOUT leading `=`. */
+  readonly beforeFormula: string;
+  /** The target's `afterFormula` translated to this cell, WITHOUT leading `=`. */
+  readonly afterFormula: string;
 }
 
 export interface EngineVersions {
@@ -385,6 +410,20 @@ export interface VerificationReceipt {
   readonly engines: EngineVersions;
   /** ISO-8601 timestamp. */
   readonly createdAt: string;
+  /** Added in 1.5.0. Cells the patch writes: 1 plus `siblings.length` of the proposal. */
+  readonly cellsPatched?: number;
+  /**
+   * Added in 1.5.0. Siblings of a family patch that were fuzzed with the
+   * patch's rules restated for that sibling (first, last, and seeded picks),
+   * on top of the target's own rules.
+   */
+  readonly familyCellsChecked?: readonly CellKey[];
+  /**
+   * Added in 1.5.0. Cells that show an error in the workbook as loaded and a
+   * value with the patch (siblings whose own divisor or argument is already
+   * 0, and cells that read them). Only a family patch may change these.
+   */
+  readonly loadedErrorsFixed?: readonly CellKey[];
 }
 
 // ---------------------------------------------------------------------------

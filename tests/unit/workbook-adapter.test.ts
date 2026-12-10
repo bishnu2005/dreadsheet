@@ -13,6 +13,7 @@ import {
   loadWorkbook,
   readCell,
 } from "../../src/core/workbook-adapter";
+import { LOAD_MESSAGES } from "../../src/core/workbook-signature";
 
 const FIXTURES_DIR = path.resolve(process.cwd(), "fixtures");
 const SLOW = 120_000;
@@ -35,7 +36,7 @@ const builtWorkbooks = new Map<string, Promise<Uint8Array>>();
 
 /**
  * Workbook with `sheetCount` sheets and exactly `cellCount` numeric cells spread over them.
- * Memoized per shape: at the limits each one holds 100,000 cells. Callers get a fresh copy.
+ * Memoized per shape: at the limits each one holds 500,000 cells. Callers get a fresh copy.
  */
 async function workbookBytes(sheetCount: number, cellCount: number): Promise<Uint8Array> {
   const id = `${sheetCount}x${cellCount}`;
@@ -99,10 +100,10 @@ describe("upload limits", () => {
   const maxSheets = MAX_SHEETS;
   const maxNonEmptyCells = MAX_CELLS;
 
-  it("exports the limits once: 15 MB, 50 sheets, 100,000 cells, with UPLOAD_LIMITS derived from them", () => {
-    expect(MAX_FILE_BYTES).toBe(15 * 1024 * 1024);
+  it("exports the limits once: 50 MB, 50 sheets, 500,000 cells, with UPLOAD_LIMITS derived from them", () => {
+    expect(MAX_FILE_BYTES).toBe(50 * 1024 * 1024);
     expect(MAX_SHEETS).toBe(50);
-    expect(MAX_CELLS).toBe(100_000);
+    expect(MAX_CELLS).toBe(500_000);
     expect(UPLOAD_LIMITS).toEqual({ maxBytes: MAX_FILE_BYTES, maxSheets: MAX_SHEETS, maxNonEmptyCells: MAX_CELLS });
   });
 
@@ -188,7 +189,7 @@ describe("upload limits", () => {
       try {
         const tooManyCells = expectError(await loadWorkbook(cells, "cells.xlsx"));
         expect(tooManyCells.code).toBe("TOO_MANY_CELLS");
-        expect(tooManyCells.message).toContain("100,000");
+        expect(tooManyCells.message).toBe("cells.xlsx has more than 500,000 non-empty cells (500,001 counted before stopping); the limit is 500,000.");
         const tooManySheets = expectError(await loadWorkbook(sheets, "sheets.xlsx"));
         expect(tooManySheets.code).toBe("TOO_MANY_SHEETS");
         expect(tooManySheets.message).toBe("sheets.xlsx has 51 worksheets; the limit is 50.");
@@ -202,7 +203,7 @@ describe("upload limits", () => {
 
   it("names the limit in the FILE_TOO_LARGE message", async () => {
     const error = expectError(await loadWorkbook(new Uint8Array(maxBytes + 1), "big.xlsx"));
-    expect(error.message).toBe("big.xlsx is 15,728,641 bytes (15.0 MB); the limit is 15,728,640 bytes (15 MB).");
+    expect(error.message).toBe("big.xlsx is 52,428,801 bytes (50.0 MB); the limit is 52,428,800 bytes (50 MB).");
   });
 
   it(
@@ -215,11 +216,11 @@ describe("upload limits", () => {
   );
 
   it("returns PARSE_FAILED with a plain message for non-xlsx bytes", async () => {
-    const bytes = new TextEncoder().encode("this is not a zip package");
-    const error = expectError(await loadWorkbook(bytes, "text.xlsx"));
-    expect(error.code).toBe("PARSE_FAILED");
     // A plain message, never the zip library's own text (see hostile-files.test.ts).
-    expect(error.message).toBe("This file is not a valid .xlsx workbook.");
+    const text = expectError(await loadWorkbook(new TextEncoder().encode("this is not a zip package"), "text.xlsx"));
+    expect(text).toEqual({ code: "PARSE_FAILED", message: LOAD_MESSAGES.text });
+    const binary = expectError(await loadWorkbook(Uint8Array.from([0x00, 0x01, 0xff, 0x7f, 0x00, 0x13]), "blob.xlsx"));
+    expect(binary).toEqual({ code: "PARSE_FAILED", message: "This file is not a valid .xlsx workbook." });
   });
 });
 

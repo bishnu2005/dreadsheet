@@ -26,7 +26,7 @@ const CellCascade = memo(function CellCascade() {
   return (
     <div
       aria-hidden
-      className="pointer-events-none fixed inset-0 z-50 grid"
+      className="pointer-events-none absolute inset-0 z-50 grid"
       style={{ gridTemplateColumns: `repeat(${COLS}, 1fr)`, gridTemplateRows: `repeat(${ROWS}, 1fr)` }}
     >
       {tiles}

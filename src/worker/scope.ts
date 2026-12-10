@@ -20,10 +20,13 @@ import { buildParityInstance, type HfInstance } from "../core/hf-parity";
 import { keyOf, type WorkbookGraph } from "./graph";
 
 /**
- * Scopes holding at least this share of the stored cells use the full workbook
- * instead of a copy. A copy costs one HyperFormula build (about 40 ms for
- * 10,000 cells) and saves recalculating every cell outside the scope on each
- * of up to 10,000 runs, so only a near-complete scope is not worth copying.
+ * Scopes holding at least this share of the stored cells and of the formula
+ * cells use the full workbook instead of a copy. A copy costs one
+ * HyperFormula build (about 40 ms for 10,000 cells) and saves recalculating
+ * every formula outside the scope on each of up to 10,000 runs, so only a
+ * near-complete scope is not worth copying. Formulas count separately: 600
+ * lookups outside a scope of 14,000 data cells are 4% of the cells and most
+ * of the cost of a run.
  */
 export const FULL_WORKBOOK_SHARE = 0.9;
 
@@ -91,7 +94,12 @@ export function scopeModel(
   const total = graph.cells.size;
   if (!scopable) return { model: full.model, ledger: full.ledger, cells: total, partial: false };
   const needed = graph.closure(keys);
-  if (needed.size >= total * FULL_WORKBOOK_SHARE) return { model: full.model, ledger: full.ledger, cells: total, partial: false };
+  if (needed.size >= total * FULL_WORKBOOK_SHARE) {
+    const formulas = full.model.formulaCount;
+    let neededFormulas = 0;
+    for (const key of needed) if (graph.cells.get(key)?.formula !== undefined) neededFormulas++;
+    if (neededFormulas >= formulas * FULL_WORKBOOK_SHARE) return { model: full.model, ledger: full.ledger, cells: total, partial: false };
+  }
   const sheets = full.model.sheets.map((sheet) => ({
     ...sheet,
     cells: sheet.cells.filter((cell) => needed.has(keyOf(cell.ref.sheet, cell.ref.address))),

@@ -61,6 +61,7 @@ function candidate(subjectKey: CellKey, ruleIds: readonly string[], patchId?: st
   const ref = { sheet: "Runway", address: subjectKey.split("!")[1], row: 5, col: 2 };
   return {
     subjectKey,
+    subjects: [subjectKey],
     ruleIds,
     ...(patchId === undefined
       ? { reason: "No automatic guard available." }
@@ -79,13 +80,13 @@ function candidate(subjectKey: CellKey, ruleIds: readonly string[], patchId?: st
   };
 }
 
-function receipt(patchId: string, passedProof = true): VerificationReceipt {
+function receipt(patchId: string, passedProof = true, ruleIdsChecked: readonly string[] = ["I1"]): VerificationReceipt {
   return {
     patchId,
     sourceSha256: "a".repeat(64),
     seed: 4242,
     numRuns: 10_000,
-    ruleIdsChecked: ["I1"],
+    ruleIdsChecked,
     passed: passedProof,
     ledgerChanges: [],
     engines: { hyperformula: "3.5.0", exceljs: "4.4.0", fastCheck: "4.11.0" },
@@ -93,9 +94,10 @@ function receipt(patchId: string, passedProof = true): VerificationReceipt {
   };
 }
 
-const done = (patchId: string, passedProof = true): VerifyState => ({
+/** A finished verification; its receipt proves `ruleIdsChecked`, as a real receipt proves the rules of its candidate. */
+const done = (patchId: string, passedProof = true, ruleIdsChecked: readonly string[] = ["I1"]): VerifyState => ({
   status: "done",
-  receipt: receipt(patchId, passedProof),
+  receipt: receipt(patchId, passedProof, ruleIdsChecked),
   preservationRuns: 200,
   elapsedMs: 40,
 });
@@ -172,6 +174,14 @@ describe("patchCoverage", () => {
     const candidates = [candidate("Runway!B5", ["I1"], "p1"), candidate("Runway!B7", ["I2"], "p2"), candidate("Runway!B9", ["I3"], "p3")];
     const coverage = patchCoverage(result(candidates, outcomes), new Map<string, VerifyState>([["p1", done("p1", false)], ["p2", { status: "running" }]]));
     expect(coverage).toMatchObject({ patched: 0, ready: 1, verifying: 1, notVerified: 1, verdict: "none" });
+  });
+
+  it("counts only the rules the receipt proved when one fix covers several broken cells", () => {
+    // One upstream fix offered for I1 and I2; the verification proved it for I1 only (I2's cell still breaks).
+    const outcomes = [failed("I1"), failed("I2", "Runway!B7")];
+    const shared = { ...candidate("Runway!B5", ["I1", "I2"], "p1"), subjects: ["Runway!B5", "Runway!B7"] as CellKey[] };
+    const coverage = patchCoverage(result([shared], outcomes), new Map([["p1", { ...done("p1", true, ["I1"]), uncoveredSubjects: ["Runway!B7"] as CellKey[] }]]));
+    expect(coverage).toMatchObject({ failures: 2, patched: 1, unpatchedRuleIds: ["I2"], verdict: "partial" });
   });
 });
 
@@ -264,7 +274,7 @@ describe("narrateState", () => {
       text: "2 problems found · 2 fixes ready to verify",
       action: { label: "Review fixes", tab: "patch" },
     });
-    const fixed = patchCoverage(result, new Map([["p1", done("p1")], ["p2", done("p2")]]));
+    const fixed = patchCoverage(result, new Map([["p1", done("p1")], ["p2", done("p2", true, ["I2"])]]));
     expect(narrateState({ phase: "audited", verdict, coverage: fixed, stale: false })).toEqual({
       text: "2 of 2 problems fixed. The verified file is ready to download.",
       action: { label: "Download", tab: "patch" },

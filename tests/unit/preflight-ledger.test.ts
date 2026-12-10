@@ -368,7 +368,8 @@ describe("toCellError", () => {
     const result = await loadBuilt({
       S: [
         { address: "A1", formula: "1/0", result: 0 },
-        { address: "A2", formula: "NOSUCHFN(1)", result: 0 },
+        // No saved value: with one, Excel knew the function and the cell is Unsupported (engine-parity.test.ts).
+        { address: "A2", formula: "NOSUCHFN(1)" },
         { address: "A3", formula: '"a"+1', result: 0 },
         { address: "A4", formula: "SQRT(-1)", result: 0 },
         { address: "A5", formula: "NA()", result: 0 },

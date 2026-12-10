@@ -134,6 +134,24 @@ const PLANS: ReadonlyMap<string, FixturePlan> = new Map<string, FixturePlan>([
     },
   ],
   [
+    "kiro-demo-excelsheet.xlsx",
+    {
+      // This is the presentation fixture. These domains deterministically show
+      // both independent failures with the fixed demo seed, then permit the
+      // PMT and IRR guards to be verified and exported together.
+      domains: [
+        ["Principal", cents(100_000, 100_000_000)],
+        ["AnnualRate", cents(0, 25)],
+        ["TermMonths", integer(0, 360)],
+      ],
+      planted: {
+        subject: "Payment",
+        condition: "TermMonths = 0",
+        holds: (value) => value("TermMonths") === 0,
+      },
+    },
+  ],
+  [
     "ugly-edge-cases.xlsx",
     {
       // Cents, not doubles: HyperFormula 3.5 reads back NaN for |x| < 1e-295.

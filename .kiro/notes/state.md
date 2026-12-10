@@ -2,7 +2,204 @@
 
 Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
+## Spec 02-loader-and-landing-fixes (in progress, nothing committed or staged)
+
+Task 1.1 (review and complete the core changes), 2026-12-05:
+- Changed `src/core/workbook-adapter.ts`: `sha256Hex` runs right after the read boundary, before
+  `buildEvaluatedInstance`; every step after the build is in a try that calls `hf.destroy()` before
+  the error leaves (it becomes INTERNAL); the module comment lists design.md's 9-step pipeline.
+- Changed `src/core/workbook-census.ts`: in a package that gets an `excelJsPlan`, the comments, VML
+  drawings, tables, and drawings (with the drawing's `.rels`) that its worksheets reach are renamed
+  too. Reason: ExcelJS 4.4 throws in `worksheet-xform.js` `reconcile` when a sheet refers to one it
+  skipped, so an `XL/` or relocated package with a note or a table gave "not a valid .xlsx
+  workbook". `excelJsPlan` is now async and reads sheet `.rels` only when a plan exists; worksheet
+  numbering moved into the shared `numberedNames`. `sha256.ts` and `xlsx-exporter.ts` matched
+  design.md and are unchanged.
+- Verified: typecheck and lint clean; the 7 test files of task 1.1 pass (132 tests); `npm test`
+  29 files, 664 tests; `tests/properties/` 0 diff lines. One-off tsx probes in
+  `/private/tmp/dreadsheet-probe/` (deleted): the Regression_Workbook without Web Crypto gives the
+  same model and ledger as with it (6 sheets, 84,858 cells, 4,686 formulas, 0 warnings, 4,686
+  Verified, sha256 `a7c8957b...29d4`, about 0.35 s); a workbook with notes, a table, an image, a
+  hyperlink, a merge, and a defined name loads the same under all 6 design.md variants, with
+  census count = `nonEmptyCellCount`; `exportEdited` on the XL/, mixed-case, and relocated
+  variants gives the same bytes with and without Web Crypto and reloads with both sheets, the
+  edit, and the name; none of the 26 fixture, stress, hostile, and regression workbooks gets a plan.
+- Open for the orchestrator: design.md (workbook-census section, Decision 3) still says comments,
+  drawings, and tables keep their names and are left out of an export; they are now kept. Media
+  still keep their names, so images in an XL/ or relocated package are dropped from an export.
+  Unchanged from before this spec: comments outside ExcelJS's layout in a package whose main parts
+  use Excel's names (for example `xl/comments/comment1.xml`) still fail, since no plan is made.
+- Next (done below): task 1.2.
+
+Task 1.2 (`tests/unit/workbook-census.test.ts`), 2026-12-05:
+- New `tests/unit/workbook-census.test.ts`, 35 tests: one ExcelJS workbook (shared strings,
+  number formats, formulas on 2 sheets with cross-sheet references, a defined name, a merge, a
+  note, a table, an image, a hyperlink) and 7 variants (leading "/", `XL/`, mixed case with
+  matching targets, `xl/book.xml` named in `_rels/.rels`, `spreadsheet/` with `main.xml` and
+  `page1.xml`, single-quoted workbook and `.rels` XML, openpyxl-style comments, VML, and table
+  targets), each compared with the original on the whole model (but `byteLength` and `sha256`)
+  and every ledger entry, with census count = `nonEmptyCellCount`; 9 single-link cases; the
+  `xl/workbook.xml` fallback; Property 1 (25 runs) and Property 2 (50 runs), seed 4242; the
+  Regression_Workbook with and without Web Crypto and through `Session.load`; 6 refusals; 3
+  error-attribution cases (unclosed worksheet XML, a throwing read after ExcelJS parsed, a
+  rejected digest); edited copies of the mixed-case and relocated variants.
+- The openpyxl-style variant was refused before the change (PARSE_FAILED `unreadableWorkbook`;
+  ExcelJS threw "Cannot read properties of undefined (reading 'comments')"), and so were an
+  absolute table or VML target alone and a drawing, comments part, VML, or table part in other
+  letter case. A drawing's `.rels` in other letter case loaded but lost the image.
+- Changed `src/core/workbook-census.ts`: `excelJsPlan` reads every worksheet's `.rels` on every
+  load and returns a plan when `excelJsFindsLinks` is false, that is when the key ExcelJS 4.4
+  looks a comments, VML (only for a sheet with notes), table, or drawing target up by is not the
+  key it files the part under, or a drawing's `.rels` is filed under another name. `SHEET_LINKS`
+  now carries ExcelJS's load pattern, key, and lookup for each kind. A plan may rename nothing;
+  `excelJsBytes` then only rewrites the targets. This resolves the open point above.
+- Verified: `npm run typecheck` and `npm run lint` exit 0; the new file passes (35 of 35, about
+  2.3 s); the 8 earlier files (hostile-files, workbook-adapter, workbook-scale, fixtures,
+  xlsx-exporter, export-honesty, sha256, stress-workbooks) pass (154 of 154); `npm test` 30 files,
+  699 tests; `tests/properties/` 0 diff lines. None of the 18 workbook packages in `fixtures/`,
+  `tests/stress-workbooks/` (hostile suite included), and `tests/regression-workbooks/` gets a plan.
+- Known and not covered: images are lost in the `XL/`, mixed-case, and relocated variants, on load
+  and in the edited copy (media keep their names, design.md Decision 3); the census reads merges
+  and cell addresses in worksheet XML only in double quotes (Requirement 1.6 covers the workbook
+  and `.rels` XML only).
+- Next (done below): task 1.3.
+
+Task 1.3 (digest and export tests, the regression workbook's record), 2026-12-05:
+- `tests/unit/sha256.test.ts`: Property 3 (tag `Feature: 02-loader-and-landing-fixes, Property 3`), 200 runs,
+  seed 4242, inside `withoutWebCrypto`: `sha256Hex` equals Node's `createHash("sha256")` on byte arrays up to
+  4,096 bytes. It uses `fc.uint8Array({ maxLength: 4096, size: "max" })`. Reason: fast-check 4.11's default
+  size ("small") caps the arrays at 10 bytes even with `maxLength`, so without `size` no run would leave the
+  first 64-byte block. With it, the seed-4242 sample spans 0 to 4,087 bytes (median 1,609; 177 of 200 over
+  64 bytes). The 5 earlier cases are unchanged.
+- `tests/unit/xlsx-exporter.test.ts`: new describe "exportPatched without Web Crypto (02-loader-and-landing-fixes,
+  Requirement 5.3)". One verified `saas-runway.xlsx` patch (the file's `verified` helper and runway rules),
+  exported with and without `crypto.subtle`, gives equal bytes and equal receipts, and `patchedSha256` equals
+  Node's SHA-256 of the bytes. Other cases unchanged.
+- New `tests/regression-workbooks/INDEX.md`: purpose, the file table, where the file came from, why it is kept,
+  what loading it must give, the test that checks it, and how to add a file. Size 756,321 bytes and SHA-256
+  `a7c8957b...29d4` checked with `wc -c` and `shasum -a 256`; byte-identical to
+  `~/Downloads/05-global-budget-85k.partially-patched.xlsx`. Correction to the task brief: the export guards
+  9 FX divisions, not 14 (`APAC!N2:N3`, `EMEA!N2:N3`, `AMER!N2`, `Consolidated_HQ!B2:B5`), counted in the
+  sheet XML and in the loaded model; the source workbook holds no `IF`.
+- `.kiro/steering/structure.md`: one folder-map row for `tests/regression-workbooks/`, nothing else.
+- Digest timings of `sha256Hex` (its private copy of the input included), 3 runs each, Apple M5 (`uname -m`
+  arm64), 16 GB, Node v26.10.0, one-off `npx tsx` script in `/private/tmp/ds-sha-timing/` (deleted). Every
+  digest matched Node's. The first run of each row includes warm-up.
+
+  | Input | Bytes | Path | Runs (ms) | Min (ms) | Median (ms) |
+  | --- | ---: | --- | --- | ---: | ---: |
+  | Regression_Workbook | 756,321 | JavaScript | 8.5, 2.6, 2.6 | 2.6 | 2.6 |
+  | Regression_Workbook | 756,321 | Web Crypto | 2.5, 0.4, 0.4 | 0.4 | 0.4 |
+  | `new Uint8Array(MAX_FILE_BYTES)` | 52,428,800 | JavaScript | 179.3, 176.8, 171.8 | 171.8 | 176.8 |
+  | `new Uint8Array(MAX_FILE_BYTES)` | 52,428,800 | Web Crypto | 36.5, 18.8, 18.2 | 18.2 | 18.8 |
+
+  The JavaScript path hashes about 280 MB/s, 6 to 9 times slower than Web Crypto; at the 50 MB limit it adds
+  under 0.2 s per digest on this machine.
+- Verified: `npx vitest run tests/unit/sha256.test.ts tests/unit/xlsx-exporter.test.ts` 2 files, 35 of 35
+  (6 and 29); `tests/unit/workbook-census.test.ts` still 35 of 35 with `INDEX.md` in the folder it scans;
+  `npm run typecheck` and `npm run lint` exit 0; `tests/properties/` 0 diff lines. Nothing staged or committed.
+- Next (done below): task 2, the Phase 1 checkpoint: `npm run typecheck`, `npm run lint`, `npm test` over every
+  file, the `tests/properties` diff check, and the Phase 1 summary here, then stop for the user's go-ahead.
+
+Phase 1 checkpoint (task 2), 2026-12-06. Phase 1 is done; nothing is staged or committed:
+- Root cause: on a browser page without `crypto.subtle` (the static export opened over plain http from an
+  address other than `localhost`), `sha256Hex` threw after ExcelJS had parsed the file, and `loadWorkbook`
+  reported every failure after parsing as the file's `unreadableWorkbook` Load_Message. It is the only cause
+  found that reproduces the reported message; how the reporter opened the app is not confirmed. Separately,
+  the census read fixed part names, so valid packages with case or path variants were refused or lost
+  sheets, and ExcelJS 4.4 threw on worksheets whose comments, VML, tables, or drawings were not under its
+  own names (for example openpyxl's absolute targets).
+- What changed (uncommitted):
+  - `src/core/workbook-census.ts`: finds the workbook part through `_rels/.rels` (any case, leading "/",
+    single or double quotes) and the worksheets through its relationships; `excelJsPlan` and `excelJsBytes`
+    give ExcelJS a stored copy with Excel_Part_Names and rewritten targets whenever ExcelJS 4.4 would miss a
+    part, and a private copy of the original bytes otherwise; `excelJsBytesOf` for the exporter.
+  - `src/core/workbook-adapter.ts`: ExcelJS parses `excelJsBytes`; one read boundary (`WorkbookReadError`,
+    PARSE_FAILED `unreadableWorkbook`); the digest runs before `buildEvaluatedInstance`; `hf.destroy()` runs
+    before any later error leaves; any other error is INTERNAL ("DreadSheet read X but could not finish
+    checking it: reason"); the module comment lists the 9-step pipeline.
+  - `src/core/sha256.ts`: FIPS 180-4 SHA-256 in JavaScript when `crypto.subtle` is missing; hashes a private
+    copy; a Web Crypto that rejects still reaches the adapter as INTERNAL.
+  - `src/core/xlsx-exporter.ts`: `writeWorkbook` loads `excelJsBytesOf(copy)`, so it reads the parts the
+    adapter loaded and writes every sheet.
+  - `tests/unit/workbook-census.test.ts` (new, 35 tests), `tests/unit/sha256.test.ts` (new, 6 tests, Property 3
+    included), `tests/unit/support/web-crypto.ts` (new, `withoutWebCrypto`), `tests/unit/xlsx-exporter.test.ts`
+    (1 new case, Requirement 5.3).
+  - `tests/regression-workbooks/`: the Regression_Workbook (756,321 bytes, `a7c8957b...29d4`) and `INDEX.md`.
+  - `.kiro/steering/structure.md`: the `tests/regression-workbooks/` folder-map row.
+  - `.kiro/specs/02-loader-and-landing-fixes/`: requirements, design, and tasks (with `tasks.meta.json`).
+- Verified: `npm run typecheck` exit 0; `npm run lint` exit 0; `npm test` exit 0, 30 of 30 files and 701 of
+  701 tests in 106.45 s (the 5 property files and their 12 tests included; 28 files and 659 tests before
+  this spec); `git diff --stat -- tests/properties` and `git status --short -- tests/properties` empty;
+  branch `feat/production-hardening`; `main` at `b2d053277bbf0b8b75ac37675c941d23288b0d15`; nothing staged.
+- Digest times (task 1.3, median of 3 runs, Apple M5, Node v26.10.0): JavaScript 2.6 ms on the
+  Regression_Workbook and 176.8 ms on a 50 MB buffer; Web Crypto 0.4 ms and 18.8 ms.
+- Next: wait for the user's go-ahead on Phase 2 (task 3, the start page in `Landing.tsx` and
+  `tests/unit/landing.test.ts`), then Phase 3 (task 4, the Verification_Chain and the two commits).
+
 ## Last updated
+
+2026-12-10: Phase 1 committed as `3e24abd` after the full chain passed (typecheck, lint, 30 files and
+701 tests, 12 properties, 34 hook cases, build). `feat/production-hardening` pushed to origin, and
+Vercel's preview build succeeded. `origin/main` is at `d2c26d9` (a README fix) and production deploys
+from it, so production has none of this branch yet. The branch merges cleanly into it; merging needs
+the user's approval. Next: the browser check of the regression file on the preview, then Phase 2
+(task 3) and Phase 3 (task 4).
+
+2026-12-06: spec `02-loader-and-landing-fixes` Phase 1 (the loader fix) is done and verified, and
+uncommitted. Phase 2 waits for the user's go-ahead; see the spec 02 section above.
+
+2026-12-05, production-hardening pass on branch `feat/production-hardening` (from `main` at `b2d0532`;
+`main` untouched), committed in four commits tagged `[production-hardening]` (engine, UI, stress
+workbooks and tests, docs). Not pushed. The spec is the user's "Kiro Master Prompt" plus its STEP 0-6
+follow-up. No new dependencies. `tests/properties/` has 0 diff lines.
+
+## Production-hardening pass
+
+- Done: STEP 0 (branch), STEP 1 (multi-cause fixes), STEP 2 (350k speed), STEP 3 (tests),
+  STEP 4 (docs: `docs/ARCHITECTURE.md`, `KNOWN_LIMITATIONS.md`, `INDEX.md`, steering
+  `spreadsheet-engines.md`, `structure.md`, `design-system.md`, and `v2_deferred.md`), STEP 5, STEP 6
+  (four commits on `feat/production-hardening`; `main` untouched; not pushed).
+- STEP 5 is complete by the user's decision: the full-flow browser runs on the run-2 workbooks
+  02, 05, and 06 legacy were skipped, since Node tests and the probe sweep cover them.
+- Headless Chrome results on the production build (raw CDP driver in `/private/tmp`, since deleted):
+  start page at 1024/1280/1440 px 18 of 18 checks; 5 tabs at once (03, 04, 05, xss, 350k) 16 of 16,
+  worker heap 195 MB -> 16 MB after closing the 350k tab; live editing 10 of 10; 350k full flow
+  11 of 11 (load 2.3 s, audit 5.4 s, Verify all 18.5 s, download 6.9 s `.verified.xlsx` 12/12,
+  re-audit 29.3 s "No break found"; worker heap after GC 179 MB loaded, 263 MB after Verify all,
+  0 MB after closing both tabs; page heap 23 -> 4 MB). 0 console errors, 0 exceptions, 0 requests
+  to another origin in every run.
+- Bugs found in the browser and fixed: Enter in the formula bar committed twice (two undo steps)
+  and Escape committed the draft (`FormulaBar.tsx` `leave()`); a no-op edit no longer records an
+  undo step (`applyEdit`).
+- Never commit `.kiro/hook-audit.log`, `out/`, `public/fixtures/`, or temp files.
+- Verified 2026-12-05: `npx tsc --noEmit` clean, `npx eslint .` clean, `npx vitest run` 28 files,
+  659 tests (566 before this step), 112 s. The 350k case alone takes about 75 s.
+- Engine (src/worker/session.ts):
+  - Multi-cause: `refine` (second cause in the same formula: combined guards, `refinedFrom`);
+    `prerequisiteFor` (second cause upstream, e.g. LN over a VLOOKUP that can miss: the lookup's
+    guard is verified first, then the fix again; `PATCH_VERIFIED.prerequisites`,
+    `PatchCandidate.prerequisiteOf`); follow-ups after a verified fix (`retestOpen`, `followUpOf`).
+  - `failedPatchIds`: a failed proposal stops blocking cells (`pendingCells`); `recheckWaiting` tests
+    the cells that waited on it under the fix they waited with. `settleWaiting` keeps every verified
+    fix's waiting/uncovered lists current; changes go to the UI as `PATCH_VERIFIED.rechecked`.
+  - Retests credit each rule that held (`RetestOutcome.held`), so a cliff rule on the same cell no
+    longer hides a proven no-error rule.
+  - Bug fixed: `siblingChecks` hung forever for a family with exactly 4 sampled copies (float LCG
+    multiply). Now `sampleIndexes` with `Math.imul` and a bounded fallback.
+  - 350k: pilot-sized plans (`runRule`, min 200 runs, disclosed via `planned`/`costMs`), combined
+    consolidation retest on the session instance (`withFixesWritten` + `retestTogether`).
+- UI: `tab-state.ts` (pure tab transitions, used by DreadSheetApp); `candidatesAfterVerify` and
+  `verificationsAfterVerify` in audit-state.ts (used by WorkbookWorkspace); `~origin` rule ids are
+  named after the guarded cell (`withOriginRules`, `ruleIdsText`); PatchPanel lists only cells still
+  open (`fixedSubjects`).
+- New tests: `tests/unit/{workbook-tabs,live-editing,chained-fixes,stress-workbooks,
+  production-helpers,landing}.test.ts`, helper `tests/unit/support/flow.ts` (Verify all as the UI runs it).
+- Probes (not in the repo): `/private/tmp/ds-probe/` (`audit-all.mts`, `multi.mts`, `stress-facts.mts`).
+  Sweep on 2026-12-05: stress 01-05 and run-2 01-06 match the results above (run-2 04 14/14, 05
+  16/16, 06 legacy 9/9 verified; run-2 02 3/4, cliff open by design).
+
+## Earlier pass
 
 2026-12-05, TDD hardening pass on branch `kiro/final-fixes`, committed as
 `[fix-tdd-master] fix P0 truthfulness, _xlfn.XLOOKUP, hostile files, and UX clarity`. Not pushed, not
@@ -931,3 +1128,19 @@ dependencies. `tests/properties/` has 0 diff lines; `UNLOCK_PROPERTIES` was neve
 
 1. Spec `01-engine-core`: `src/core/workbook*.ts` (ExcelJS reader with limits), `src/core/ledger*.ts` (Trust Ledger), first property suite.
 2. `src/worker/` entry that bundles ExcelJS + HyperFormula; confirm webpack build.
+
+## Kiroween Frankenstein demo package (2026-12-05)
+
+- Added the deterministic `fixtures/kiro-demo-excelsheet.xlsx` presentation workbook. It has the proven two-sheet loan/IRR model: `PMT(AnnualRate/12,TermMonths,-Principal)` and `IRR(B2:B7)` are both initially Trust-Ledger Verified, then fuzz to independent `#NUM!` failures and targeted, exportable guards.
+- Added it to `tools/fixtures-spec.ts`, the fixture runner plan, and `FIXTURE_RULE_SETS` so every fixture-tool path recognizes the new file. `npm run build` copies it to `public/fixtures/kiro-demo-excelsheet.xlsx` for the deployed sample menu.
+- Added the presenter-ready, 2:40 Frankenstein-focused recording plan at `docs/evidence/kiro-demo-presentation.md`. It includes exact clicks, Hinglish-friendly voiceover, the technology stitching narrative, the accurate zero-new-Network-requests setup, and explicit guardrails against unsupported scale claims.
+- Verified: `npm run fixtures` generated and round-trip verified 5 fixtures; `npm run typecheck`; `npm run stub` (75 checks, 0 failures); `npm test` (545/545); `npm run lint`; `npm run build` all passed. A direct worker-session proof loaded this exact workbook, inferred Payment/IRR/NPV rules, found 2 failures, verified both patches, exported `kiro-demo-excelsheet.verified.xlsx`, and re-audited all 3 rules as passed.
+- Next: record with the local drag-and-drop path, after clearing DevTools Network; do not use the sample menu if the visual proof needs zero new Network rows.
+
+## Large reliable Kiroween demo workbook (2026-12-05)
+
+- Replaced `fixtures/kiro-demo-excelsheet.xlsx` with a deterministic 5,027-cell, three-sheet presentation workbook. `Loan` holds the PMT patch flow, `Cashflows` holds the direct IRR sign-change patch flow, and `Archive!A1:A5001` holds 5,001 literal cells to demonstrate sheet switching and windowed scrolling without feeding thousands of values into fuzzing.
+- The workbook has exactly three formula cells, all Trust Ledger `Verified`, a clean structural scan (zero loops, merged traps, and lost-leading-zero findings), and exactly two worker-inferred safety rules: `Payment` and `IRRResult`. Both fuzz to deterministic `#NUM!` failures with seed 4242, synthesize/verify targeted guards, export as `kiro-demo-excelsheet.verified.xlsx`, then re-audit as two passing rules.
+- Updated `docs/evidence/kiro-demo-presentation.md` for the 5,027-cell workbook and Archive scroll demonstration. The static build copied the new fixture to `public/fixtures/kiro-demo-excelsheet.xlsx`.
+- Verified: `npm run fixtures`; direct worker proof (5,027 cells, 3 sheets, all three ledger entries Verified, exactly two inferred rules/failures, both patches verified, verified export, re-audit both passed); `npm run typecheck`; `npm run stub` (74 checks, 0 failures); `npm test` (545/545); `npm run lint`; and `npm run build` all passed.
+- Next: record the local drag-and-drop demo and use Archive for the scale/virtualization shot before showing the PMT and IRR audit flow.

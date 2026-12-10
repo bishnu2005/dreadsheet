@@ -13,6 +13,7 @@
     "test:props": "vitest run tests/properties",
     "stub": "tsx tools/run-dreadsheet.ts --mode stub",
     "fixtures": "tsx tools/generate-fixtures.ts",
+    "stress-workbooks": "tsx tools/generate-stress-workbooks.ts",
     "test:hooks": "node scripts/hooks/selftest.mjs"
   },
   "dependencies": {

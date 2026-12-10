@@ -124,6 +124,27 @@ interface ModelIndex {
   readonly ledger: ReadonlyMap<CellKey, CellTrustEntry>;
 }
 
+/**
+ * One index per model and ledger. Models and ledgers are never mutated, so
+ * the index of a 350,000-cell workbook is built once, not once per rule text
+ * (rule inference compiles hundreds of candidate texts).
+ */
+const INDEX_CACHE = new WeakMap<WorkbookModel, WeakMap<readonly CellTrustEntry[], ModelIndex>>();
+
+function indexOf(model: WorkbookModel, ledger: readonly CellTrustEntry[]): ModelIndex {
+  let byLedger = INDEX_CACHE.get(model);
+  if (byLedger === undefined) {
+    byLedger = new WeakMap();
+    INDEX_CACHE.set(model, byLedger);
+  }
+  let index = byLedger.get(ledger);
+  if (index === undefined) {
+    index = buildIndex(model, ledger);
+    byLedger.set(ledger, index);
+  }
+  return index;
+}
+
 function buildIndex(model: WorkbookModel, ledger: readonly CellTrustEntry[]): ModelIndex {
   const sheets = new Map<string, string>();
   const cells = new Map<string, CellRef>();
@@ -440,7 +461,7 @@ export function compileRules(
   model: WorkbookModel,
   ledger: readonly CellTrustEntry[],
 ): CompileResult {
-  const index = buildIndex(model, ledger);
+  const index = indexOf(model, ledger);
   const asts: EarsRuleAst[] = [];
   for (const [position, source] of texts.entries()) {
     if (typeof source !== "string") {
@@ -687,6 +708,8 @@ export interface RuleTranslatorPort {
  *   Revenue = OpEx and the `>= 0` Bound when Revenue > OpEx.
  * - unit-margin: MarginPerNetUnit fails No_Errors when Returns = UnitsSold.
  * - loan-irr: Payment (PMT) fails No_Errors when TermMonths = 0.
+ * - kiro-demo-excelsheet: presentation version of the loan/IRR fixture;
+ *   the production worker infers its PMT and IRR safety rules from the model.
  * - ugly-edge-cases: Conservation and Monotonic rules that hold, because
  *   Edge!D1 is SUM(B3:B6).
  */
@@ -697,6 +720,7 @@ export const FIXTURE_RULE_SETS: ReadonlyMap<string, readonly string[]> = new Map
   ],
   ["unit-margin.xlsx", Object.freeze(["THE MarginPerNetUnit SHALL have no errors"])],
   ["loan-irr.xlsx", Object.freeze(["THE Payment SHALL have no errors"])],
+  ["kiro-demo-excelsheet.xlsx", Object.freeze(["THE Payment SHALL have no errors"])],
   [
     "ugly-edge-cases.xlsx",
     Object.freeze([

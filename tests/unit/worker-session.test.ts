@@ -190,7 +190,11 @@ describe("fuzz, verify, export", () => {
     const reloaded = await again.load(exported.fileName, exported.bytes.slice(0));
     expect(reloaded.ledger.every((entry) => entry.label === "Verified")).toBe(true);
     const reaudit = await again.runFuzz(DEMO_SEED, NUM_RUNS, reloaded.rules.map((rule) => rule.spec));
-    expect(reaudit.outcomes.map((outcome) => outcome.kind)).toEqual(["passed", "passed", "passed"]);
+    // The guard's own threshold (TermMonths<=0) adds a "never drops" suggestion for the total; it holds too.
+    const resubjects = reloaded.rules.map((rule) => rule.ok && rule.subjectKey);
+    expect(resubjects).toEqual(expect.arrayContaining(["Loan!B4", "Cashflows!E2", "Cashflows!E3"]));
+    expect(reaudit.outcomes).toHaveLength(reloaded.rules.length);
+    expect(reaudit.outcomes.every((outcome) => outcome.kind === "passed")).toBe(true);
   });
 
   it("names the export .partially-patched.xlsx while a broken rule has no verified patch", async () => {
@@ -305,8 +309,11 @@ describe("large workbooks", () => {
     expect(payload.model.nonEmptyCellCount).toBe(12_500);
     // Only numbers some formula reads are inputs: the 4,992 Units, Price, Unit Cost, and Discount cells.
     expect(payload.inputs).toHaveLength(4_992);
+    // One rule per distinct risky formula and a second row of the 1,248-row margin column; well under the cap.
+    expect(payload.rules.map((rule) => rule.ok && rule.subjectKey)).toEqual(["Summary!B4", "Summary!B5", "Ledger!J2", "Ledger!J3"]);
+    expect(payload.rules.length).toBeLessThanOrEqual(MAX_INFERRED_RULES);
     const done = await session.runFuzz(DEMO_SEED, NUM_RUNS, payload.rules.map((rule) => rule.spec));
-    expect(done.outcomes).toHaveLength(MAX_INFERRED_RULES);
+    expect(done.outcomes).toHaveLength(payload.rules.length);
     expect(done.summary.interrupted).toBe(false);
     expect(done.outcomes.some((outcome) => outcome.kind === "interrupted" || outcome.kind === "rejected")).toBe(false);
     const margin = done.outcomes.find((outcome) => outcome.ruleId === "I1");

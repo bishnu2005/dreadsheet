@@ -535,6 +535,8 @@ interface DataTable {
   readonly firstCol: number;
   readonly lastCol: number;
   readonly lastRow: number;
+  /** Section title rows between the blocks of the table ("Overflow stock" after a blank spacer row). */
+  readonly sections: readonly number[];
 }
 
 function tableRect(table: DataTable): Rect {
@@ -575,10 +577,60 @@ function rowHasValueIn(row: number, first: number, last: number, grid: SheetGrid
   return (merged.get(row) ?? []).some((rect) => rect.c1 <= last && rect.c2 >= first);
 }
 
+/** Blank spacer rows a table continues across. */
+const MAX_SPACER_ROWS = 3;
+
+type ValueKind = "number" | "text" | "other";
+
+/** What a stored cell holds, by its value (a formula by its cached value). */
+function kindAt(grid: SheetGrid, row: number, col: number): ValueKind | undefined {
+  const cell = grid.cellAt.get(pos(row, col));
+  if (cell === undefined) return undefined;
+  if (typeof cell.cached === "number") return "number";
+  if (typeof cell.cached === "string") return cell.cached.trim() === "" ? undefined : "text";
+  return cell.formula !== undefined || cell.cached !== null ? "other" : undefined;
+}
+
+/**
+ * Whether `row` reads as another data row of the table whose last data row
+ * is `model`: values in at least half of the columns `model` fills, mostly
+ * of the same kinds (numbers where it has numbers, text where it has text).
+ * A repeated header row of text labels over number columns does not match.
+ */
+function sameShape(grid: SheetGrid, row: number, model: number, first: number, last: number): boolean {
+  let width = 0;
+  let filled = 0;
+  let shared = 0;
+  let sameKind = 0;
+  for (let col = first; col <= last; col++) {
+    const a = kindAt(grid, model, col);
+    const b = kindAt(grid, row, col);
+    if (a !== undefined) width++;
+    if (b !== undefined) filled++;
+    if (a !== undefined && b !== undefined) {
+      shared++;
+      if (a === b) sameKind++;
+    }
+  }
+  return filled >= 2 && shared >= Math.ceil(width / 2) && sameKind >= Math.ceil(shared * 0.75);
+}
+
+/** A section title row: exactly one text label (or one merged range) in the table's columns. */
+function isSectionLabel(grid: SheetGrid, row: number, first: number, last: number, merged: ReadonlyMap<number, Rect[]>): boolean {
+  const stored = (grid.rowCols.get(row) ?? []).filter((col) => col >= first && col <= last);
+  const spans = (merged.get(row) ?? []).filter((rect) => rect.c1 <= last && rect.c2 >= first);
+  if (stored.length !== 1 || spans.length > 1) return false;
+  return labelText(grid.cellAt.get(pos(row, stored[0]))) !== undefined;
+}
+
 /**
  * Tables top to bottom. A header candidate is a run in which every stored
  * cell is a text label and at least two are; rows already claimed by a table
- * above cannot start another one.
+ * above cannot start another one. A table continues across up to
+ * MAX_SPACER_ROWS blank rows, and one section title row after them, when the
+ * rows below are shaped like its data rows: one report with spacer rows
+ * between its blocks is one table, so merged cells and IDs in every block
+ * are checked.
  */
 function findTables(grid: SheetGrid): DataTable[] {
   const merged = mergesByRow(grid);
@@ -592,8 +644,27 @@ function findTables(grid: SheetGrid): DataTable[] {
       const header: Rect = { r1: row, c1: first, r2: row, c2: last };
       if (tables.some((table) => intersects(tableRect(table), header))) continue;
       let lastRow = row;
-      while (rowHasValueIn(lastRow + 1, first, last, grid, merged)) lastRow++;
-      if (lastRow - row >= 2) tables.push({ grid, headerRow: row, firstCol: first, lastCol: last, lastRow });
+      const sections: number[] = [];
+      for (;;) {
+        while (rowHasValueIn(lastRow + 1, first, last, grid, merged)) lastRow++;
+        if (lastRow - row < 2) break;
+        let next = lastRow + 1;
+        let gap = 0;
+        while (gap < MAX_SPACER_ROWS && !rowHasValueIn(next, first, last, grid, merged)) {
+          next++;
+          gap++;
+        }
+        if (gap === 0 || !rowHasValueIn(next, first, last, grid, merged)) break;
+        let section: number | undefined;
+        if (!sameShape(grid, next, lastRow, first, last) && isSectionLabel(grid, next, first, last, merged)) {
+          section = next;
+          next++;
+        }
+        if (!sameShape(grid, next, lastRow, first, last)) break;
+        if (section !== undefined) sections.push(section);
+        lastRow = next;
+      }
+      if (lastRow - row >= 2) tables.push({ grid, headerRow: row, firstCol: first, lastCol: last, lastRow, sections });
     }
   }
   return tables;
@@ -606,7 +677,8 @@ function findMergedTraps(grid: SheetGrid, tables: readonly DataTable[]): MergedC
     if (rect.r1 === rect.r2 && rect.c1 === rect.c2) continue;
     const range = rectText(rect);
     if (seen.has(range)) continue;
-    const table = tables.find((candidate) => intersects(tableRect(candidate), rect));
+    // A merged section title between two blocks of a table is a heading, not a data cell.
+    const table = tables.find((candidate) => intersects(tableRect(candidate), rect) && !(rect.r1 === rect.r2 && candidate.sections.includes(rect.r1)));
     if (table === undefined) continue;
     seen.add(range);
     traps.push({

@@ -6,7 +6,7 @@ import * as ExcelJS from "exceljs";
 import JSZip from "jszip";
 import { afterEach, describe, expect, it } from "vitest";
 import { isLoadError, type LoadError, loadWorkbook } from "../../src/core/workbook-adapter";
-import { fileNameProblem, LOAD_MESSAGES } from "../../src/core/workbook-signature";
+import { fileNameProblem, LOAD_MESSAGES, looksLikeText, zipMessage } from "../../src/core/workbook-signature";
 import { prominentNotices } from "../../src/components/audit-state";
 import { Session, SessionError } from "../../src/worker/session";
 
@@ -28,6 +28,22 @@ async function workbookBytes(): Promise<Uint8Array> {
   sheet.getCell("A1").value = 1;
   sheet.getCell("B1").value = { formula: "A1*2", result: 2 };
   return new Uint8Array(await workbook.xlsx.writeBuffer());
+}
+
+/**
+ * A minimal Compound File Binary: the OLE2 header, then one directory sector
+ * holding 128-byte entries whose names are UTF-16LE, as Excel writes them.
+ */
+function ole2File(streams: readonly string[]): Uint8Array {
+  const bytes = new Uint8Array(512 * 4);
+  bytes.set([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+  const names = ["Root Entry", ...streams];
+  names.forEach((name, entry) => {
+    const at = 512 + entry * 128;
+    for (let i = 0; i < name.length; i++) bytes[at + i * 2] = name.charCodeAt(i);
+    bytes[at + 64] = (name.length + 1) * 2;
+  });
+  return bytes;
 }
 
 /** `loadWorkbook` must resolve (never throw) with a LoadError. */
@@ -56,26 +72,74 @@ describe("hostile files", () => {
     });
   });
 
-  it("rejects bytes that do not start with PK, such as a CSV renamed to .xlsx", async () => {
+  it.each([
+    ["an encrypted (password-protected) workbook", ["EncryptionInfo", "EncryptedPackage"], LOAD_MESSAGES.encrypted],
+    ["a legacy Excel 97-2003 workbook", ["Workbook", "SummaryInformation"], LOAD_MESSAGES.xlsLegacy],
+    ["an Excel 5.0 workbook", ["Book"], LOAD_MESSAGES.xlsLegacy],
+  ])("tells %s apart from the OLE2 directory's stream names", async (_what, streams, message) => {
+    expect(await loadError(ole2File(streams), "renamed.xlsx")).toEqual({ code: "PARSE_FAILED", message });
+  });
+
+  it("refuses an empty file without reading it", async () => {
+    expect(await loadError(new Uint8Array(0), "empty.xlsx")).toEqual({ code: "PARSE_FAILED", message: LOAD_MESSAGES.empty });
+  });
+
+  it("names a CSV or text export renamed to .xlsx", async () => {
     const csv = new TextEncoder().encode("Name,Amount\nAcme,100\nGlobex,250\n");
-    expect(await loadError(csv, "export.xlsx")).toEqual({ code: "PARSE_FAILED", message: "This file is not a valid .xlsx workbook." });
+    expect(await loadError(csv, "export.xlsx")).toEqual({ code: "PARSE_FAILED", message: LOAD_MESSAGES.text });
+    expect(looksLikeText(csv)).toBe(true);
+  });
+
+  it("rejects other bytes that do not start with PK", async () => {
+    const binary = Uint8Array.from({ length: 512 }, (_, i) => (i * 37) % 256);
+    expect(looksLikeText(binary)).toBe(false);
+    expect(await loadError(binary, "blob.xlsx")).toEqual({ code: "PARSE_FAILED", message: "This file is not a valid .xlsx workbook." });
   });
 
   it.each([
-    ["an empty zip", {}],
+    ["an empty zip", {}, LOAD_MESSAGES.zipNotWorkbook],
     [
       "a .docx-shaped zip",
       { "[Content_Types].xml": CONTENT_TYPES, "_rels/.rels": "<Relationships/>", "word/document.xml": "<w:document/>" },
+      LOAD_MESSAGES.docx,
     ],
+    ["a .pptx-shaped zip", { "[Content_Types].xml": CONTENT_TYPES, "ppt/presentation.xml": "<p:presentation/>" }, LOAD_MESSAGES.pptx],
     [
       "an .xlsb-shaped zip",
       { "[Content_Types].xml": CONTENT_TYPES, "xl/workbook.bin": "\u0083\u0001", "xl/worksheets/sheet1.bin": "\u0081\u0001" },
+      LOAD_MESSAGES.xlsb,
     ],
-    ["a zip with only [Content_Types].xml", { "[Content_Types].xml": CONTENT_TYPES }],
-  ])("returns a typed error for %s with no xl/workbook.xml", async (_what, files) => {
+    ["a zip with only [Content_Types].xml", { "[Content_Types].xml": CONTENT_TYPES }, LOAD_MESSAGES.zipNotWorkbook],
+  ])("returns a typed error for %s with no xl/workbook.xml", async (_what, files, message) => {
     const error = await loadError(await zipOf(files), "renamed.xlsx");
-    expect(error).toEqual({ code: "PARSE_FAILED", message: "This file is a zip archive, not a valid Excel .xlsx workbook." });
+    expect(error).toEqual({ code: "PARSE_FAILED", message });
     expect(error.message).not.toMatch(RAW_INTERNALS);
+  });
+
+  it.each([
+    ["xlsb", LOAD_MESSAGES.xlsb],
+    ["docx", LOAD_MESSAGES.docx],
+    ["pptx", LOAD_MESSAGES.pptx],
+    ["xlsx", LOAD_MESSAGES.zipNotWorkbook],
+    ["other", LOAD_MESSAGES.zipNotWorkbook],
+  ] as const)("zipMessage(%j)", (kind, message) => {
+    expect(zipMessage(kind)).toBe(message);
+  });
+
+  it("keeps markup in cell text and sheet names as plain text", async () => {
+    const workbook = new ExcelJS.Workbook();
+    const sheet = workbook.addWorksheet("<img src=x onerror=alert(1)>");
+    sheet.getCell("A1").value = "<script>alert('x')</script>";
+    sheet.getCell("A2").value = { formula: 'A1&"<b>"', result: "<script>alert('x')</script><b>" };
+    const result = await loadWorkbook(new Uint8Array(await workbook.xlsx.writeBuffer()), "xss.xlsx");
+    if (isLoadError(result)) throw new Error(result.message);
+    try {
+      expect(result.model.sheets[0].name).toBe("<img src=x onerror=alert(1)>");
+      expect(result.model.sheets[0].cells.find((cell) => cell.ref.address === "A1")?.cached).toBe("<script>alert('x')</script>");
+      expect(result.ledger.find((entry) => entry.ref.address === "A2")?.label).toBe("Verified");
+    } finally {
+      result.hf.destroy();
+    }
   });
 
   it("reports a truncated workbook as damaged without zip-library text", async () => {
@@ -120,12 +184,13 @@ describe("hostile files", () => {
       caught = error;
     }
     expect(caught).toBeInstanceOf(SessionError);
-    expect(caught).toMatchObject({ code: "PARSE_FAILED", message: LOAD_MESSAGES.zipNotWorkbook });
+    expect(caught).toMatchObject({ code: "PARSE_FAILED", message: LOAD_MESSAGES.docx });
   });
 
   it.each([
     ["model.xlsm", LOAD_MESSAGES.xlsm],
     ["template.XLSM", LOAD_MESSAGES.xlsm],
+    ["binary.xlsb", LOAD_MESSAGES.xlsbName],
     ["old.xls", "Older .xls files can't be opened. Save a copy as .xlsx in Excel and try again."],
     ["data.csv", "CSV files can't be opened. DreadSheet reads .xlsx workbooks only."],
     ["notes.txt", "notes.txt is not an .xlsx workbook. Only .xlsx files are read."],

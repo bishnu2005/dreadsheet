@@ -10,7 +10,7 @@
  *
  * Reads the HF_Instance only; call after every `hf.batch()` has returned.
  */
-import type { SimpleCellAddress, SimpleCellRange } from "hyperformula";
+import { DetailedCellError, ErrorType, type SimpleCellAddress, type SimpleCellRange } from "hyperformula";
 import type { CellKey, CellScalar, CellTrustEntry, WorkbookCell, WorkbookModel } from "./contracts";
 import { cellKey, engineFormula, engineHasFunction, type HfInstance, toScalar } from "./hf-parity";
 import { calledFunctions, constructFunctionName, describeFinding, type PreflightFinding } from "./preflight-scanner";
@@ -48,7 +48,7 @@ function unsupportedReason(finding: PreflightFinding): string {
   const parts = describeFinding(finding);
   const verb = parts.length === 1 ? "is" : "are";
   const sentences = [`DreadSheet does not evaluate this cell because ${joinList(parts)} ${verb} not supported.`];
-  const namesOf = (kind: "engineFunc" | "addInFunc" | "unknownName"): string[] => [
+  const namesOf = (kind: "engineFunc" | "addInFunc" | "unknownName" | "unknownFunc"): string[] => [
     ...new Set(
       finding.constructs
         .filter((construct) => construct.kind === kind)
@@ -66,6 +66,16 @@ function unsupportedReason(finding: PreflightFinding): string {
   const names = namesOf("unknownName");
   if (names.length > 0) {
     sentences.push(`Excel knew ${joinList(names)}, but the file does not define ${names.length === 1 ? "it" : "them"} in a form DreadSheet can read.`);
+  }
+  const unknown = namesOf("unknownFunc");
+  if (unknown.length > 0) {
+    sentences.push(
+      `Excel saved a value, so it knew ${joinList(unknown)} (probably from an add-in or a newer Excel), ` +
+        "but DreadSheet has no such function and cannot check the cell.",
+    );
+  }
+  if (finding.constructs.some((construct) => construct.kind === "ddeLink")) {
+    sentences.push("A DDE link asks another program on the computer for data; DreadSheet never runs it.");
   }
   return sentences.join(" ");
 }
@@ -265,7 +275,9 @@ export function buildLedger(
 
       const address = index.address(cell);
       // `address` is always defined: buildParityInstance adds one HF sheet per model sheet.
-      const engineValue: CellScalar = address === undefined ? null : toScalar(hf.getCellValue(address));
+      const raw = address === undefined ? null : hf.getCellValue(address);
+      const engineValue: CellScalar = toScalar(raw);
+      const cycle = raw instanceof DetailedCellError && raw.type === ErrorType.CYCLE;
       const excelValue = cell.cached;
       const absDelta =
         typeof excelValue === "number" && typeof engineValue === "number"
@@ -291,6 +303,11 @@ export function buildLedger(
         : absDelta !== undefined && absDelta > 0
           ? `HyperFormula matches Excel's cached value within numeric tolerance (difference ${absDelta}).`
           : "HyperFormula matches Excel's cached value.";
+      if (!equal && cycle) {
+        sentence =
+          `This cell is part of a circular reference (a loop). Excel saved ${formatScalar(excelValue)} from its last ` +
+          "iteration; DreadSheet does not iterate loops, so it cannot recompute this value.";
+      }
       if (!equal && typeof engineValue === "object" && engineValue?.code === "#NAME?") {
         const unknown = unrecognized(cell.formula, hf, definedNames);
         if (unknown.length > 0) {

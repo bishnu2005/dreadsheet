@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import * as ExcelJS from "exceljs";
@@ -30,6 +31,7 @@ import {
   exportPatched,
   isExportError,
 } from "../../src/core/xlsx-exporter";
+import { withoutWebCrypto } from "./support/web-crypto";
 
 const FIXTURES_DIR = path.resolve(process.cwd(), "fixtures");
 const CLOCK_TIME = "1970-01-01T00:00:00.000Z";
@@ -548,5 +550,25 @@ describe("exportPatched inputs and determinism (Req 1.2, 1.8)", () => {
       new Set(["1980-01-01T00:00:00.000Z"]),
     );
     expect(await partText(zip, "docProps/core.xml")).toMatch(/<dcterms:created\b[^>]*>1980-01-01T00:00:00Z</);
+  });
+});
+
+// Spec 02-loader-and-landing-fixes, Requirement 5.3: WHILE crypto.subtle is unavailable, THE Xlsx_Exporter SHALL write
+// the same bytes and receipts as when it is available. (The "Req 15.x" numbers above belong to spec 01-engine-core.)
+describe("exportPatched without Web Crypto (02-loader-and-landing-fixes, Requirement 5.3)", () => {
+  it("Requirement 5.3: a verified saas-runway.xlsx patch exports to the same bytes and receipts without crypto.subtle", async () => {
+    const loaded = await loadFixture(RUNWAY);
+    // One verified patch for both exports. Its receipt is dated by the fixed clock, so the receipts can be compared.
+    const good = await verified(loaded, FIXTURE_RULE_SETS.get(RUNWAY) ?? [], RUNWAY_DOMAINS);
+
+    const withCrypto = exported(await exportPatched(loaded.bytes, loaded.model, [good]));
+    // Without Web Crypto the exporter hashes the input in JavaScript and refuses the export unless that digest equals
+    // `model.sha256`, which the loader computed with Web Crypto.
+    const withoutCrypto = exported(await withoutWebCrypto(() => exportPatched(loaded.bytes, loaded.model, [good])));
+
+    expect(Buffer.from(withoutCrypto.bytes).equals(Buffer.from(withCrypto.bytes)), "the bytes written without Web Crypto").toBe(true);
+    expect(withoutCrypto.receipts).toStrictEqual(withCrypto.receipts);
+    expect(withCrypto.receipts).toHaveLength(1);
+    expect(withCrypto.receipts[0].patchedSha256).toBe(createHash("sha256").update(withCrypto.bytes).digest("hex"));
   });
 });

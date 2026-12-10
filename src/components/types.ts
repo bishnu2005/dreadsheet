@@ -1,38 +1,21 @@
 /** UI-side view models. Everything in them comes from worker responses. */
-import type {
-  CellKey,
-  CellScalar,
-  CellTrustEntry,
-  InstantScanReport,
-  TrustLabel,
-  VerificationReceipt,
-  WorkbookCell,
-  WorkbookModel,
-} from "@/core/contracts";
-import type { CompiledRule, DetectedInput, ExportCoverage, ResponseOf, RuleSpec } from "@/worker/protocol";
+import type { CellKey, CellScalar, InstantScanReport, VerificationReceipt } from "@/core/contracts";
+import type { CompiledRule, ExportCoverage, ResponseOf, RuleCoverage, RuleSpec } from "@/worker/protocol";
 import type { CellDisplayState } from "./audit-state";
+import type { WorkbookView } from "./workbook-view";
 
 export type { PatchCoverage } from "./audit-state";
+export type { ViewCell } from "./workbook-view";
+export { WorkbookView } from "./workbook-view";
 
-export type Screen = "landing" | "workspace";
-
-/** Inspector tabs; the landing capability buttons map onto them one to one. */
+/** Inspector tabs; the landing feature sections map onto them one to one. */
 export type InspectorTab = "scan" | "rules" | "trigger" | "patch";
 
-export interface WorkbookView {
-  readonly fileName: string;
-  readonly model: WorkbookModel;
-  readonly ledger: readonly CellTrustEntry[];
+/** Everything the workspace shows about one loaded workbook. */
+export interface WorkbookState {
+  readonly view: WorkbookView;
   readonly scan: InstantScanReport;
-  readonly inputs: readonly DetectedInput[];
-  readonly cells: ReadonlyMap<CellKey, WorkbookCell>;
-  readonly trust: ReadonlyMap<CellKey, CellTrustEntry>;
-  readonly inputByKey: ReadonlyMap<CellKey, DetectedInput>;
-  /** Single-cell defined names, for display. */
-  readonly names: ReadonlyMap<CellKey, string>;
-  /** Nearest row label (text to the left) of every formula cell. */
-  readonly rowLabels: ReadonlyMap<CellKey, string>;
-  readonly counts: Readonly<Record<TrustLabel, number>>;
+  readonly coverage: RuleCoverage;
   readonly loadMs: number;
 }
 
@@ -63,8 +46,15 @@ export interface RunState {
   readonly cancelling: boolean;
 }
 
+/** A stage of a long request, from the worker's PROGRESS messages. */
+export interface StageState {
+  readonly stage: string;
+  readonly done: number;
+  readonly total: number;
+}
+
 export type VerifyState =
-  | { readonly status: "running" }
+  | { readonly status: "running"; readonly requestId?: string; readonly stage?: StageState; readonly cancelling?: boolean }
   | {
       readonly status: "done";
       readonly receipt: VerificationReceipt;
@@ -72,13 +62,19 @@ export type VerifyState =
       readonly preservationRuns: number;
       /** The fixed formula's value under the failing example, when the worker could compute it. */
       readonly fixedValue?: CellScalar;
+      /** Every failing cell the fix covers, under its own failing example. */
+      readonly fixedValues?: Readonly<Record<CellKey, CellScalar>>;
+      /** Failing cells of the candidate that still break with the fix in place: their rules stay unfixed. */
+      readonly uncoveredSubjects?: readonly CellKey[];
+      /** Failing cells of the candidate tested once the other fixes they read verify. */
+      readonly waitingSubjects?: readonly CellKey[];
       readonly elapsedMs: number;
     }
   | { readonly status: "error"; readonly code: string; readonly message: string };
 
 /** One export of the workbook with every verified patch, checked by re-loading the file. */
 export type ExportState =
-  | { readonly status: "running" }
+  | { readonly status: "running"; readonly requestId?: string; readonly stage?: StageState; readonly cancelling?: boolean }
   | {
       readonly status: "done";
       readonly fileName: string;
@@ -102,3 +98,28 @@ export interface Highlight {
 }
 
 export type Notice = { readonly tone: "info" | "warning" | "error"; readonly text: string };
+
+/** Where an open tab's workbook comes from. The bytes are read only when the tab loads. */
+export type WorkbookSource =
+  | { readonly kind: "file"; readonly file: Blob }
+  | { readonly kind: "sample"; readonly name: string };
+
+/** One tab of the top bar: a new-tab page, or a workbook in its own worker. */
+export type TabEntry =
+  | { readonly id: string; readonly kind: "blank" }
+  | { readonly id: string; readonly kind: "workbook"; readonly fileName: string; readonly source: WorkbookSource; readonly openTab?: InspectorTab };
+
+/** What a workbook tab reports to the tab bar. */
+export interface TabSummary {
+  readonly phase: "loading" | "ready" | "busy" | "error";
+  /** Filled cells, once loaded. */
+  readonly cells?: number;
+  /** Broken rules not fixed yet, after an audit. */
+  readonly open?: number;
+  /** Every broken rule has a verified fix. */
+  readonly fixed?: boolean;
+  /** Edits or verified fixes not downloaded yet: closing asks first. */
+  readonly unsaved: boolean;
+  /** A short line for the tab's tooltip. */
+  readonly detail: string;
+}

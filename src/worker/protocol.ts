@@ -16,18 +16,144 @@ import type {
   CellTrustEntry,
   EarsParseError,
   EarsRuleAst,
+  FuzzAssignment,
   FuzzFailureReport,
   FuzzInput,
   FuzzJobConfig,
   FuzzJobSummary,
   InstantScanReport,
+  MonotonicPair,
+  NamedRange,
   PatchProposal,
+  TrustLabel,
   VerificationReceipt,
-  WorkbookModel,
+  WorkbookWarning,
   WorkerErrorCode,
 } from "../core/contracts";
 import type { FuzzPreErrorCode } from "../core/fuzz-engine";
 import type { PatchVerifyErrorCode } from "../core/patch-verifier";
+
+// ---------------------------------------------------------------------------
+// Compact workbook snapshot (worker -> main thread)
+// ---------------------------------------------------------------------------
+
+/**
+ * Value kinds of `SheetSnapshot.kinds`: what the grid shows in a cell. A
+ * formula cell shows Excel's saved value, or DreadSheet's value when the file
+ * saved none (`FLAG_ENGINE_VALUE`).
+ */
+export const KIND_EMPTY = 0;
+export const KIND_NUMBER = 1;
+export const KIND_STRING = 2;
+export const KIND_BOOLEAN = 3;
+export const KIND_ERROR = 4;
+/** A formula cell with no value to show (no saved value, never evaluated). */
+export const KIND_NONE = 5;
+
+/** Bits of `SheetSnapshot.flags`. */
+export const FLAG_FORMULA = 1;
+export const FLAG_INPUT = 2;
+export const FLAG_READ_ERROR = 4;
+/** The value shown is DreadSheet's, because the file saved none. */
+export const FLAG_ENGINE_VALUE = 8;
+/** `(flags >> TRUST_SHIFT) & 7`: 0 none, then 1 + index into `TRUST_LABELS`. */
+export const TRUST_SHIFT = 4;
+
+/** Excel error codes by index, for `nums` of a `KIND_ERROR` cell. */
+export const ERROR_CODES = ["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#SPILL!", "#CALC!"] as const;
+
+/**
+ * One worksheet as parallel typed arrays, one slot per stored cell, sorted by
+ * row then column. About 20 bytes per cell plus the shared string table,
+ * instead of several objects per cell: a 500,000-cell workbook crosses to the
+ * main thread as a few transferable buffers, and the grid decodes only the
+ * cells on screen.
+ */
+export interface SheetSnapshot {
+  readonly name: string;
+  /** 0-based position in the workbook. */
+  readonly index: number;
+  readonly rowCount: number;
+  readonly columnCount: number;
+  readonly merges: readonly string[];
+  /** Column widths saved in the file, in Excel character units, by 0-based column; 0 when unset. */
+  readonly widths: Float32Array;
+  readonly count: number;
+  /** 1-based rows. */
+  readonly rows: Uint32Array;
+  /** 1-based columns. */
+  readonly cols: Uint16Array;
+  readonly kinds: Uint8Array;
+  /** Number, boolean as 0/1, or index into ERROR_CODES. */
+  readonly nums: Float64Array;
+  /** Index into `WorkbookSnapshot.strings` for KIND_STRING, else -1. */
+  readonly strs: Int32Array;
+  /** Index into `WorkbookSnapshot.strings` of the formula (no leading `=`), else -1. */
+  readonly formulas: Int32Array;
+  /** Index into `WorkbookSnapshot.strings` of the number format, else -1. */
+  readonly fmts: Int32Array;
+  readonly flags: Uint8Array;
+}
+
+export interface WorkbookSnapshot {
+  readonly fileName: string;
+  readonly sha256: string;
+  readonly byteLength: number;
+  readonly nonEmptyCellCount: number;
+  readonly formulaCount: number;
+  readonly inputCount: number;
+  readonly warnings: readonly WorkbookWarning[];
+  readonly namedRanges: readonly NamedRange[];
+  /** Deduplicated text: string values, formulas, number formats. */
+  readonly strings: readonly string[];
+  readonly sheets: readonly SheetSnapshot[];
+  readonly trustCounts: Readonly<Record<TrustLabel, number>>;
+  /**
+   * Ledger entries the flags cannot rebuild: every Divergent and Unsupported
+   * entry, and Verified entries that match within tolerance. A Verified or
+   * No oracle entry absent here has the standard reason and the shown value.
+   */
+  readonly trustDetails: readonly CellTrustEntry[];
+}
+
+/**
+ * Cells whose value changed after an edit, as parallel arrays: the edited
+ * cells and every formula HyperFormula recalculated.
+ */
+export interface CellChanges {
+  readonly count: number;
+  readonly sheets: Uint16Array;
+  readonly rows: Uint32Array;
+  readonly cols: Uint16Array;
+  readonly kinds: Uint8Array;
+  readonly nums: Float64Array;
+  /** Text of KIND_STRING values, `null` elsewhere. */
+  readonly texts: readonly (string | null)[];
+}
+
+/** What a cell holds after an edit: its formula (no leading `=`) or its value. */
+export interface EditedCell {
+  readonly key: CellKey;
+  readonly formula?: string;
+  readonly value: CellScalar;
+}
+
+/** One cell the analyst typed into: Excel's rules for what text means ("=" formula, number, TRUE). */
+export interface CellInput {
+  readonly key: CellKey;
+  /** As typed. "" clears the cell. */
+  readonly text: string;
+}
+
+/** How well the suggested rules cover the formulas that can fail. */
+export interface RuleCoverage {
+  /** Distinct formula shapes (same sheet, same relative formula) that divide or call an error-prone function. */
+  readonly riskyTemplates: number;
+  /** Of those, shapes a suggested rule tests. */
+  readonly coveredTemplates: number;
+  /** Up to five cells of shapes no suggested rule tests, for "add a rule". */
+  readonly uncoveredExamples: readonly CellKey[];
+}
 
 // ---------------------------------------------------------------------------
 // Shared payload shapes
@@ -67,9 +193,36 @@ export interface DetectedInput {
   readonly readBy: number;
 }
 
+/**
+ * The failing example as the analyst reads it: the shrunk counterexample with
+ * every input that does not matter put back to the analyst's own value, so
+ * only the values that cause the failure differ from the file.
+ */
+export interface FailureExample {
+  readonly assignment: FuzzAssignment;
+  /** Inputs whose test value differs from the value in the file, in workbook order. */
+  readonly changed: readonly CellKey[];
+  /** The subject and its precedents under `assignment`. */
+  readonly observed: Readonly<Record<CellKey, CellScalar>>;
+  /** Both points of a "never decreases" failure under `assignment`. */
+  readonly monotonicPair?: MonotonicPair;
+}
+
 /** Outcome of one rule in a fuzz run. */
 export type RuleOutcome =
-  | { readonly kind: "passed"; readonly ruleId: string; readonly runsCompleted: number }
+  | {
+      readonly kind: "passed";
+      readonly ruleId: string;
+      readonly runsCompleted: number;
+      /**
+       * Set when the rule ran fewer tests than planned, but enough to count
+       * (`runsCompleted` of `planned`): the time limit stopped it, or its
+       * tests were so slow that its plan was sized to the time budget.
+       */
+      readonly planned?: number;
+      /** Milliseconds one test took, when `planned` is set: why it ran fewer tests. */
+      readonly costMs?: number;
+    }
   | {
       readonly kind: "failed";
       readonly ruleId: string;
@@ -77,6 +230,7 @@ export type RuleOutcome =
       /** The time limit cut shrinking short; the counterexample may not be minimal. */
       readonly shrinkInterrupted: boolean;
       readonly failure: FuzzFailureReport;
+      readonly example?: FailureExample;
     }
   /** The time limit stopped the rule before a counterexample. Not a pass. */
   | { readonly kind: "interrupted"; readonly ruleId: string; readonly runsCompleted: number }
@@ -108,10 +262,12 @@ export interface ParityWarning {
   readonly message: string;
 }
 
-/** The run of identical formulas (same relative form) a cell belongs to, e.g. `Ledger!J2:J26`. */
+/** The copies of one formula (same relative form) in a column or row, e.g. `Ledger!J2:J26`. */
 export interface FamilySpan {
   readonly range: string;
   readonly cells: number;
+  /** Contiguous blocks the copies sit in (1 when there is no gap). */
+  readonly blocks?: number;
 }
 
 /** A family with members the exported file leaves unpatched. */
@@ -155,20 +311,76 @@ export interface ExportCoverage {
   readonly formulaCells: number;
   /** Cells whose loaded value changed because the fix changes an output that broke a rule as loaded. */
   readonly fixedCells: readonly CellKey[];
+  /** Cells the exported fixes write; every copy of a family fix counts. */
+  readonly cellsPatched: number;
+  /** Cells that show an error in the file as loaded and a value in the export (copies of the bug a family fix also fixes). */
+  readonly loadedErrorsFixed: number;
+  /** Cells the analyst edited, written into the export as well. */
+  readonly editsWritten: number;
 }
 
-/** One proposal per failing subject cell, from `synthesizePatch`. */
+/**
+ * One proposal per fix, from `synthesizePatch`: failing cells whose fix is
+ * the same guard in the same formula family share one candidate.
+ */
 export interface PatchCandidate {
+  /** The first failing cell this candidate fixes. */
   readonly subjectKey: CellKey;
+  /** Every failing cell this candidate fixes, `subjectKey` first. */
+  readonly subjects: readonly CellKey[];
   readonly ruleIds: readonly string[];
-  /** Present when the synthesizer found a template. */
+  /**
+   * Present when the synthesizer found a template. For a family it writes
+   * every copy of the formula (`siblings`).
+   */
   readonly patch?: PatchProposal;
-  /** Present when it did not. */
+  /** The same guard on the target cell alone; offered when the family patch does not verify. */
+  readonly singlePatch?: PatchProposal;
+  /** Present when no template fits. */
   readonly reason?: string;
-  /** The subject's run of identical formulas; a patch on one member leaves the others unguarded. */
+  /** The family of the patched cell. */
   readonly family?: FamilySpan;
-  /** The job to verify with: same seed, runs, and inputs, and every fuzzed rule on this cell. */
+  /**
+   * Set when the guard goes into a cell the failing cell reads: the cell
+   * where the error first appears (its own formula raises it).
+   */
+  readonly upstream?: CellKey;
+  /**
+   * Set on a proposal made after a verified fix left one of its failing cells broken: the id of that
+   * fix. Its subjects were tested again with every verified fix in place, and this guard is for the
+   * failure that remained (a DSCR's own zero debt service once the payment's #NUM! is guarded).
+   */
+  readonly followUpOf?: string;
+  /**
+   * Set on a guard DreadSheet added while verifying another fix (this id): that fix still broke on an
+   * error that starts in a cell its formula reads (a lookup's #N/A under an LN guard). This guard goes
+   * into that cell, is verified first, and the other fix is then verified again with it in place.
+   */
+  readonly prerequisiteOf?: string;
+  /** The job to verify with: same seed, runs, and inputs, and every fuzzed rule on the first subject. */
   readonly verifyConfig: FuzzJobConfig;
+}
+
+/** A guard verified before the requested fix, in the same request (`PATCH_VERIFIED.prerequisites`). */
+export interface VerifiedPrerequisite {
+  readonly candidate: PatchCandidate;
+  readonly receipt: VerificationReceipt;
+  readonly preservationRuns: number;
+  readonly fixedValues?: Readonly<Record<CellKey, CellScalar>>;
+  readonly uncoveredSubjects?: readonly CellKey[];
+  readonly waitingSubjects?: readonly CellKey[];
+  readonly elapsedMs: number;
+}
+
+/** A verified fix whose waiting cells were tested after the fix they waited on failed (`PATCH_VERIFIED.rechecked`). */
+export interface RecheckedFix {
+  readonly patchId: string;
+  /** The fix's receipt, with the rules that hold now added to `ruleIdsChecked`. */
+  readonly receipt: VerificationReceipt;
+  /** Failing cells of the fix that still break or have a follow-up fix (as `PATCH_VERIFIED.uncoveredSubjects`). */
+  readonly uncoveredSubjects: readonly CellKey[];
+  /** Failing cells still waiting on another fix not verified yet. */
+  readonly waitingSubjects: readonly CellKey[];
 }
 
 // ---------------------------------------------------------------------------
@@ -198,8 +410,8 @@ export type WorkerRequestMessage =
   | {
       readonly type: "VERIFY_PATCH";
       readonly requestId: string;
-      readonly patch: PatchProposal;
-      readonly config: FuzzJobConfig;
+      /** A proposal of the last audit (`PatchCandidate.patch` or `singlePatch`), found by id in the worker. */
+      readonly patchId: string;
     }
   | {
       readonly type: "EXPORT_XLSX";
@@ -207,9 +419,24 @@ export type WorkerRequestMessage =
       readonly patchIds: readonly string[];
     }
   | {
+      /** Writes the analyst's edits, and no fix, into a copy of the file. */
+      readonly type: "EXPORT_EDITED";
+      readonly requestId: string;
+    }
+  | {
+      readonly type: "SET_CELLS";
+      readonly requestId: string;
+      readonly inputs: readonly CellInput[];
+    }
+  | {
+      /** Rebuilds the Trust Ledger, scan, inputs, and suggested rules after edits. */
+      readonly type: "REBASE";
+      readonly requestId: string;
+    }
+  | {
       readonly type: "CANCEL_RUN";
       readonly requestId: string;
-      /** The RUN_FUZZ request to stop. */
+      /** The RUN_FUZZ, VERIFY_PATCH, or EXPORT_XLSX request to stop at its next checkpoint. */
       readonly targetRequestId: string;
     };
 
@@ -219,15 +446,49 @@ export type WorkerRequestMessage =
 
 export type WorkerResponseMessage =
   | {
+      /** A stage of a long request began: load, verification, or export. */
+      readonly type: "PROGRESS";
+      readonly requestId: string;
+      readonly stage: string;
+      readonly done: number;
+      readonly total: number;
+    }
+  | {
       readonly type: "WORKBOOK_LOADED";
       readonly requestId: string;
-      readonly model: WorkbookModel;
-      readonly ledger: readonly CellTrustEntry[];
+      readonly snapshot: WorkbookSnapshot;
       readonly scan: InstantScanReport;
-      readonly inputs: readonly DetectedInput[];
       /** Rules the worker inferred from the workbook, already compiled. */
       readonly rules: readonly CompiledRule[];
+      readonly coverage: RuleCoverage;
       readonly elapsedMs: number;
+    }
+  | {
+      /** After REBASE: the workbook with the analyst's edits, as WORKBOOK_LOADED describes it. */
+      readonly type: "WORKBOOK_REBASED";
+      readonly requestId: string;
+      readonly snapshot: WorkbookSnapshot;
+      readonly scan: InstantScanReport;
+      readonly rules: readonly CompiledRule[];
+      readonly coverage: RuleCoverage;
+      readonly elapsedMs: number;
+    }
+  | {
+      readonly type: "CELLS_SET";
+      readonly requestId: string;
+      /** What each typed-into cell holds now. */
+      readonly edited: readonly EditedCell[];
+      /** Every cell whose shown value changed, the edited ones included. */
+      readonly changes: CellChanges;
+      /** Cells the analyst changed since the file was loaded (0 after undoing every edit). */
+      readonly editCount: number;
+    }
+  | {
+      readonly type: "EDITED_EXPORTED";
+      readonly requestId: string;
+      readonly fileName: string;
+      readonly bytes: ArrayBuffer;
+      readonly editCount: number;
     }
   | {
       readonly type: "RULES_COMPILED";
@@ -264,11 +525,45 @@ export type WorkerResponseMessage =
   | {
       readonly type: "PATCH_VERIFIED";
       readonly requestId: string;
+      readonly patchId: string;
       readonly receipt: VerificationReceipt;
       /** Seeded assignments of the Preservation_Property, besides the workbook as loaded. */
       readonly preservationRuns: number;
       /** The patched cell's value under the audit's failing example (e.g. 0 where it showed #DIV/0!), when the fix holds. */
       readonly fixedValue?: CellScalar;
+      /** Every failing cell the fix covers, under its own failing example, when the fix holds. */
+      readonly fixedValues?: Readonly<Record<CellKey, CellScalar>>;
+      /** Fixes verified earlier that write one of the same cells; this verification replaces them. */
+      readonly replacedPatchIds?: readonly string[];
+      /**
+       * Failing cells of the candidate whose rules still break with this fix in place (their error has
+       * another cause too); the receipt leaves their rules out, so they stay unfixed. Only on a passing fix.
+       */
+      readonly uncoveredSubjects?: readonly CellKey[];
+      /** New proposals for cells still broken with every verified fix in place (see `PatchCandidate.followUpOf`). */
+      readonly followUps?: readonly PatchCandidate[];
+      /**
+       * Failing cells of the candidate not tested yet: they also read cells that fixes not verified yet
+       * rewrite, so they are tested once those verify. Only on a passing fix.
+       */
+      readonly waitingSubjects?: readonly CellKey[];
+      /**
+       * Set when verification found another cause in the same formula and verified a fix with a guard
+       * for each cause instead: the id of the proposal asked for. `refined` replaces that candidate, and
+       * `patchId` and `receipt` belong to its patch.
+       */
+      readonly refinedFrom?: string;
+      readonly refined?: PatchCandidate;
+      /**
+       * Only on a failed fix: fixes verified earlier that left cells waiting on this one. Those cells
+       * were tested now with the verified fixes in place; each entry is that fix's updated state.
+       */
+      readonly rechecked?: readonly RecheckedFix[];
+      /**
+       * Guards DreadSheet added and verified first because this fix also broke on an error that starts
+       * in a cell its formula reads; `receipt` is this fix verified again with them in place.
+       */
+      readonly prerequisites?: readonly VerifiedPrerequisite[];
       readonly elapsedMs: number;
     }
   | {

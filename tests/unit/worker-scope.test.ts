@@ -58,7 +58,7 @@ describe("scoped workbooks", () => {
     for (const { name, loaded } of await cases()) {
       const graph = new WorkbookGraph(loaded.model, loaded.hf);
       const inputs = detectInputs(loaded.model, graph);
-      const rules = inferRules(loaded.model, loaded.ledger, graph, inputs, new Set());
+      const { rules } = inferRules(loaded.model, loaded.ledger, graph, inputs, new Set());
       for (const rule of rules) {
         if (!rule.ok || rule.subjectKey === undefined) continue;
         const keys = ruleOperands(rule.ast).flatMap((operand) => graph.operandKey(operand) ?? []);
