@@ -4,11 +4,27 @@
  * Workbook_Adapter can reject an oversized workbook without expanding a
  * single sheet.
  *
- * The counts follow ExcelJS 4.4, so a workbook the census accepts is counted
- * the same way again after parsing:
- * - A worksheet is a `<sheet>` of `xl/workbook.xml` whose relationship target
- *   is an `xl/worksheets/sheetN.xml` part of the package. Chart sheets and
- *   sheets without a part are skipped, as ExcelJS skips them.
+ * Parts are found the way the Open Packaging Conventions define them, not by
+ * fixed paths: zip entry names match without regard to case or a leading
+ * "/", the workbook part is the target of the package's officeDocument
+ * relationship in `_rels/.rels` (`xl/workbook.xml` when there is none), and
+ * every relationship target resolves against the folder of its source part.
+ * ExcelJS 4.4 finds parts only under its own spellings (`xl/workbook.xml`,
+ * `xl/worksheets/sheetN.xml`, `xl/sharedStrings.xml`, ...) and skips the
+ * rest, so it drops such a worksheet without an error. It throws when a sheet
+ * it did load links to comments, a table, or a drawing that it skipped or
+ * that the sheet names by a target it does not look up, such as the absolute
+ * targets openpyxl writes. `excelJsBytes` therefore hands it a copy of any
+ * such package with ExcelJS's part names and every relationship target
+ * rewritten to match. Packages written by Excel or ExcelJS are passed on as
+ * they are.
+ *
+ * The counts follow what ExcelJS then loads, so a workbook the census accepts
+ * is counted the same way again after parsing:
+ * - A worksheet is a `<sheet>` of the workbook part whose relationship is a
+ *   worksheet relationship (or ExcelJS's `xl/worksheets/sheetN.xml` name) to
+ *   a part of the package. Chart sheets and sheets without a part are
+ *   skipped, as ExcelJS skips them.
  * - A non-empty cell is a `<c>` in `<sheetData>` that holds a formula (`<f>`),
  *   an inline string (`<is>`), or a non-empty value (`<v>`). Cells inside a
  *   merged range other than its top-left cell do not count: ExcelJS reads them
@@ -25,18 +41,94 @@ export interface PackageIndex {
   readonly zip: JSZip;
   /** Worksheet part names in workbook order, as jszip stores them. */
   readonly worksheetParts: readonly string[];
-  /** `xl/workbook.xml` is present. Without it the zip is not an `.xlsx` workbook. */
+  /** A workbook part was found (see the module comment). Without one the zip is not an `.xlsx` workbook. */
   readonly hasWorkbookPart: boolean;
-  /** `xl/vbaProject.bin` is present. */
+  /** A VBA project (`vbaProject.bin`) is present. */
   readonly vba: boolean;
-  /** A part under `xl/pivotTables/` is present. */
+  /** A part under a `pivotTables/` folder is present. */
   readonly pivot: boolean;
   /** What the package holds, from its main part: an `.xlsx`, `.xlsb`, Word, or PowerPoint file. */
   readonly kind: PackageKind;
+  /** How `excelJsBytes` renames parts for ExcelJS; `undefined` when ExcelJS reads the package as it is. */
+  readonly excelJsPlan: ExcelJsPlan | undefined;
+}
+
+/** Part renames that give a package the part names ExcelJS 4.4 reads. */
+export interface ExcelJsPlan {
+  /** Part name (as stored, without a leading "/") -> the name ExcelJS reads the part under. */
+  readonly renames: ReadonlyMap<string, string>;
 }
 
 /** ExcelJS loads a part as a worksheet when its name matches this (xlsx.js, unanchored). */
 const WORKSHEET_PART = /xl\/worksheets\/sheet(\d+)[.]xml/;
+/** A worksheet part name ExcelJS reads as it is. */
+const EXCELJS_WORKSHEET = /^xl\/worksheets\/sheet(\d+)\.xml$/;
+/** A theme part name ExcelJS reads as it is. */
+const EXCELJS_THEME = /^xl\/theme\/[a-zA-Z0-9]+\.xml$/;
+
+/** Parts that carry a number in ExcelJS's name for them: `name(n)`, and `number` reads `n` back. */
+interface NumberedKind {
+  readonly name: (n: string) => string;
+  readonly number: RegExp;
+}
+
+const WORKSHEET_KIND: NumberedKind = { name: (n) => `xl/worksheets/sheet${n}.xml`, number: /^xl\/worksheets\/sheet(\d+)\.xml$/i };
+
+/** A kind of part that a worksheet's relationships reach and ExcelJS 4.4 looks up while it loads the sheet. */
+interface SheetLink extends NumberedKind {
+  /** The end of the relationship type, the same in the transitional and strict namespaces. */
+  readonly type: string;
+  /** ExcelJS files a part whose name matches `loads` (unanchored, case-sensitive) under `key` of the first group. */
+  readonly loads: RegExp;
+  readonly key: (name: string) => string;
+  /** ExcelJS looks a target up by the first group of `lookup`, or by the target text itself when there is no `lookup`. */
+  readonly lookup?: RegExp;
+}
+
+/**
+ * Parts a worksheet's relationships reach that ExcelJS 4.4 looks up while it
+ * loads the sheet (xlsx.js `load` files them, worksheet-xform.js `reconcile`
+ * looks them up): comments, the VML drawing that shows them, tables, and
+ * drawings. ExcelJS throws when the key it looks a target up by is not the
+ * key it filed the part under: a part under another name, or a target written
+ * another way, such as the absolute targets openpyxl writes. Such a package
+ * gets a plan, and these parts are renamed with the worksheets.
+ */
+const SHEET_LINKS: readonly SheetLink[] = [
+  {
+    type: "/comments",
+    name: (n) => `xl/comments${n}.xml`,
+    number: /^xl\/comments(\d+)\.xml$/i,
+    loads: /xl\/(comments\d+)[.]xml/,
+    key: (name) => `../${name}.xml`,
+  },
+  {
+    type: "/vmlDrawing",
+    name: (n) => `xl/drawings/vmlDrawing${n}.vml`,
+    number: /^xl\/drawings\/vmlDrawing(\d+)\.vml$/i,
+    loads: /xl\/drawings\/(vmlDrawing\d+)[.]vml/,
+    key: (name) => `../drawings/${name}.vml`,
+  },
+  {
+    type: "/table",
+    name: (n) => `xl/tables/table${n}.xml`,
+    number: /^xl\/tables\/table(\d+)\.xml$/i,
+    loads: /xl\/tables\/(table\d+)[.]xml/,
+    key: (name) => `../tables/${name}.xml`,
+  },
+  {
+    type: "/drawing",
+    name: (n) => `xl/drawings/drawing${n}.xml`,
+    number: /^xl\/drawings\/drawing(\d+)\.xml$/i,
+    loads: /xl\/drawings\/([a-zA-Z0-9]+)[.]xml/,
+    key: (name) => name,
+    lookup: /\/drawings\/([a-zA-Z0-9]+)[.][a-zA-Z]{3,4}$/,
+  },
+];
+
+/** ExcelJS 4.4 files a drawing's relationships under the drawing's file name, from a name that matches this. */
+const EXCELJS_DRAWING_RELS = /xl\/drawings\/_rels\/([a-zA-Z0-9]+)[.]xml[.]rels/;
+
 const SHEET_ELEMENT = /<sheet\b([^>]*)>/g;
 const RELATIONSHIP_ELEMENT = /<Relationship\b([^>]*)>/g;
 const MERGE_ELEMENT = /<mergeCell\b[^>]*?\bref="([^"]+)"/g;
@@ -44,10 +136,11 @@ const NON_EMPTY_VALUE = /<v(?:\s[^>]*)?>[^<]/;
 const CELL_ADDRESS = /(?:^|\s)r="\$?([A-Za-z]{1,3})\$?(\d+)"/;
 const RANGE_TEXT = /^\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/;
 
+/** An attribute's value, in double or single quotes (XML allows both). */
 function attribute(attributes: string, name: string): string | undefined {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const match = new RegExp(`(?:^|\\s)${escaped}\\s*=\\s*"([^"]*)"`).exec(attributes);
-  return match?.[1];
+  const match = new RegExp(`(?:^|\\s)${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(attributes);
+  return match === null ? undefined : (match[1] ?? match[2]);
 }
 
 function columnNumber(letters: string): number {
@@ -60,68 +153,385 @@ function stripSlash(name: string): string {
   return name.startsWith("/") ? name.slice(1) : name;
 }
 
-async function readText(zip: JSZip, byName: ReadonlyMap<string, string>, name: string): Promise<string | undefined> {
-  const stored = byName.get(name);
-  const file = stored === undefined ? null : zip.file(stored);
-  return file === null ? undefined : file.async("string");
+/**
+ * The parts of a zip by name. OPC part names match without regard to case,
+ * and ExcelJS strips a leading "/", so a name matches exactly first and then
+ * case-insensitively. Names are returned as stored, without a leading "/".
+ */
+class PartIndex {
+  private readonly exact = new Map<string, string>();
+  private readonly folded = new Map<string, string>();
+
+  constructor(readonly zip: JSZip) {
+    for (const stored of Object.keys(zip.files)) {
+      if (zip.files[stored].dir) continue;
+      const name = stripSlash(stored);
+      if (!this.exact.has(name)) this.exact.set(name, stored);
+      if (!this.folded.has(name.toLowerCase())) this.folded.set(name.toLowerCase(), name);
+    }
+  }
+
+  /** Every part name, without a leading "/". */
+  names(): string[] {
+    return [...this.exact.keys()];
+  }
+
+  /** The stored name (without a leading "/") of the part called `name`, in any case. */
+  find(name: string): string | undefined {
+    return this.exact.has(name) ? name : this.folded.get(name.toLowerCase());
+  }
+
+  /** The jszip entry of a name from `names` or `find`. */
+  entry(name: string): JSZip.JSZipObject | null {
+    const stored = this.exact.get(name);
+    return stored === undefined ? null : this.zip.file(stored);
+  }
+
+  async text(name: string): Promise<string | undefined> {
+    const found = this.find(name);
+    const file = found === undefined ? null : this.entry(found);
+    return file === null ? undefined : file.async("string");
+  }
+}
+
+interface Relationship {
+  readonly id: string;
+  readonly type: string;
+  readonly target: string;
+  readonly external: boolean;
+}
+
+function relationships(xml: string): Relationship[] {
+  const found: Relationship[] = [];
+  for (const [, attributes] of xml.matchAll(RELATIONSHIP_ELEMENT)) {
+    const id = attribute(attributes, "Id");
+    const target = attribute(attributes, "Target");
+    if (id === undefined || target === undefined) continue;
+    const external = (attribute(attributes, "TargetMode") ?? "").toLowerCase() === "external";
+    found.push({ id, type: attribute(attributes, "Type") ?? "", target, external });
+  }
+  return found;
+}
+
+/** Relationship types end the same way in the transitional and strict namespaces. */
+function isType(relationship: Relationship, suffix: string): boolean {
+  return !relationship.external && relationship.type.endsWith(suffix);
+}
+
+/**
+ * The part a relationship target names: a path relative to the folder of its
+ * source part, or to the package root when it starts with "/". `source` is
+ * "" for the package's own relationships (`_rels/.rels`).
+ */
+function resolveTarget(source: string, target: string): string {
+  const trimmed = target.trim();
+  const segments = trimmed.startsWith("/") ? [] : source.split("/").slice(0, -1);
+  for (const segment of trimmed.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") segments.pop();
+    else segments.push(segment);
+  }
+  return segments.join("/");
+}
+
+/** `xl/workbook.xml` -> `xl/_rels/workbook.xml.rels`; "" (the package) -> `_rels/.rels`. */
+function relsPartOf(part: string): string {
+  const slash = part.lastIndexOf("/");
+  return `${part.slice(0, slash + 1)}_rels/${part.slice(slash + 1)}.rels`;
+}
+
+/** The part whose relationships `rels` holds (the inverse of `relsPartOf`), or `undefined`. */
+function sourceOfRels(rels: string): string | undefined {
+  const match = /^(.*?)_rels\/([^/]*)\.rels$/i.exec(rels);
+  return match === null ? undefined : `${match[1]}${match[2]}`;
+}
+
+/** `to` as a target in the relationships of `from`: relative to `from`'s folder, as Excel writes it. */
+function relativeTarget(from: string, to: string): string {
+  const base = from.split("/").slice(0, -1);
+  const path = to.split("/");
+  let shared = 0;
+  while (shared < base.length && shared < path.length - 1 && base[shared] === path[shared]) shared++;
+  return [...base.slice(shared).map(() => ".."), ...path.slice(shared)].join("/");
+}
+
+/** Where ExcelJS 4.4 looks for a worksheet relationship's part (workbook-xform.js, `reconcile`). */
+function excelJsWorksheetPath(target: string): string {
+  return `xl/${target.replace(/^(\s|\/xl\/)+/, "")}`;
+}
+
+/** Local name of the document element (`workbook` for `<x:workbook ...>`); linear, no backtracking. */
+function rootElement(xml: string): string | undefined {
+  let at = 0;
+  for (;;) {
+    const open = xml.indexOf("<", at);
+    if (open < 0) return undefined;
+    const close = xml.startsWith("<?", open) ? "?>" : xml.startsWith("<!--", open) ? "-->" : xml.startsWith("<!", open) ? ">" : undefined;
+    if (close === undefined) {
+      const name = /^[A-Za-z_][\w.:-]*/.exec(xml.slice(open + 1, open + 256))?.[0];
+      return name?.slice(name.lastIndexOf(":") + 1);
+    }
+    const end = xml.indexOf(close, open + 2);
+    if (end < 0) return undefined;
+    at = end + close.length;
+  }
+}
+
+/**
+ * The workbook part: the officeDocument target of `_rels/.rels` when that
+ * part is a SpreadsheetML workbook, else `xl/workbook.xml` in any case.
+ */
+async function findWorkbook(parts: PartIndex, rootRels: readonly Relationship[]): Promise<{ part: string; xml: string } | undefined> {
+  for (const relationship of rootRels) {
+    if (!isType(relationship, "/officeDocument")) continue;
+    const part = parts.find(resolveTarget("", relationship.target));
+    const xml = part === undefined ? undefined : await parts.text(part);
+    if (part !== undefined && xml !== undefined && rootElement(xml) === "workbook") return { part, xml };
+  }
+  const part = parts.find("xl/workbook.xml");
+  const xml = part === undefined ? undefined : await parts.text(part);
+  return part === undefined || xml === undefined ? undefined : { part, xml };
+}
+
+interface SheetPart {
+  /** Part name as stored, without a leading "/". */
+  readonly part: string;
+  readonly relationship: Relationship;
+}
+
+/**
+ * ExcelJS names of one kind for `found` parts: a part keeps the number its
+ * name already has, and every other part gets the lowest number that no part
+ * of the package uses.
+ */
+function numberedNames(parts: PartIndex, found: Iterable<string>, kind: NumberedKind): Map<string, string> {
+  const names = new Map<string, string>();
+  const used = new Set<string>();
+  const unnumbered = new Set<string>();
+  for (const part of found) {
+    if (names.has(part) || unnumbered.has(part)) continue;
+    const number = kind.number.exec(part)?.[1];
+    if (number === undefined || used.has(number)) {
+      unnumbered.add(part);
+      continue;
+    }
+    used.add(number);
+    names.set(part, kind.name(number));
+  }
+  let next = 1;
+  for (const part of unnumbered) {
+    while (used.has(String(next)) || parts.find(kind.name(String(next))) !== undefined) next++;
+    used.add(String(next));
+    names.set(part, kind.name(String(next)));
+  }
+  return names;
+}
+
+/** A relationship of a worksheet, with the worksheet part it belongs to. */
+interface SheetRelationship {
+  readonly source: string;
+  readonly relationship: Relationship;
+}
+
+/**
+ * Whether ExcelJS 4.4 finds every part of `SHEET_LINKS` the worksheets link
+ * to, and each drawing's relationships, in the package as it is: the key it
+ * looks a target up by must be the key it files the part under. It reads a
+ * sheet's VML drawing only for the sheet's notes. A link to a part the
+ * package does not hold is left to ExcelJS, since no rename can supply it.
+ */
+function excelJsFindsLinks(parts: PartIndex, links: readonly SheetRelationship[]): boolean {
+  const withNotes = new Set(links.filter(({ relationship }) => isType(relationship, "/comments")).map(({ source }) => source));
+  for (const { source, relationship } of links) {
+    const kind = SHEET_LINKS.find((candidate) => isType(relationship, candidate.type));
+    if (kind === undefined || (kind.type === "/vmlDrawing" && !withNotes.has(source))) continue;
+    const part = parts.find(resolveTarget(source, relationship.target));
+    if (part === undefined) continue;
+    const filed = kind.loads.exec(part)?.[1];
+    const key = filed === undefined ? undefined : kind.key(filed);
+    const wanted = kind.lookup === undefined ? relationship.target : kind.lookup.exec(relationship.target)?.[1];
+    if (key === undefined || key !== wanted) return false;
+    const rels = kind.type === "/drawing" ? parts.find(relsPartOf(part)) : undefined;
+    if (rels !== undefined && EXCELJS_DRAWING_RELS.exec(rels)?.[1] !== key) return false;
+  }
+  return true;
+}
+
+/**
+ * The renames that let ExcelJS read every part DreadSheet needs (the
+ * workbook, its worksheets with their relationships, shared strings, styles,
+ * theme, document properties, and the parts of `SHEET_LINKS` the worksheets
+ * link to), or `undefined` when it reads the package as it is: those parts
+ * already carry ExcelJS's names, ExcelJS's own resolution of every worksheet
+ * target reaches the worksheet's part, and it finds every linked part
+ * (`excelJsFindsLinks`). A plan may rename nothing, as for a package that
+ * names its parts by absolute targets; `excelJsBytes` still rewrites every
+ * relationship target the way ExcelJS looks it up.
+ */
+async function excelJsPlan(
+  parts: PartIndex,
+  rootRels: readonly Relationship[],
+  workbook: string,
+  workbookRels: readonly Relationship[],
+  sheets: readonly SheetPart[],
+): Promise<ExcelJsPlan | undefined> {
+  const renames = new Map<string, string>();
+  const rename = (from: string | undefined, to: string) => {
+    if (from !== undefined && from !== to && !renames.has(from)) renames.set(from, to);
+  };
+  rename(parts.find("_rels/.rels"), "_rels/.rels");
+  rename(workbook, "xl/workbook.xml");
+  rename(parts.find(relsPartOf(workbook)), "xl/_rels/workbook.xml.rels");
+  // A worksheet keeps its sheetN number when it has one; any other name gets the next free number.
+  for (const [part, name] of numberedNames(parts, sheets.map(({ part }) => part), WORKSHEET_KIND)) {
+    rename(part, name);
+    rename(parts.find(relsPartOf(part)), relsPartOf(name));
+  }
+
+  const target = (source: string, relationship: Relationship) => parts.find(resolveTarget(source, relationship.target));
+  for (const relationship of workbookRels) {
+    if (isType(relationship, "/sharedStrings")) rename(target(workbook, relationship), "xl/sharedStrings.xml");
+    if (isType(relationship, "/styles")) rename(target(workbook, relationship), "xl/styles.xml");
+    const theme = isType(relationship, "/theme") ? target(workbook, relationship) : undefined;
+    if (theme !== undefined && !EXCELJS_THEME.test(theme)) rename(theme, "xl/theme/theme1.xml");
+  }
+  for (const relationship of rootRels) {
+    if (isType(relationship, "/core-properties")) rename(target("", relationship), "docProps/core.xml");
+    if (isType(relationship, "/extended-properties")) rename(target("", relationship), "docProps/app.xml");
+  }
+
+  // Every worksheet's relationships, a few hundred bytes each, are read on every load.
+  const links: SheetRelationship[] = [];
+  for (const { part } of sheets) {
+    const rels = parts.find(relsPartOf(part));
+    const xml = rels === undefined ? undefined : await parts.text(rels);
+    for (const relationship of relationships(xml ?? "")) links.push({ source: part, relationship });
+  }
+  const readable = sheets.every(({ part, relationship }) => excelJsWorksheetPath(relationship.target) === part && EXCELJS_WORKSHEET.test(part));
+  if (renames.size === 0 && readable && excelJsFindsLinks(parts, links)) return undefined;
+
+  for (const kind of SHEET_LINKS) {
+    const linked: string[] = [];
+    for (const { source, relationship } of links) {
+      const part = isType(relationship, kind.type) ? target(source, relationship) : undefined;
+      if (part !== undefined) linked.push(part);
+    }
+    for (const [part, name] of numberedNames(parts, linked, kind)) {
+      rename(part, name);
+      // A drawing's relationships (its images and charts) move with it.
+      if (kind.type === "/drawing") rename(parts.find(relsPartOf(part)), relsPartOf(name));
+    }
+  }
+  return { renames };
 }
 
 /**
  * Opens the package and lists its worksheet parts the way ExcelJS reconciles
- * them. `undefined` when jszip cannot read the bytes or a part is unreadable.
+ * them (after `excelJsBytes`). `undefined` when jszip cannot read the bytes
+ * or a part is unreadable.
  */
 export async function openPackage(bytes: Uint8Array): Promise<PackageIndex | undefined> {
   try {
     const zip = await JSZip.loadAsync(bytes);
-    // Part name without a leading "/" -> the name jszip stores it under (ExcelJS strips the "/").
-    const byName = new Map<string, string>();
-    for (const name of Object.keys(zip.files)) if (!zip.files[name].dir) byName.set(stripSlash(name), name);
-    const lower = [...byName.keys()].map((name) => name.toLowerCase());
+    const parts = new PartIndex(zip);
+    const lower = parts.names().map((name) => name.toLowerCase());
+    const vba = lower.some((name) => /(?:^|\/)vbaproject\.bin$/.test(name));
+    const pivot = lower.some((name) => /(?:^|\/)pivottables\//.test(name));
 
-    const workbookText = await readText(zip, byName, "xl/workbook.xml");
-    const workbookXml = workbookText ?? "";
-    const relsXml = (await readText(zip, byName, "xl/_rels/workbook.xml.rels")) ?? "";
-    const targets = new Map<string, string>();
-    for (const [, attributes] of relsXml.matchAll(RELATIONSHIP_ELEMENT)) {
-      const id = attribute(attributes, "Id");
-      const target = attribute(attributes, "Target");
-      if (id !== undefined && target !== undefined && !targets.has(id)) targets.set(id, target);
+    const rootRels = relationships((await parts.text("_rels/.rels")) ?? "");
+    const workbook = await findWorkbook(parts, rootRels);
+    if (workbook === undefined) {
+      const kind: PackageKind = lower.includes("xl/workbook.bin")
+        ? "xlsb"
+        : lower.includes("word/document.xml")
+          ? "docx"
+          : lower.includes("ppt/presentation.xml")
+            ? "pptx"
+            : "other";
+      return { zip, worksheetParts: [], hasWorkbookPart: false, vba, pivot, kind, excelJsPlan: undefined };
     }
 
+    const workbookRels = relationships((await parts.text(relsPartOf(workbook.part))) ?? "");
+    const byId = new Map<string, Relationship>();
+    for (const relationship of workbookRels) if (!byId.has(relationship.id)) byId.set(relationship.id, relationship);
+
     // ExcelJS stores worksheets by numeric sheetId from 1 up, so a repeated id keeps one sheet.
-    const parts: string[] = [];
+    const sheets: SheetPart[] = [];
     const seenIds = new Set<number>();
-    for (const [, attributes] of workbookXml.matchAll(SHEET_ELEMENT)) {
-      const target = targets.get(attribute(attributes, "r:id") ?? "");
-      if (target === undefined) continue;
-      const part = `xl/${target.replace(/^(\s|\/xl\/)+/, "")}`;
-      if (!byName.has(part) || !WORKSHEET_PART.test(part)) continue;
+    for (const [, attributes] of workbook.xml.matchAll(SHEET_ELEMENT)) {
+      const relationship = byId.get(attribute(attributes, "r:id") ?? "");
+      if (relationship === undefined || relationship.external) continue;
+      const part = parts.find(resolveTarget(workbook.part, relationship.target));
+      if (part === undefined || !(isType(relationship, "/worksheet") || WORKSHEET_PART.test(part.toLowerCase()))) continue;
       const id = Number.parseInt(attribute(attributes, "sheetId") ?? "", 10);
       if (!(id >= 1) || seenIds.has(id)) continue;
       seenIds.add(id);
-      parts.push(byName.get(part) ?? part);
+      sheets.push({ part, relationship });
     }
-    const kind: PackageKind =
-      workbookText !== undefined
-        ? "xlsx"
-        : lower.includes("xl/workbook.bin")
-          ? "xlsb"
-          : lower.includes("word/document.xml")
-            ? "docx"
-            : lower.includes("ppt/presentation.xml")
-              ? "pptx"
-              : "other";
     return {
       zip,
-      worksheetParts: parts,
-      hasWorkbookPart: workbookText !== undefined,
-      vba: lower.includes("xl/vbaproject.bin"),
-      pivot: lower.some((name) => name.startsWith("xl/pivottables/")),
-      kind,
+      worksheetParts: sheets.map(({ part }) => parts.entry(part)?.name ?? part),
+      hasWorkbookPart: true,
+      vba,
+      pivot,
+      kind: "xlsx",
+      excelJsPlan: await excelJsPlan(parts, rootRels, workbook.part, workbookRels, sheets),
     };
   } catch {
     return undefined;
   }
+}
+
+function escapeAttribute(value: string): string {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
+}
+
+/** A `.rels` part moved from `from` to `to`, its targets pointing at the parts' names in `names`. */
+function rewriteTargets(xml: string, from: string, to: string, parts: PartIndex, names: ReadonlyMap<string, string>): string {
+  const oldSource = sourceOfRels(from);
+  const newSource = sourceOfRels(to);
+  if (oldSource === undefined || newSource === undefined) return xml;
+  return xml.replace(RELATIONSHIP_ELEMENT, (element: string, attributes: string) => {
+    const target = attribute(attributes, "Target");
+    if (target === undefined || (attribute(attributes, "TargetMode") ?? "").toLowerCase() === "external") return element;
+    const part = parts.find(resolveTarget(oldSource, target));
+    const name = part === undefined ? undefined : names.get(part);
+    if (name === undefined) return element;
+    const value = escapeAttribute(relativeTarget(newSource, name));
+    return element.replace(/(\sTarget\s*=\s*)(?:"[^"]*"|'[^']*')/, (_match: string, prefix: string) => `${prefix}"${value}"`);
+  });
+}
+
+/**
+ * The bytes ExcelJS should parse for the package `index` was opened from: a
+ * private copy of `bytes` when ExcelJS reads it as it is, else a copy with
+ * the part names of `index.excelJsPlan` and every relationship target
+ * rewritten to match. A renamed part wins over another part of that name.
+ * Never mutates `bytes`.
+ */
+export async function excelJsBytes(index: PackageIndex, bytes: Uint8Array): Promise<Uint8Array> {
+  const plan = index.excelJsPlan;
+  if (plan === undefined) return bytes.slice();
+  const parts = new PartIndex(index.zip);
+  const names = new Map(parts.names().map((name) => [name, plan.renames.get(name) ?? name]));
+  const order = [...names].sort(([a], [b]) => Number(plan.renames.has(b)) - Number(plan.renames.has(a)));
+  const out = new JSZip();
+  const taken = new Set<string>();
+  for (const [from, to] of order) {
+    const file = parts.entry(from);
+    if (file === null || taken.has(to.toLowerCase())) continue;
+    taken.add(to.toLowerCase());
+    if (/\.rels$/i.test(from)) out.file(to, rewriteTargets(await file.async("string"), from, to, parts, names));
+    else out.file(to, await file.async("uint8array"));
+  }
+  // ExcelJS inflates every part anyway, so the copy is stored uncompressed.
+  return out.generateAsync({ type: "uint8array", compression: "STORE" });
+}
+
+/** `excelJsBytes` for bytes whose package is not open yet (the exporter re-reads the original). */
+export async function excelJsBytesOf(bytes: Uint8Array): Promise<Uint8Array> {
+  const index = await openPackage(bytes.slice());
+  return index === undefined ? bytes.slice() : excelJsBytes(index, bytes);
 }
 
 interface Rect {

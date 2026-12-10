@@ -1,21 +1,36 @@
 /**
  * Workbook_Adapter: `.xlsx` bytes -> WorkbookModel + HF_Instance + Trust_Ledger.
  *
- * Pipeline (Requirements 2-6):
- * 0. triage with plain-English messages (`workbook-signature.ts`): `.xlsm`
- *    names, OLE2 bytes (encrypted or `.xls`), bytes that are not a zip, a zip
- *    jszip cannot open, and a zip without `xl/workbook.xml`
- * 1. upload limits (`MAX_FILE_BYTES`, `MAX_SHEETS`, `MAX_CELLS`), all before
- *    any sheet is expanded: the byte length first, then the Workbook_Census
- *    counts worksheets and non-empty cells from the package XML, all before
- *    ExcelJS parses anything. After ExcelJS, the same limits are checked again
- *    on what it parsed (sheets, then cells while reading, with an early exit).
- * 2. defensive parse: one failure boundary per cell
- * 3. package inspection (jszip): VBA project, pivot tables
- * 4. Preflight_Scanner over every formula
- * 5. HF_Instance with the Parity_Config; flagged cells load their cached value
- * 6. Trust_Ledger, after the batch has returned
+ * Pipeline:
+ * 1. name and byte triage with plain-English messages
+ *    (`workbook-signature.ts`): `.xlsm` names, empty files, files over
+ *    `MAX_FILE_BYTES`, OLE2 bytes (encrypted or `.xls`), and bytes that are
+ *    not a zip
+ * 2. `openPackage` (Workbook_Census, `workbook-census.ts`) indexes the zip
+ *    entries, finds the workbook part through `_rels/.rels` (any case, any
+ *    leading "/"), lists the worksheets through the workbook's relationships,
+ *    notes a VBA project or pivot tables, and works out whether ExcelJS can
+ *    read the package as it is (`excelJsPlan`). A zip jszip cannot open, or
+ *    one without a workbook part, is refused here.
+ * 3. upload limits from the census (`MAX_SHEETS`, then `MAX_CELLS`), before
+ *    ExcelJS expands any sheet
+ * 4. `excelJsBytes` gives ExcelJS a private copy of the bytes, or, for a
+ *    package with other part names, a stored zip with the parts renamed to
+ *    ExcelJS's names and the relationship targets rewritten
+ * 5. ExcelJS parses those bytes; a throw gives PARSE_FAILED
+ * 6. read boundary: the worksheets, cells, properties, and defined names are
+ *    read inside one try, and a throw gives PARSE_FAILED. A single bad cell is
+ *    a CELL_READ_FAILED warning instead. The sheet and cell limits are checked
+ *    again on what ExcelJS parsed, with an early exit while reading.
+ * 7. SHA-256 of the input bytes (`sha256Hex`: Web Crypto, or JavaScript on a
+ *    page without it), before any HF_Instance exists
+ * 8. HF_Instance with the Parity_Config (`buildEvaluatedInstance`); cells the
+ *    Preflight_Scanner flags load their cached value. A throw gives
+ *    ENGINE_FAILED.
+ * 9. scanner warnings and the Trust_Ledger, after the build has returned
  *
+ * A throw in step 7 or 9 gives INTERNAL, since the file was read and the
+ * failure is DreadSheet's; after step 8 the HF_Instance is destroyed first.
  * Input errors are returned as `LoadError`, never thrown.
  */
 import * as ExcelJS from "exceljs";
@@ -40,7 +55,7 @@ import { describeFinding } from "./preflight-scanner";
 import { normalizeScalar } from "./scalar";
 import { sha256Hex } from "./sha256";
 import { buildLedger } from "./trust-ledger";
-import { countNonEmptyCells, openPackage } from "./workbook-census";
+import { countNonEmptyCells, excelJsBytes, openPackage } from "./workbook-census";
 import { byteSignature, LOAD_MESSAGES, looksLikeText, ole2Message, zipMessage } from "./workbook-signature";
 
 export interface LoadResult {
@@ -284,11 +299,13 @@ export async function loadWorkbook(
   const counted = await countNonEmptyCells(pkg, MAX_CELLS);
   if (counted !== undefined && counted > MAX_CELLS) return tooManyCells(fileName, counted);
 
-  // Private copies: neither ExcelJS nor jszip ever sees the caller's buffer.
+  // Private copies: neither ExcelJS nor jszip ever sees the caller's buffer. ExcelJS reads the
+  // package under its own part names (`excelJsBytes`), so a case or path variant loses no sheet.
   options.onStage?.(LOAD_STAGES[1], 1);
   const workbook = new ExcelJS.Workbook();
   try {
-    await workbook.xlsx.load(copyBytes(bytes) as unknown as Parameters<ExcelJS.Xlsx["load"]>[0]);
+    const readable = await excelJsBytes(pkg, view);
+    await workbook.xlsx.load(readable as unknown as Parameters<ExcelJS.Xlsx["load"]>[0]);
   } catch {
     return parseFailed(LOAD_MESSAGES.unreadableWorkbook);
   }
@@ -296,10 +313,12 @@ export async function loadWorkbook(
   try {
     return await modelFromWorkbook(workbook, pkg, bytes, fileName, byteLength, options);
   } catch (error) {
-    // Input errors are returned, never thrown: a part ExcelJS accepted but left half-built ends here.
-    return error instanceof EngineBuildError
-      ? { code: "ENGINE_FAILED", message: error.message }
-      : parseFailed(LOAD_MESSAGES.unreadableWorkbook);
+    // Input errors are returned, never thrown. Only a failure while reading what ExcelJS parsed
+    // (a part it accepted but left half-built) is the file's fault. A failure in DreadSheet's own
+    // steps after that is reported as DreadSheet's, never as "not a valid .xlsx workbook".
+    if (error instanceof WorkbookReadError) return parseFailed(LOAD_MESSAGES.unreadableWorkbook);
+    if (error instanceof EngineBuildError) return { code: "ENGINE_FAILED", message: error.message };
+    return { code: "INTERNAL", message: `DreadSheet read ${fileName} but could not finish checking it: ${errorMessage(error)}` };
   }
 }
 
@@ -310,6 +329,9 @@ function parseFailed(message: string): LoadError {
 /** HyperFormula rejected the parsed model (a sheet or defined name); reported as ENGINE_FAILED. */
 class EngineBuildError extends Error {}
 
+/** Reading the workbook ExcelJS parsed failed: the file's content is at fault (PARSE_FAILED). */
+class WorkbookReadError extends Error {}
+
 async function modelFromWorkbook(
   workbook: ExcelJS.Workbook,
   pkg: NonNullable<Awaited<ReturnType<typeof openPackage>>>,
@@ -318,46 +340,57 @@ async function modelFromWorkbook(
   byteLength: number,
   options: LoadOptions,
 ): Promise<LoadResult | LoadError> {
-  const worksheets = workbook.worksheets;
-  if (worksheets.length > MAX_SHEETS) return tooManySheets(fileName, worksheets.length);
-
   const warnings: WorkbookWarning[] = [];
   const sheets: WorkbookSheet[] = [];
   let nonEmptyCellCount = 0;
   let formulaCount = 0;
   let overLimit = false;
+  let date1904 = false;
+  let namedRanges: NamedRange[];
 
-  for (const [index, worksheet] of worksheets.entries()) {
-    const cells: WorkbookCell[] = [];
-    worksheet.eachRow({ includeEmpty: false }, (row) => {
-      if (overLimit) return;
-      row.eachCell({ includeEmpty: false }, (source) => {
-        const read = readCell(source, worksheet.name);
-        if (read.nonEmpty) nonEmptyCellCount++;
-        if (read.warning !== undefined) warnings.push(read.warning);
-        if (read.cell === null) return;
-        if (read.cell.formula !== undefined) formulaCount++;
-        cells.push(read.cell);
+  // Reading what ExcelJS parsed: a throw here means the file's content is at fault.
+  try {
+    const worksheets = workbook.worksheets;
+    if (worksheets.length > MAX_SHEETS) return tooManySheets(fileName, worksheets.length);
+
+    for (const [index, worksheet] of worksheets.entries()) {
+      const cells: WorkbookCell[] = [];
+      worksheet.eachRow({ includeEmpty: false }, (row) => {
+        if (overLimit) return;
+        row.eachCell({ includeEmpty: false }, (source) => {
+          const read = readCell(source, worksheet.name);
+          if (read.nonEmpty) nonEmptyCellCount++;
+          if (read.warning !== undefined) warnings.push(read.warning);
+          if (read.cell === null) return;
+          if (read.cell.formula !== undefined) formulaCount++;
+          cells.push(read.cell);
+        });
+        if (nonEmptyCellCount > MAX_CELLS) overLimit = true;
       });
-      if (nonEmptyCellCount > MAX_CELLS) overLimit = true;
-    });
-    if (overLimit) return tooManyCells(fileName, nonEmptyCellCount);
-    let lastColumn = 0;
-    for (const cell of cells) lastColumn = Math.max(lastColumn, cell.ref.col);
-    const columnWidths = readColumnWidths(worksheet, lastColumn);
-    sheets.push({
-      name: worksheet.name,
-      index,
-      rowCount: worksheet.rowCount,
-      columnCount: worksheet.columnCount,
-      cells,
-      merges: readMerges(worksheet),
-      ...(columnWidths.length > 0 ? { columnWidths } : {}),
-    });
+      if (overLimit) return tooManyCells(fileName, nonEmptyCellCount);
+      let lastColumn = 0;
+      for (const cell of cells) lastColumn = Math.max(lastColumn, cell.ref.col);
+      const columnWidths = readColumnWidths(worksheet, lastColumn);
+      sheets.push({
+        name: worksheet.name,
+        index,
+        rowCount: worksheet.rowCount,
+        columnCount: worksheet.columnCount,
+        cells,
+        merges: readMerges(worksheet),
+        ...(columnWidths.length > 0 ? { columnWidths } : {}),
+      });
+    }
+    // A zip without a usable workbook part can load in ExcelJS with no properties at all.
+    date1904 = workbook.properties?.date1904 === true;
+    namedRanges = readNamedRanges(workbook);
+  } catch (error) {
+    throw new WorkbookReadError(errorMessage(error));
   }
+  // Before the HF_Instance exists, so a failed digest (INTERNAL) leaves nothing to destroy.
+  const sha256 = await sha256Hex(bytes);
 
-  // A zip without a usable workbook part can load in ExcelJS with no properties at all.
-  if (workbook.properties?.date1904 === true) {
+  if (date1904) {
     warnings.push({
       code: "DATE_1904",
       message: "This workbook uses the 1904 date system. DreadSheet evaluates dates in the 1900 system, so dates can be off by 1,462 days.",
@@ -376,7 +409,6 @@ async function modelFromWorkbook(
     });
   }
 
-  const namedRanges = readNamedRanges(workbook);
   options.onStage?.(LOAD_STAGES[2], 2);
   let built: ReturnType<typeof buildEvaluatedInstance>;
   try {
@@ -385,49 +417,55 @@ async function modelFromWorkbook(
     throw new EngineBuildError(errorMessage(error));
   }
   const { hf, findings } = built;
-  // In workbook order, whichever check flagged the cell.
-  for (const sheet of sheets) {
-    for (const cell of sheet.cells) {
-      const key = keyOf(cell.ref);
-      const finding = findings.get(key);
-      if (finding === undefined) continue;
-      warnings.push({
-        code: "UNSUPPORTED_FUNCTION",
-        message: `${key} uses ${describeFinding(finding).join(", ")}, which DreadSheet does not evaluate.`,
-        cell: cell.ref,
-      });
-      for (const construct of finding.constructs) {
-        if (construct.kind === "ddeLink") {
+  // From here the caller owns `hf` only on success; any error destroys it before it leaves.
+  try {
+    // In workbook order, whichever check flagged the cell.
+    for (const sheet of sheets) {
+      for (const cell of sheet.cells) {
+        const key = keyOf(cell.ref);
+        const finding = findings.get(key);
+        if (finding === undefined) continue;
+        warnings.push({
+          code: "UNSUPPORTED_FUNCTION",
+          message: `${key} uses ${describeFinding(finding).join(", ")}, which DreadSheet does not evaluate.`,
+          cell: cell.ref,
+        });
+        for (const construct of finding.constructs) {
+          if (construct.kind === "ddeLink") {
+            warnings.push({
+              code: "EXTERNAL_LINK",
+              message: `${key} holds a DDE link to another program ("${construct.text}"). DreadSheet never runs it; Excel may ask to start that program.`,
+              cell: cell.ref,
+            });
+          }
+          if (construct.kind !== "externalRef") continue;
           warnings.push({
             code: "EXTERNAL_LINK",
-            message: `${key} holds a DDE link to another program ("${construct.text}"). DreadSheet never runs it; Excel may ask to start that program.`,
+            message: `${key} references another workbook: "${construct.text}".`,
             cell: cell.ref,
           });
         }
-        if (construct.kind !== "externalRef") continue;
-        warnings.push({
-          code: "EXTERNAL_LINK",
-          message: `${key} references another workbook: "${construct.text}".`,
-          cell: cell.ref,
-        });
       }
     }
+
+    const model: WorkbookModel = {
+      contractsVersion: CONTRACTS_VERSION,
+      fileName,
+      byteLength,
+      sha256,
+      sheets,
+      namedRanges,
+      nonEmptyCellCount,
+      formulaCount,
+      warnings,
+    };
+
+    // buildEvaluatedInstance has returned, so every batch is complete.
+    options.onStage?.(LOAD_STAGES[3], 3);
+    const ledger = buildLedger(model, hf, findings);
+    return { model, ledger, hf };
+  } catch (error) {
+    hf.destroy();
+    throw error;
   }
-
-  const model: WorkbookModel = {
-    contractsVersion: CONTRACTS_VERSION,
-    fileName,
-    byteLength,
-    sha256: await sha256Hex(bytes),
-    sheets,
-    namedRanges,
-    nonEmptyCellCount,
-    formulaCount,
-    warnings,
-  };
-
-  // buildEvaluatedInstance has returned, so every batch is complete.
-  options.onStage?.(LOAD_STAGES[3], 3);
-  const ledger = buildLedger(model, hf, findings);
-  return { model, ledger, hf };
 }

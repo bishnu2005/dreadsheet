@@ -31,6 +31,7 @@ import type {
 } from "./contracts";
 import { buildEvaluatedInstance, cannotEvaluate, cellKey, toScalar } from "./hf-parity";
 import { sha256Hex } from "./sha256";
+import { excelJsBytesOf } from "./workbook-census";
 
 /** One patch to export and the receipt the Patch_Verifier issued for it. */
 export interface ExportPatch {
@@ -388,10 +389,12 @@ async function writeWorkbook(
     return { code: "ENGINE_FAILED", message: `HyperFormula could not evaluate the patched workbook: ${errorText(error)}` };
   }
 
-  // A private copy: ExcelJS never sees the caller's buffer.
+  // A private copy: ExcelJS never sees the caller's buffer. It reads the package under its own
+  // part names, as `loadWorkbook` did, so a case or path variant writes every sheet back.
   const workbook = new ExcelJS.Workbook();
   try {
-    await workbook.xlsx.load(copyBytes(originalBytes) as unknown as Parameters<ExcelJS.Xlsx["load"]>[0]);
+    const readable = await excelJsBytesOf(copyBytes(originalBytes));
+    await workbook.xlsx.load(readable as unknown as Parameters<ExcelJS.Xlsx["load"]>[0]);
   } catch (error) {
     return { code: "PARSE_FAILED", message: errorText(error) };
   }

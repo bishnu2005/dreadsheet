@@ -35,6 +35,7 @@ Checkpoint 2026-12-05 (production-hardening pass, branch `feat/production-harden
 | `tests/properties/` | fast-check property suites. Protected by hook; see tech.md rule 2. |
 | `tests/unit/` | Example-based Vitest tests; `support/flow.ts` runs Verify all the way the UI does. |
 | `tests/stress-workbooks/` | Generated stress and hostile workbooks with `INDEX.md`. Regenerate with `npm run stress-workbooks`, never hand-edit. |
+| `tests/regression-workbooks/` | Workbooks from bug reports, kept byte for byte, each with its expected load result in `INDEX.md`. Never regenerate or edit. |
 | `fixtures/` | Golden `.xlsx` files. Regenerate with `npm run fixtures`, never hand-edit. |
 | `tools/` | Node-side scripts run with `tsx` (fixture and stress-workbook generators, CLI runner). |
 | `scripts/hooks/` | Node scripts invoked by `.kiro/hooks/*.json`. |
