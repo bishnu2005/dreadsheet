@@ -1,0 +1,1 @@
+2026-12-04T22:47:09.816Z [check-core-boundary] event=PreToolUse tool=fs_write src/core/workbook-signature.ts references window. src/core must stay framework- and DOM-free.

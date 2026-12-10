@@ -139,6 +139,13 @@ Phase 1 checkpoint (task 2), 2026-12-06. Phase 1 is done; nothing is staged or c
 
 ## Last updated
 
+2026-12-10: Phase 1 committed as `3e24abd` after the full chain passed (typecheck, lint, 30 files and
+701 tests, 12 properties, 34 hook cases, build). `feat/production-hardening` pushed to origin, and
+Vercel's preview build succeeded. `origin/main` is at `d2c26d9` (a README fix) and production deploys
+from it, so production has none of this branch yet. The branch merges cleanly into it; merging needs
+the user's approval. Next: the browser check of the regression file on the preview, then Phase 2
+(task 3) and Phase 3 (task 4).
+
 2026-12-06: spec `02-loader-and-landing-fixes` Phase 1 (the loader fix) is done and verified, and
 uncommitted. Phase 2 waits for the user's go-ahead; see the spec 02 section above.
 
