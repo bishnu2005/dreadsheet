@@ -179,6 +179,7 @@ export function buildSnapshot(
     formulaCount: model.formulaCount,
     inputCount: inputs.size,
     warnings: model.warnings,
+    omittedParts: model.omittedParts ?? [],
     namedRanges: model.namedRanges,
     strings: table.strings,
     sheets,

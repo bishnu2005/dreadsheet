@@ -6,6 +6,10 @@
  *    (`workbook-signature.ts`): `.xlsm` names, empty files, files over
  *    `MAX_FILE_BYTES`, OLE2 bytes (encrypted or `.xls`), and bytes that are
  *    not a zip
+ * 1b. zip-bomb limits (`zip-limits.ts`): the declared sizes in the central
+ *    directory, then every part inflated as a stream with a running byte
+ *    counter. A package past a limit is FILE_TOO_LARGE with how far it
+ *    expands, before any part is unpacked for keeps.
  * 2. `openPackage` (Workbook_Census, `workbook-census.ts`) indexes the zip
  *    entries, finds the workbook part through `_rels/.rels` (any case, any
  *    leading "/"), lists the worksheets through the workbook's relationships,
@@ -17,7 +21,10 @@
  * 4. `excelJsBytes` gives ExcelJS a private copy of the bytes, or, for a
  *    package with other part names, a stored zip with the parts renamed to
  *    ExcelJS's names and the relationship targets rewritten
- * 5. ExcelJS parses those bytes; a throw gives PARSE_FAILED
+ * 5. ExcelJS parses those bytes. A throw is classified (`load-failure.ts`):
+ *    out of memory gives FILE_TOO_LARGE; damaged zip data, or a part whose
+ *    XML is not well-formed, gives PARSE_FAILED naming the part; anything
+ *    else gives INTERNAL, DreadSheet's fault, with a diagnostic line
  * 6. read boundary: the worksheets, cells, properties, and defined names are
  *    read inside one try, and a throw gives PARSE_FAILED. A single bad cell is
  *    a CELL_READ_FAILED warning instead. The sheet and cell limits are checked
@@ -50,13 +57,26 @@ import {
   type WorkbookWarning,
   type WorkerErrorCode,
 } from "./contracts";
+import { omittedPartsWarning } from "./export-loss";
 import { buildEvaluatedInstance, type HfInstance } from "./hf-parity";
+import {
+  DAMAGED_DATA,
+  damagedPart,
+  expandsTooFar,
+  grouped,
+  internalFailure,
+  isOutOfMemory,
+  isZipDamage,
+  tooLargeToUnpack,
+  xmlProblem,
+} from "./load-failure";
 import { describeFinding } from "./preflight-scanner";
 import { normalizeScalar } from "./scalar";
 import { sha256Hex } from "./sha256";
 import { buildLedger } from "./trust-ledger";
-import { countNonEmptyCells, excelJsBytes, openPackage } from "./workbook-census";
+import { countNonEmptyCells, excelJsBytes, openPackage, type PackageIndex } from "./workbook-census";
 import { byteSignature, LOAD_MESSAGES, looksLikeText, ole2Message, zipMessage } from "./workbook-signature";
+import { compressedSizeOf, ExpansionLimitError, expansionProblem, readCentralDirectory, readPartText } from "./zip-limits";
 
 export interface LoadResult {
   readonly model: WorkbookModel;
@@ -238,11 +258,6 @@ export interface LoadOptions {
   readonly onStage?: (stage: (typeof LOAD_STAGES)[number], index: number) => void;
 }
 
-/** `1234567` -> `"1,234,567"`, independent of the runtime locale. */
-function grouped(value: number): string {
-  return String(value).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-}
-
 function fileTooLarge(fileName: string, byteLength: number): LoadError {
   const megabytes = (byteLength / (1024 * 1024)).toFixed(1);
   return {
@@ -291,8 +306,14 @@ export async function loadWorkbook(
   if (signature === "ole2") return parseFailed(ole2Message(view));
   if (signature === "other") return parseFailed(looksLikeText(view) ? LOAD_MESSAGES.text : LOAD_MESSAGES.notXlsx);
 
-  // Workbook_Census on a private copy: sheet and cell limits before ExcelJS expands any sheet.
-  const pkg = await openPackage(copyBytes(bytes));
+  // Zip-bomb limits on a private copy, before any part is unpacked for keeps: declared sizes, then every part
+  // inflated as a stream with a running byte counter (zip-limits.ts). After this, ExcelJS's own unpacking is bounded.
+  const own = copyBytes(bytes);
+  const expansion = await expansionProblem(own);
+  if (expansion !== undefined) return expandsTooFar(fileName, byteLength, expansion);
+
+  // Workbook_Census on the private copy: sheet and cell limits before ExcelJS expands any sheet.
+  const pkg = await openPackage(own);
   if (pkg === undefined) return parseFailed(LOAD_MESSAGES.damagedZip);
   if (!pkg.hasWorkbookPart) return parseFailed(zipMessage(pkg.kind));
   if (pkg.worksheetParts.length > MAX_SHEETS) return tooManySheets(fileName, pkg.worksheetParts.length);
@@ -306,8 +327,8 @@ export async function loadWorkbook(
   try {
     const readable = await excelJsBytes(pkg, view);
     await workbook.xlsx.load(readable as unknown as Parameters<ExcelJS.Xlsx["load"]>[0]);
-  } catch {
-    return parseFailed(LOAD_MESSAGES.unreadableWorkbook);
+  } catch (error) {
+    return readFailure(error, fileName, view, pkg);
   }
 
   try {
@@ -318,9 +339,48 @@ export async function loadWorkbook(
     // steps after that is reported as DreadSheet's, never as "not a valid .xlsx workbook".
     if (error instanceof WorkbookReadError) return parseFailed(LOAD_MESSAGES.unreadableWorkbook);
     if (error instanceof EngineBuildError) return { code: "ENGINE_FAILED", message: error.message };
-    return { code: "INTERNAL", message: `DreadSheet read ${fileName} but could not finish checking it: ${errorMessage(error)}` };
+    if (isOutOfMemory(error)) return tooLargeToUnpack(fileName, byteLength, readCentralDirectory(view)?.expandedBytes);
+    return internalFailure(fileName, "check", error);
   }
 }
+
+/**
+ * What a throw while ExcelJS unpacks and parses the package means (P0-3):
+ * a part past a zip-bomb limit or a tab out of memory is FILE_TOO_LARGE;
+ * compressed data that does not unpack, or a part whose XML is not
+ * well-formed, is PARSE_FAILED naming the part; anything else is
+ * DreadSheet's own fault (INTERNAL, with a diagnostic line to copy).
+ */
+async function readFailure(error: unknown, fileName: string, bytes: Uint8Array, pkg: PackageIndex): Promise<LoadError> {
+  if (error instanceof ExpansionLimitError) return expandsTooFar(fileName, bytes.byteLength, error.problem);
+  if (isOutOfMemory(error)) return tooLargeToUnpack(fileName, bytes.byteLength, readCentralDirectory(bytes)?.expandedBytes);
+  if (isZipDamage(error)) return parseFailed(DAMAGED_DATA);
+  // ExcelJS reports broken XML as a parser error or, often, as a TypeError from a half-built model: look at the parts.
+  try {
+    const damaged = await malformedPart(pkg);
+    if (damaged !== undefined) return damagedPart(damaged.part, damaged.reason, pkg.worksheetParts);
+  } catch (inspection) {
+    if (inspection instanceof ExpansionLimitError) return expandsTooFar(fileName, bytes.byteLength, inspection.problem);
+    if (isZipDamage(inspection)) return parseFailed(DAMAGED_DATA);
+  }
+  return internalFailure(fileName, "read", error);
+}
+
+/** The first XML part of the package (worksheets first) that is not well-formed, with the reason. */
+async function malformedPart(pkg: PackageIndex): Promise<{ part: string; reason: string } | undefined> {
+  const sheets = new Set(pkg.worksheetParts);
+  const names = Object.keys(pkg.zip.files).filter((name) => !pkg.zip.files[name].dir && XML_PART.test(name));
+  names.sort((a, b) => Number(sheets.has(b)) - Number(sheets.has(a)));
+  for (const name of names) {
+    const file = pkg.zip.file(name);
+    if (file === null) continue;
+    const reason = xmlProblem(await readPartText(file, compressedSizeOf(file)));
+    if (reason !== undefined) return { part: name.startsWith("/") ? name.slice(1) : name, reason };
+  }
+  return undefined;
+}
+
+const XML_PART = /\.(?:xml|rels|vml)$/i;
 
 function parseFailed(message: string): LoadError {
   return { code: "PARSE_FAILED", message };
@@ -408,6 +468,8 @@ async function modelFromWorkbook(
       message: "This workbook contains pivot tables. DreadSheet does not recompute them; cells that read them use Excel's saved values.",
     });
   }
+  // P0-1: what a downloaded copy will not include, named at load and again before every download.
+  if (pkg.omitted.length > 0) warnings.push({ code: "EXPORT_OMITS_PARTS", message: omittedPartsWarning(pkg.omitted) });
 
   options.onStage?.(LOAD_STAGES[2], 2);
   let built: ReturnType<typeof buildEvaluatedInstance>;
@@ -458,6 +520,7 @@ async function modelFromWorkbook(
       nonEmptyCellCount,
       formulaCount,
       warnings,
+      ...(pkg.omitted.length > 0 ? { omittedParts: pkg.omitted } : {}),
     };
 
     // buildEvaluatedInstance has returned, so every batch is complete.

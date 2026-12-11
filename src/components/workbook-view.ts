@@ -9,7 +9,7 @@
  * return a new view that shares the snapshot, so React sees a new object
  * while the buffers stay put.
  */
-import { type CellKey, type CellScalar, type CellTrustEntry, TRUST_LABELS, type TrustLabel, type WorkbookWarning } from "@/core/contracts";
+import { type CellKey, type CellScalar, type CellTrustEntry, type OmittedPart, TRUST_LABELS, type TrustLabel, type WorkbookWarning } from "@/core/contracts";
 import {
   type CellChanges,
   type EditedCell,
@@ -98,6 +98,8 @@ export class WorkbookView {
   readonly nonEmptyCellCount: number;
   readonly inputCount: number;
   readonly warnings: readonly WorkbookWarning[];
+  /** What a copy downloaded from DreadSheet will not include; empty when nothing (P0-1). */
+  readonly omittedParts: readonly OmittedPart[];
   readonly sheets: readonly SheetSnapshot[];
   readonly counts: Readonly<Record<TrustLabel, number>>;
   /** Single-cell defined names, for display. */
@@ -123,6 +125,7 @@ export class WorkbookView {
     this.nonEmptyCellCount = snapshot.nonEmptyCellCount;
     this.inputCount = snapshot.inputCount;
     this.warnings = snapshot.warnings;
+    this.omittedParts = snapshot.omittedParts;
     this.sheets = snapshot.sheets;
     this.counts = snapshot.trustCounts;
     this.strings = snapshot.strings;

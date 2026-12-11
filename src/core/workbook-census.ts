@@ -34,7 +34,10 @@
  * read gives `undefined`, and ExcelJS then reports the parse error.
  */
 import JSZip from "jszip";
+import type { OmittedPart } from "./contracts";
+import { omittedParts } from "./export-loss";
 import type { PackageKind } from "./workbook-signature";
+import { compressedSizeOf, readPartBytes, readPartText } from "./zip-limits";
 
 /** The parts of an `.xlsx` package the census and the adapter need. */
 export interface PackageIndex {
@@ -51,6 +54,8 @@ export interface PackageIndex {
   readonly kind: PackageKind;
   /** How `excelJsBytes` renames parts for ExcelJS; `undefined` when ExcelJS reads the package as it is. */
   readonly excelJsPlan: ExcelJsPlan | undefined;
+  /** Added in 1.6.0: what a copy written by ExcelJS will not include (`export-loss.ts`); empty when nothing. */
+  readonly omitted: readonly OmittedPart[];
 }
 
 /** Part renames that give a package the part names ExcelJS 4.4 reads. */
@@ -131,9 +136,10 @@ const EXCELJS_DRAWING_RELS = /xl\/drawings\/_rels\/([a-zA-Z0-9]+)[.]xml[.]rels/;
 
 const SHEET_ELEMENT = /<sheet\b([^>]*)>/g;
 const RELATIONSHIP_ELEMENT = /<Relationship\b([^>]*)>/g;
-const MERGE_ELEMENT = /<mergeCell\b[^>]*?\bref="([^"]+)"/g;
+// XML allows either quote around an attribute value (P2-9): `ref='A1:B2'` and `r='C7'` count as well.
+const MERGE_ELEMENT = /<mergeCell\b[^>]*?\bref\s*=\s*(["'])([^"']+)\1/g;
 const NON_EMPTY_VALUE = /<v(?:\s[^>]*)?>[^<]/;
-const CELL_ADDRESS = /(?:^|\s)r="\$?([A-Za-z]{1,3})\$?(\d+)"/;
+const CELL_ADDRESS = /(?:^|\s)r\s*=\s*(["'])\$?([A-Za-z]{1,3})\$?(\d+)\1/;
 const RANGE_TEXT = /^\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/;
 
 /** An attribute's value, in double or single quotes (XML allows both). */
@@ -190,7 +196,8 @@ class PartIndex {
   async text(name: string): Promise<string | undefined> {
     const found = this.find(name);
     const file = found === undefined ? null : this.entry(found);
-    return file === null ? undefined : file.async("string");
+    // Inflated with the running byte counter of zip-limits.ts: a part past its limit throws ExpansionLimitError.
+    return file === null ? undefined : readPartText(file, compressedSizeOf(file));
   }
 }
 
@@ -448,7 +455,7 @@ export async function openPackage(bytes: Uint8Array): Promise<PackageIndex | und
           : lower.includes("ppt/presentation.xml")
             ? "pptx"
             : "other";
-      return { zip, worksheetParts: [], hasWorkbookPart: false, vba, pivot, kind, excelJsPlan: undefined };
+      return { zip, worksheetParts: [], hasWorkbookPart: false, vba, pivot, kind, excelJsPlan: undefined, omitted: [] };
     }
 
     const workbookRels = relationships((await parts.text(relsPartOf(workbook.part))) ?? "");
@@ -476,6 +483,7 @@ export async function openPackage(bytes: Uint8Array): Promise<PackageIndex | und
       pivot,
       kind: "xlsx",
       excelJsPlan: await excelJsPlan(parts, rootRels, workbook.part, workbookRels, sheets),
+      omitted: await omittedParts(parts),
     };
   } catch {
     return undefined;
@@ -521,8 +529,8 @@ export async function excelJsBytes(index: PackageIndex, bytes: Uint8Array): Prom
     const file = parts.entry(from);
     if (file === null || taken.has(to.toLowerCase())) continue;
     taken.add(to.toLowerCase());
-    if (/\.rels$/i.test(from)) out.file(to, rewriteTargets(await file.async("string"), from, to, parts, names));
-    else out.file(to, await file.async("uint8array"));
+    if (/\.rels$/i.test(from)) out.file(to, rewriteTargets(await readPartText(file, compressedSizeOf(file)), from, to, parts, names));
+    else out.file(to, await readPartBytes(file, compressedSizeOf(file)));
   }
   // ExcelJS inflates every part anyway, so the copy is stored uncompressed.
   return out.generateAsync({ type: "uint8array", compression: "STORE" });
@@ -589,7 +597,7 @@ export function countSheetCells(xml: string): number {
   const found = xml.indexOf("</sheetData>", start);
   const end = found < 0 ? xml.length : found;
   const merges: Rect[] = [];
-  for (const [, ref] of xml.slice(end).matchAll(MERGE_ELEMENT)) {
+  for (const [, , ref] of xml.slice(end).matchAll(MERGE_ELEMENT)) {
     const rect = parseRect(ref);
     if (rect !== undefined && (rect.r1 !== rect.r2 || rect.c1 !== rect.c2)) merges.push(rect);
   }
@@ -620,8 +628,8 @@ export function countSheetCells(xml: string): number {
     if (merges.length === 0) continue;
     const address = CELL_ADDRESS.exec(xml.slice(open + 2, tagEnd));
     if (address === null) continue; // no position to place it in a merge; counted as a value
-    rows.push(Number(address[2]));
-    cols.push(columnNumber(address[1]));
+    rows.push(Number(address[3]));
+    cols.push(columnNumber(address[2]));
   }
   return merges.length === 0 ? count : count - mergedSlaves(rows, cols, merges);
 }
@@ -637,7 +645,7 @@ export async function countNonEmptyCells(index: PackageIndex, stopAbove: number)
     for (const part of index.worksheetParts) {
       const file = index.zip.file(part);
       if (file === null) continue;
-      total += countSheetCells(await file.async("string"));
+      total += countSheetCells(await readPartText(file, compressedSizeOf(file)));
       if (total > stopAbove) return total;
     }
   } catch {

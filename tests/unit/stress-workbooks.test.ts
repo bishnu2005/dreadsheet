@@ -6,8 +6,9 @@
  * download, and a re-audit of the downloaded file in a new session.
  *
  * A file added to the folder without a case here fails the coverage test.
+ * The 06 case is in stress-06-mega-scale.test.ts, which that test requires.
  */
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -16,7 +17,7 @@ import { auditBlockedReason, auditVerdict, familyCoverageText, narrateState, pro
 import { formatMonotonicDrop, formatScalar } from "../../src/components/format";
 import ScanPanel from "../../src/components/inspector/ScanPanel";
 import { WorkbookView } from "../../src/components/workbook-view";
-import { type CellKey, DEMO_SEED, MAX_CELLS } from "../../src/core/contracts";
+import { type CellKey, DEMO_SEED } from "../../src/core/contracts";
 import { fileNameProblem } from "../../src/core/workbook-signature";
 import { Session, SessionError, type SessionLoad } from "../../src/worker/session";
 import { bytesOf, NUM_RUNS, reaudit, verifyAll } from "./support/flow";
@@ -78,6 +79,8 @@ const HOSTILE: Readonly<Record<string, RegExp | "opens">> = {
 describe("the stress folder", () => {
   it("has a case here for every file, and INDEX.md lists each of them", async () => {
     expect(readdirSync(DIR).filter((name) => /\.xlsx$/.test(name)).sort()).toEqual(WORKBOOKS);
+    // The 06 case lives in its own file so it runs in parallel with this one.
+    expect(existsSync(path.resolve(process.cwd(), "tests/unit/stress-06-mega-scale.test.ts"))).toBe(true);
     expect(readdirSync(HOSTILE_DIR).sort()).toEqual(Object.keys(HOSTILE).sort());
     const index = (await bytesOf(path.join(DIR, "INDEX.md"))).byteLength > 0 ? new TextDecoder().decode(await bytesOf(path.join(DIR, "INDEX.md"))) : "";
     for (const name of [...WORKBOOKS, ...Object.keys(HOSTILE)]) expect(index).toContain(name);
@@ -291,70 +294,7 @@ describe("05 sibling rows and export honesty", () => {
   }, 120_000);
 });
 
-describe("06 mega scale (350,087 cells)", () => {
-  it(
-    "loads, audits, fixes all 12 rules with 4 regional family fixes, downloads .verified.xlsx, and the re-audit holds without a timeout",
-    async () => {
-      const t0 = performance.now();
-      const { session, loaded, view } = await open("06-mega-scale-350k.xlsx");
-      const loadMs = performance.now() - t0;
-      expect(loaded.model.nonEmptyCellCount).toBe(350_087);
-      expect(loaded.model.nonEmptyCellCount).toBeLessThan(MAX_CELLS);
-      expect(loaded.model.formulaCount).toBe(20_011);
-      expect(labels(loaded)).toEqual({ Verified: 20_011 });
-      expect(subjects(loaded)).toEqual([
-        "APAC!N2",
-        "APAC!N3",
-        "EMEA!N2",
-        "EMEA!N3",
-        "AMER!N2",
-        "AMER!N3",
-        "LATAM!N2",
-        "LATAM!N3",
-        "Consolidation!C2",
-        "Consolidation!C3",
-        "Consolidation!B6",
-        "Consolidation!B9",
-      ]);
-      // The 70,000-cell Raw_Data sheet: decoded on demand, last cell included.
-      const raw = loaded.snapshot.sheets.findIndex((sheet) => sheet.name === "Raw_Data");
-      expect(view.extent(raw)).toEqual({ rows: 7_000, cols: 10 });
-      expect(view.cellAt(raw, 7_000, 10)?.value).toBe(70_000);
-
-      const t1 = performance.now();
-      const done = await session.runFuzz(DEMO_SEED, NUM_RUNS, specsOf(loaded));
-      const auditMs = performance.now() - t1;
-      expect(done.outcomes.every((outcome) => outcome.kind === "failed")).toBe(true);
-      // One family fix per region, each written into its 5,000 rows.
-      const regional = done.candidates.filter((candidate) => candidate.family?.cells === 5_000);
-      expect(regional.map((candidate) => candidate.family?.range)).toEqual(["APAC!N2:N5001", "EMEA!N2:N5001", "AMER!N2:N5001", "LATAM!N2:N5001"]);
-
-      const t2 = performance.now();
-      const { verifiedIds, responses, states } = await verifyAll(session, done.candidates);
-      const verifyMs = performance.now() - t2;
-      expect(responses.every((response) => response.verified.receipt.passed)).toBe(true);
-      // Regional fixes take seconds, not a minute: each proves its own row and sampled copies.
-      for (const response of responses) expect(response.ms, response.patchId).toBeLessThan(45_000);
-      expect([...provenRuleIds(states)].filter((id) => /^I\d+$/.test(id)).length).toBe(12);
-
-      const t3 = performance.now();
-      const exported = await session.exportXlsx(verifiedIds);
-      const exportMs = performance.now() - t3;
-      expect(exported.fileName).toBe("06-mega-scale-350k.verified.xlsx");
-      expect(exported.coverage).toMatchObject({ failures: 12, patched: 12, unpatchedRuleIds: [], familyCells: 20_000, patchedFamilyCells: 20_000 });
-      session.dispose();
-
-      const t4 = performance.now();
-      const again = await reaudit(exported.fileName, exported.bytes);
-      const reauditMs = performance.now() - t4;
-      expect(again.outcomes).toHaveLength(12);
-      // No rule may stop at a time limit: every one finishes and holds.
-      expect(again.outcomes.map((outcome) => outcome.kind)).toEqual(Array.from({ length: 12 }, () => "passed"));
-      expect(loadMs + auditMs + verifyMs + exportMs + reauditMs).toBeLessThan(240_000);
-    },
-    300_000,
-  );
-});
+// 06 mega scale (350,087 cells) has a file of its own, stress-06-mega-scale.test.ts, so it runs alongside these.
 
 describe("07 zero formulas and all-unsupported", () => {
   it("07: every formula is Can't check, no rule is suggested, and a rule on Linked!B4 is refused with its reason", async () => {
@@ -419,7 +359,11 @@ describe("08 hostile and security suite", () => {
 
   it("vba-inside.xlsx opens with the macro banner and never runs the macros", async () => {
     const { loaded } = await open("vba-inside.xlsx", HOSTILE_DIR);
-    expect(prominentNotices(loaded.model.warnings)).toEqual([expect.stringMatching(/^This workbook contains macros \(VBA\)\. DreadSheet never runs them/)]);
+    // 1.6.0 (P0-1): a second banner says a downloaded copy will not include the macro project.
+    expect(prominentNotices(loaded.model.warnings)).toEqual([
+      expect.stringMatching(/^This workbook contains macros \(VBA\)\. DreadSheet never runs them/),
+      expect.stringMatching(/^A copy downloaded from DreadSheet will not include: the macro project \(VBA\)\./),
+    ]);
     expect(labels(loaded)).toEqual({ Verified: 1 });
   });
 

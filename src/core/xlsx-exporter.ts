@@ -10,7 +10,8 @@
  * 3. reopen the original bytes with ExcelJS; turn every shared-formula group
  *    that holds a patched cell into single formulas (same text, same cached
  *    result), then write each patch as `{ formula: afterFormula, result }`
- * 4. set `calcProperties.fullCalcOnLoad`, write `.xlsx` (never CSV), and
+ * 4. set `calcProperties.fullCalcOnLoad`, write `.xlsx` (never CSV), put back
+ *    the links to other workbooks ExcelJS drops (`external-links.ts`), and
  *    stamp every zip entry with one fixed date so the bytes, and therefore
  *    `patchedSha256`, depend only on the input and not on the wall clock
  *
@@ -23,12 +24,14 @@ import type {
   CellKey,
   CellRef,
   CellScalar,
+  OmittedPart,
   PatchProposal,
   VerificationReceipt,
   WorkbookCell,
   WorkbookModel,
   WorkerErrorCode,
 } from "./contracts";
+import { type ExternalLink, readExternalLinks, restoreExternalLinks } from "./external-links";
 import { buildEvaluatedInstance, cannotEvaluate, cellKey, toScalar } from "./hf-parity";
 import { sha256Hex } from "./sha256";
 import { excelJsBytesOf } from "./workbook-census";
@@ -43,8 +46,13 @@ export interface ExportPatch {
 export interface ExportResult {
   /** The patched `.xlsx` package. */
   readonly bytes: Uint8Array;
-  /** The input receipts, in input order, each with `patchedSha256` set to the SHA-256 of `bytes`. */
+  /**
+   * The input receipts, in input order, each with `patchedSha256` set to the SHA-256 of `bytes`, and
+   * `omittedParts` when the copy does not include content of the source workbook.
+   */
   readonly receipts: readonly VerificationReceipt[];
+  /** What `bytes` does not include of the source workbook (`WorkbookModel.omittedParts`); empty when nothing. */
+  readonly omittedParts: readonly OmittedPart[];
 }
 
 export type ExportErrorCode = Extract<WorkerErrorCode, "PATCH_NOT_VERIFIED" | "PARSE_FAILED" | "ENGINE_FAILED" | "INTERNAL">;
@@ -328,9 +336,13 @@ function isValidDate(value: unknown): value is Date {
   return value instanceof Date && !Number.isNaN(value.getTime());
 }
 
-/** Rewrites the package with every zip entry dated FIXED_PACKAGE_DATE_MS; compressed data is reused. */
-async function withFixedEntryDates(written: Uint8Array): Promise<Uint8Array> {
+/**
+ * Rewrites the package with the source's links to other workbooks put back (ExcelJS drops them) and
+ * every zip entry dated FIXED_PACKAGE_DATE_MS; compressed data is reused.
+ */
+async function finishPackage(written: Uint8Array, links: readonly ExternalLink[]): Promise<Uint8Array> {
   const zip = await JSZip.loadAsync(written);
+  await restoreExternalLinks(zip, links);
   for (const entry of Object.values(zip.files)) entry.date = new Date(FIXED_PACKAGE_DATE_MS);
   return zip.generateAsync({ type: "uint8array", compression: "DEFLATE" });
 }
@@ -392,8 +404,10 @@ async function writeWorkbook(
   // A private copy: ExcelJS never sees the caller's buffer. It reads the package under its own
   // part names, as `loadWorkbook` did, so a case or path variant writes every sheet back.
   const workbook = new ExcelJS.Workbook();
+  let links: ExternalLink[];
   try {
     const readable = await excelJsBytesOf(copyBytes(originalBytes));
+    links = await readExternalLinks(await JSZip.loadAsync(readable.slice()));
     await workbook.xlsx.load(readable as unknown as Parameters<ExcelJS.Xlsx["load"]>[0]);
   } catch (error) {
     return { code: "PARSE_FAILED", message: errorText(error) };
@@ -406,11 +420,14 @@ async function writeWorkbook(
     if (!isValidDate(workbook.created)) workbook.created = new Date(FIXED_PACKAGE_DATE_MS);
     if (!isValidDate(workbook.modified)) workbook.modified = new Date(FIXED_PACKAGE_DATE_MS);
     const written = await workbook.xlsx.writeBuffer();
-    bytes = await withFixedEntryDates(new Uint8Array(written));
+    bytes = await finishPackage(new Uint8Array(written), links);
   } catch (error) {
     return { code: "INTERNAL", message: `Writing the patched workbook failed: ${errorText(error)}` };
   }
 
   const patchedSha256 = await sha256Hex(bytes);
-  return { bytes, receipts: checked.map(({ receipt }) => ({ ...receipt, patchedSha256 })) };
+  // P0-1: the receipt records what this copy does not include, the list the analyst confirmed before download.
+  const omittedParts = model.omittedParts ?? [];
+  const omitted = omittedParts.length > 0 ? { omittedParts } : {};
+  return { bytes, receipts: checked.map(({ receipt }) => ({ ...receipt, patchedSha256, ...omitted })), omittedParts };
 }

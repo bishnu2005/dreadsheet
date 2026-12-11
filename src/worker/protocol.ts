@@ -24,6 +24,7 @@ import type {
   InstantScanReport,
   MonotonicPair,
   NamedRange,
+  OmittedPart,
   PatchProposal,
   TrustLabel,
   VerificationReceipt,
@@ -103,6 +104,8 @@ export interface WorkbookSnapshot {
   readonly formulaCount: number;
   readonly inputCount: number;
   readonly warnings: readonly WorkbookWarning[];
+  /** What a copy downloaded from DreadSheet will not include (contracts 1.6.0); empty when nothing. */
+  readonly omittedParts: readonly OmittedPart[];
   readonly namedRanges: readonly NamedRange[];
   /** Deduplicated text: string values, formulas, number formats. */
   readonly strings: readonly string[];
@@ -489,6 +492,8 @@ export type WorkerResponseMessage =
       readonly fileName: string;
       readonly bytes: ArrayBuffer;
       readonly editCount: number;
+      /** What this copy does not include of the loaded workbook; empty when nothing. */
+      readonly omittedParts: readonly OmittedPart[];
     }
   | {
       readonly type: "RULES_COMPILED";
@@ -581,6 +586,8 @@ export type WorkerResponseMessage =
       readonly bytes: ArrayBuffer;
       readonly receipts: readonly VerificationReceipt[];
       readonly coverage: ExportCoverage;
+      /** What this copy does not include of the loaded workbook (also on each receipt); empty when nothing. */
+      readonly omittedParts: readonly OmittedPart[];
       readonly elapsedMs: number;
     }
   | {

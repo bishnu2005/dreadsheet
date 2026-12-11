@@ -147,7 +147,8 @@ function cellContent(cell: WorkbookCell, cachedOnly: ReadonlySet<CellKey>): RawC
  * then all cell contents in one suspended evaluation, in sheet order.
  *
  * Throws if HyperFormula rejects a sheet name or defined name; the message
- * names the offending item. Callers read values only after this returns.
+ * names the offending item, and the half-built instance is destroyed first.
+ * Callers read values only after this returns.
  */
 export function buildParityInstance(
   model: Pick<WorkbookModel, "sheets" | "namedRanges">,
@@ -157,45 +158,50 @@ export function buildParityInstance(
   // IRR that matches Excel on long series (see hf-functions.ts); before the first instance.
   registerParityFunctions();
   const hf = HyperFormula.buildEmpty({ ...PARITY_CONFIG, nullDate: { ...PARITY_CONFIG.nullDate } });
-
-  // HyperFormula 3.5 does not parse bare TRUE/FALSE the way Excel does.
-  hf.addNamedExpression("TRUE", "=TRUE()");
-  hf.addNamedExpression("FALSE", "=FALSE()");
-
-  const sheetIds: number[] = [];
-  for (const sheet of model.sheets) {
-    hf.addSheet(sheet.name);
-    const id = hf.getSheetId(sheet.name);
-    if (id === undefined) throw new Error(`HyperFormula did not create sheet "${sheet.name}".`);
-    sheetIds.push(id);
-  }
-
-  // Sheets exist first so range references in named expressions resolve.
-  for (const named of model.namedRanges) {
-    try {
-      hf.addNamedExpression(named.name, `=${named.range}`);
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      throw new Error(`HyperFormula rejected defined name "${named.name}" (${named.range}): ${detail}`);
-    }
-  }
-
-  // One suspended evaluation instead of `hf.batch()`: HyperFormula 3.5 re-scans every operation
-  // already in a batch's undo entry on each new write (UndoRedo.clearRedoStack), so a batch of n
-  // writes costs O(n^2), about 20 s for 100,000 cells. With `undoLimit: 0` the two give the same
-  // engine state; values are still read only after evaluation resumes.
-  hf.suspendEvaluation();
+  // An instance that fails to build is destroyed here: the caller never gets it, so nothing else could free it.
   try {
-    model.sheets.forEach((sheet, position) => {
-      const sheetId = sheetIds[position];
-      for (const cell of sheet.cells) {
-        const content = cellContent(cell, cachedOnly);
-        if (content === null) continue; // already empty
-        hf.setCellContents({ sheet: sheetId, row: cell.ref.row - 1, col: cell.ref.col - 1 }, content);
+    // HyperFormula 3.5 does not parse bare TRUE/FALSE the way Excel does.
+    hf.addNamedExpression("TRUE", "=TRUE()");
+    hf.addNamedExpression("FALSE", "=FALSE()");
+
+    const sheetIds: number[] = [];
+    for (const sheet of model.sheets) {
+      hf.addSheet(sheet.name);
+      const id = hf.getSheetId(sheet.name);
+      if (id === undefined) throw new Error(`HyperFormula did not create sheet "${sheet.name}".`);
+      sheetIds.push(id);
+    }
+
+    // Sheets exist first so range references in named expressions resolve.
+    for (const named of model.namedRanges) {
+      try {
+        hf.addNamedExpression(named.name, `=${named.range}`);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new Error(`HyperFormula rejected defined name "${named.name}" (${named.range}): ${detail}`);
       }
-    });
-  } finally {
-    hf.resumeEvaluation();
+    }
+
+    // One suspended evaluation instead of `hf.batch()`: HyperFormula 3.5 re-scans every operation
+    // already in a batch's undo entry on each new write (UndoRedo.clearRedoStack), so a batch of n
+    // writes costs O(n^2), about 20 s for 100,000 cells. With `undoLimit: 0` the two give the same
+    // engine state; values are still read only after evaluation resumes.
+    hf.suspendEvaluation();
+    try {
+      model.sheets.forEach((sheet, position) => {
+        const sheetId = sheetIds[position];
+        for (const cell of sheet.cells) {
+          const content = cellContent(cell, cachedOnly);
+          if (content === null) continue; // already empty
+          hf.setCellContents({ sheet: sheetId, row: cell.ref.row - 1, col: cell.ref.col - 1 }, content);
+        }
+      });
+    } finally {
+      hf.resumeEvaluation();
+    }
+  } catch (error) {
+    hf.destroy();
+    throw error;
   }
 
   return hf;

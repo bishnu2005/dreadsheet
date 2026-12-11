@@ -1,5 +1,5 @@
 /** UI-side view models. Everything in them comes from worker responses. */
-import type { CellKey, CellScalar, InstantScanReport, VerificationReceipt } from "@/core/contracts";
+import type { CellKey, CellScalar, InstantScanReport, OmittedPart, VerificationReceipt } from "@/core/contracts";
 import type { CompiledRule, ExportCoverage, ResponseOf, RuleCoverage, RuleSpec } from "@/worker/protocol";
 import type { CellDisplayState } from "./audit-state";
 import type { WorkbookView } from "./workbook-view";
@@ -82,6 +82,8 @@ export type ExportState =
       readonly byteLength: number;
       readonly coverage: ExportCoverage;
       readonly receipts: readonly VerificationReceipt[];
+      /** What the downloaded copy does not include, confirmed with "Download anyway" (P0-1); empty when nothing. */
+      readonly omittedParts: readonly OmittedPart[];
       readonly elapsedMs: number;
     }
   | { readonly status: "error"; readonly code: string; readonly message: string };
@@ -99,10 +101,8 @@ export interface Highlight {
 
 export type Notice = { readonly tone: "info" | "warning" | "error"; readonly text: string };
 
-/** Where an open tab's workbook comes from. The bytes are read only when the tab loads. */
-export type WorkbookSource =
-  | { readonly kind: "file"; readonly file: Blob }
-  | { readonly kind: "sample"; readonly name: string };
+/** Where an open tab's workbook comes from: a file of the user's, or the Try Demo workbook. The bytes are read only when the tab loads. */
+export type WorkbookSource = { readonly kind: "file"; readonly file: Blob } | { readonly kind: "demo" };
 
 /** One tab of the top bar: a new-tab page, or a workbook in its own worker. */
 export type TabEntry =

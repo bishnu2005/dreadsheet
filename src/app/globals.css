@@ -211,9 +211,111 @@ body {
     background-color: var(--color-ink);
   }
 
-  /* Hero backdrop: faint ledger gridlines, one SVG tile instead of hundreds of cells. */
+  /*
+   * Page backdrop (P2-2): faint ledger gridlines, one SVG tile instead of hundreds of cells. Set on
+   * the root of the start page and of every storefront page, so one unbroken grid runs from the top
+   * bar to the footer; sections draw no fill and no dividers over it.
+   */
   .ds-grid-paper {
+    background-color: var(--color-paper);
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='72' height='28'%3E%3Cpath d='M71.5 0V28M0 27.5H72' stroke='%23d4d9cc' stroke-width='1' fill='none'/%3E%3C/svg%3E");
+  }
+
+  /* Storefront legal pages (LegalSheet in src/components/site/SiteChrome.tsx). */
+  .ds-legal h2 {
+    margin-top: 2rem;
+    font-size: 1.3rem;
+    font-weight: 850;
+    font-stretch: 75%;
+    line-height: 1.05;
+    text-transform: uppercase;
+    letter-spacing: 0.01em;
+  }
+
+  .ds-legal p,
+  .ds-legal ul {
+    margin-top: 0.75rem;
+  }
+
+  .ds-legal ul {
+    list-style: disc;
+    padding-left: 1.25rem;
+  }
+
+  .ds-legal li + li {
+    margin-top: 0.3rem;
+  }
+
+  .ds-legal a {
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 2px;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * Start page motion (P2-6, src/components/landing/use-reveal.ts): a feature
+ * section below the fold fades up once as it scrolls into view. Without
+ * script, or under reduced motion, every section is simply shown.
+ *
+ * Off-screen work is skipped (Lighthouse blocking time): the browser lays out
+ * a feature section only as it nears the screen (`content-visibility`; its
+ * text is still found by search and read by screen readers), and looping
+ * illustrations (`[data-loops]`) run only while on screen. The placeholder
+ * heights are the sections' measured heights at each breakpoint, so the page
+ * does not jump while scrolling.
+ * ------------------------------------------------------------------------- */
+
+[data-reveal] {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 860px;
+  transition:
+    opacity 0.5s ease-out,
+    transform 0.5s ease-out;
+}
+
+@media (min-width: 48rem) {
+  [data-reveal] {
+    contain-intrinsic-size: auto 600px;
+  }
+}
+
+@media (min-width: 64rem) {
+  [data-reveal] {
+    contain-intrinsic-size: auto 520px;
+  }
+}
+
+[data-reveal="waiting"] {
+  opacity: 0;
+  transform: translateY(18px);
+}
+
+/* On a phone the "How it works" tile also starts below the screen. */
+@media screen and (max-width: 47.99rem) {
+  [data-loops]:not([data-reveal]) {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 303px;
+  }
+}
+
+/* Waits for the hook to report the loop on screen, so nothing runs unseen while the page loads. Without script they just run. */
+@media (scripting: enabled) {
+  [data-loops]:not([data-inview="true"]) * {
+    animation-play-state: paused;
+  }
+}
+
+/* A printed page shows every section, scrolled to or not. */
+@media print {
+  [data-reveal] {
+    content-visibility: visible;
+    transition: none;
+  }
+
+  [data-reveal="waiting"] {
+    opacity: 1;
+    transform: none;
   }
 }
 
@@ -857,5 +959,15 @@ body {
   .lp-closing,
   .lp-memory {
     animation: none;
+  }
+
+  /* Start page sections: shown in place, no fade. */
+  [data-reveal] {
+    transition: none;
+  }
+
+  [data-reveal="waiting"] {
+    opacity: 1;
+    transform: none;
   }
 }

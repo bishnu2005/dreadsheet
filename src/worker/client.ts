@@ -39,6 +39,44 @@ export interface Running<T> {
   readonly promise: Promise<T>;
 }
 
+function createWorker(): Worker {
+  // Webpack 5 bundles this module-worker form into its own chunk. Next.js does not set
+  // `output.module`, so webpack emits it as a classic dedicated worker (`type: undefined`)
+  // that loads its ExcelJS / HyperFormula chunks with importScripts from the same origin.
+  return new Worker(new URL("./dreadsheet.worker.ts", import.meta.url), { type: "module", name: "dreadsheet" });
+}
+
+/** At most one worker started ahead of the next tab (see `prewarmWorker`). */
+let spare: { readonly worker: Worker; failed: boolean } | undefined;
+
+/**
+ * Starts a worker ahead of the next workbook, when the pointer or focus reaches Try Demo or Browse
+ * files. A worker spends about 0.2 s loading its ExcelJS and HyperFormula chunks before it reads
+ * anything; started on intent, that time passes while the pointer travels to the click, and the
+ * next `DreadsheetWorkerClient` takes this worker instead of starting its own. Idempotent.
+ */
+export function prewarmWorker(): void {
+  if (spare !== undefined || typeof Worker === "undefined") return;
+  const entry = { worker: createWorker(), failed: false };
+  // A spare that failed to start is not handed out: its error event has already fired.
+  entry.worker.addEventListener(
+    "error",
+    () => {
+      entry.failed = true;
+    },
+    { once: true },
+  );
+  spare = entry;
+}
+
+function takeWorker(): Worker {
+  const entry = spare;
+  spare = undefined;
+  if (entry !== undefined && !entry.failed) return entry.worker;
+  entry?.worker.terminate();
+  return createWorker();
+}
+
 export class DreadsheetWorkerClient {
   private readonly worker: Worker;
   private readonly pending = new Map<string, Pending>();
@@ -46,10 +84,7 @@ export class DreadsheetWorkerClient {
   private closed = false;
 
   constructor(onCrash: (message: string) => void) {
-    // Webpack 5 bundles this module-worker form into its own chunk. Next.js does not set
-    // `output.module`, so webpack emits it as a classic dedicated worker (`type: undefined`)
-    // that loads its ExcelJS / HyperFormula chunks with importScripts from the same origin.
-    this.worker = new Worker(new URL("./dreadsheet.worker.ts", import.meta.url), { type: "module", name: "dreadsheet" });
+    this.worker = takeWorker();
     this.worker.addEventListener("message", (event: MessageEvent<WorkerResponseMessage>) => this.receive(event.data));
     this.worker.addEventListener("error", (event: ErrorEvent) => {
       const message = event.message || "The DreadSheet worker stopped unexpectedly.";

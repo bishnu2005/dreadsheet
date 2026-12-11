@@ -31,7 +31,8 @@ export function screenFiles<T extends { readonly fileName: string }>(items: read
   for (const item of items) {
     const problem = fileNameProblem(item.fileName);
     if (problem === undefined) accepted.push(item);
-    else refused.push(`${item.fileName}: ${problem}`);
+    // A reason that already starts with the file name is not prefixed with it again.
+    else refused.push(problem.startsWith(item.fileName) ? problem : `${item.fileName}: ${problem}`);
   }
   return { accepted, refused };
 }

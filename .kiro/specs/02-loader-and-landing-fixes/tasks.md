@@ -62,7 +62,15 @@ Implementation language is TypeScript (strict). Rules that apply to every task:
   - Phase 2 starts only after the user's go-ahead
   - _Requirements: 6.8, 11.1, 11.3, 11.8_
 
-- [ ] 3. Clean up the start page (Phase 2)
+- [x] 3. Clean up the start page (Phase 2) — closed, superseded by ROADMAP Phase 1A (P2-1 to P2-6, P1-5)
+  - Closed on 10 December 2026 (ROADMAP P2-8). The Phase 1A redesign replaced this task's plan, so the points below were settled differently:
+    - header links: removed instead of renamed; the top bar shows only the wordmark (P2-1)
+    - headline: two lines, "Find where your spreadsheet breaks." and "Fix every copy of the formula.", highlight kept on "breaks" (P2-5)
+    - Badge_Row: replaced by one privacy line (P2-5); the `Lock` import is gone
+    - "Jump to a feature" links: removed (P2-5)
+    - sample menu and "Try it on" buttons: removed for one Try Demo button (P2-3, P2-4); the drop hint became a dashed drop zone with a window-level drop guard (P1-5)
+    - `tests/unit/landing.test.ts` was rewritten for the redesign; it passes
+  - Original plan, kept for the record:
   - In `src/components/landing/Landing.tsx`, follow design.md (Landing.tsx):
     - add `nav` to `Feature` with `Scan`, `Parity`, `Stress Test`, `Auto-Patch`, and `Scale`, and show it in the header links with `whitespace-nowrap`
     - make the headline "Find where your spreadsheet breaks." and keep the highlight on "breaks"
@@ -74,7 +82,9 @@ Implementation language is TypeScript (strict). Rules that apply to every task:
   - Run `npx vitest run tests/unit/landing.test.ts`
   - _Requirements: 7.1, 7.2, 7.3, 8.1, 8.2, 8.3, 9.1, 9.2, 9.3, 9.4, 9.5, 10.1, 10.2, 10.3_
 
-- [ ] 4. Final verification and commits (Phase 3)
+- [ ] 4. Final verification and commits (Phase 3) — verification done in Phase 1A; commits open
+  - Updated on 10 December 2026 (ROADMAP P2-8). The Verification_Chain ran as part of the Phase 1A Done Gate (results in `.kiro/notes/state.md`). The commits below are not made: this working copy has no git repository, and nothing is committed or pushed without the owner's approval. The commit grouping below is out of date (Phase 0 and Phase 1A changed the same files); the owner decides how to commit when the copy is back in a repository.
+  - Original plan, kept for the record:
   - Run the Verification_Chain: `npm run typecheck && npm run lint && npm test && npm run test:props && npm run test:hooks && npm run build`. Every step must exit 0. If a step fails, fix the code and run the chain again; never change files under `tests/properties/`
   - Confirm that the branch is `feat/production-hardening`, that `main` is still at `b2d0532`, and that `git diff --stat -- tests/properties` is empty
   - Update the State_Log with the Phase 2 changes and the Verification_Chain results before committing

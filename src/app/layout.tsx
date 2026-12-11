@@ -9,8 +9,8 @@ const archivo = Archivo({
 });
 
 export const metadata: Metadata = {
-  title: "DreadSheet",
-  description: "Client-side forensic fuzzer for .xlsx workbooks.",
+  title: "DreadSheet: find where your spreadsheet breaks",
+  description: "Find where your spreadsheet breaks and fix every copy of the formula. Runs in your browser; your .xlsx files are never uploaded.",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

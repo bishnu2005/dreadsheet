@@ -382,7 +382,12 @@ describe("defensive parsing", () => {
       "xl/pivotTables/pivotTable1.xml": "<pivotTableDefinition/>",
     });
     const { model } = expectLoaded(await loadWorkbook(bytes, "macro.xlsx"));
-    expect(model.warnings.map((w) => w.code)).toEqual(["DATE_1904", "VBA_PRESENT", "PIVOT_PRESENT"]);
+    // 1.6.0 (P0-1): the macros and the pivot table are also listed as parts a download will not include.
+    expect(model.warnings.map((w) => w.code)).toEqual(["DATE_1904", "VBA_PRESENT", "PIVOT_PRESENT", "EXPORT_OMITS_PARTS"]);
+    expect(model.omittedParts?.map((part) => [part.kind, part.count])).toEqual([
+      ["pivotTable", 1],
+      ["vbaProject", 1],
+    ]);
   });
 
   it("leaves the input ArrayBuffer and Uint8Array byte-for-byte unchanged", async () => {

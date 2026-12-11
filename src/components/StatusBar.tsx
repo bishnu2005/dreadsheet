@@ -20,9 +20,12 @@ interface Props {
 export default function StatusBar({ seedText, seedValid, seedLocked, lockedReason, onSeedText, sha256, narration, onAction }: Props) {
   return (
     <footer className="relative flex h-9 shrink-0 items-stretch border-t-2 border-ink text-xs">
-      <span className="flex shrink-0 items-center gap-1.5 border-r-2 border-ink bg-lime px-3 font-bold uppercase">
+      <span
+        className="flex shrink-0 items-center gap-1.5 border-r-2 border-ink bg-lime px-3 font-bold uppercase"
+        title="Your files never leave this browser: no uploads, no accounts, no analytics. Check it yourself in DevTools → Network."
+      >
         <ShieldCheck size={14} aria-hidden />
-        Local only · No network
+        Local only · No uploads
       </span>
       <div role="status" aria-live="polite" className="flex min-w-0 flex-1 items-center gap-2 px-3">
         <span className="min-w-0 truncate font-semibold" title={narration.text}>

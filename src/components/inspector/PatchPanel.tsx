@@ -5,7 +5,9 @@ import type { ReactNode } from "react";
 import type { CellKey, PatchProposal, VerificationReceipt } from "@/core/contracts";
 import type { PatchCandidate } from "@/worker/protocol";
 import { type ExportReadiness, familyCoverageText, isVerified, nameRules, ruleIdsText, verifyFailureText, withOriginRules } from "../audit-state";
+import { omittedSentence } from "../download-gate";
 import { formatCount, formatMs, formatScalar } from "../format";
+import { DownloadAnyway, OmittedPartsList } from "../OmittedParts";
 import { cellTitle } from "../labels";
 import type { ExportState, FuzzResult, PatchCoverage, VerifyState } from "../types";
 import type { WorkbookView } from "../workbook-view";
@@ -34,8 +36,13 @@ interface Props {
   readonly onVerify: (patchId: string) => void;
   readonly onCancelVerify: (patchId: string) => void;
   readonly onVerifyAll: () => void;
+  /** Download pressed: downloads at once, or asks "Download anyway" first when the copy omits parts (P0-1). */
   readonly onExport: () => void;
   readonly onCancelExport: () => void;
+  /** True while the export waits for "Download anyway": the copy will not include `view.omittedParts`. */
+  readonly confirmingExport: boolean;
+  readonly onConfirmExport: () => void;
+  readonly onDismissConfirm: () => void;
 }
 
 type Proof = "passed" | "failed" | "not reached";
@@ -248,6 +255,8 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
         </ul>
       ) : null}
 
+      {/* P0-1: what the download leaves out, named before the button is pressed. */}
+      {props.confirmingExport ? null : <OmittedPartsList parts={view.omittedParts} id="export-omitted" />}
       <div className="flex flex-wrap items-center gap-3">
         {toVerify > 0 ? (
           <button type="button" onClick={props.onVerifyAll} disabled={props.busy} aria-describedby={props.busy ? "patch-busy" : undefined} className={BUTTON_SECONDARY}>
@@ -258,8 +267,10 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
         <button
           type="button"
           onClick={props.onExport}
-          disabled={props.busy || !readiness.ready}
-          aria-describedby={!readiness.ready ? "export-blocked" : props.busy ? "patch-busy" : undefined}
+          disabled={props.busy || !readiness.ready || props.confirmingExport}
+          aria-describedby={
+            !readiness.ready ? "export-blocked" : props.busy ? "patch-busy" : view.omittedParts.length > 0 && !props.confirmingExport ? "export-omitted" : undefined
+          }
           className={coverage.verdict === "verified" ? BUTTON_PRIMARY : BUTTON_SECONDARY}
         >
           <Download size={14} aria-hidden />
@@ -277,6 +288,15 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
           </button>
         ) : null}
       </div>
+      {props.confirmingExport ? (
+        <DownloadAnyway
+          parts={view.omittedParts}
+          what={fileName}
+          onConfirm={props.onConfirmExport}
+          onCancel={props.onDismissConfirm}
+          busyReason={props.busy ? (props.busyReason ?? "Wait for the current job to finish.") : undefined}
+        />
+      ) : null}
       {running?.stage !== undefined ? (
         <p className="text-xs font-semibold" role="status">
           {running.stage.stage} ({running.stage.done + 1} of {running.stage.total})
@@ -358,6 +378,11 @@ function ExportReport({
           </button>
         ))}
       </p>
+      {state.omittedParts.length > 0 ? (
+        <p className="font-semibold text-ink" data-testid="receipt-omitted">
+          {omittedSentence(state.omittedParts, "after")} You chose Download anyway; the receipt records the same list.
+        </p>
+      ) : null}
       <TechnicalDetails>
         <dt className="text-pencil">Rules re-checked</dt>
         <dd className="font-semibold">
@@ -367,6 +392,12 @@ function ExportReport({
         <dd className="font-semibold">{coverage.seed}</dd>
         <dt className="text-pencil">Patched SHA-256</dt>
         <dd className="font-semibold break-all">{receipt?.patchedSha256 ?? "none"}</dd>
+        {receipt?.omittedParts !== undefined ? (
+          <>
+            <dt className="text-pencil">Not included</dt>
+            <dd className="font-semibold break-all">{receipt.omittedParts.flatMap((part) => part.parts).join(", ")}</dd>
+          </>
+        ) : null}
       </TechnicalDetails>
     </div>
   );

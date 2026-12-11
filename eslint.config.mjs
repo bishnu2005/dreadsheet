@@ -8,6 +8,10 @@ const eslintConfig = defineConfig([
   {
     rules: {
       "@typescript-eslint/no-explicit-any": "error",
+      // Pages link with plain <a href> on purpose: a next/link <Link> fetches the next page's data,
+      // which the Content-Security-Policy (connect-src 'none', vercel.json) blocks. Enforced the other
+      // way round by tests/unit/privacy-claims.test.ts ("links pages with plain anchors").
+      "@next/next/no-html-link-for-pages": "off",
     },
   },
   {

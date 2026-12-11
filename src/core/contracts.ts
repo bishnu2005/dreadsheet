@@ -13,7 +13,10 @@
  * - Workbook bytes cross the worker boundary as ArrayBuffer (transferable).
  */
 
-export const CONTRACTS_VERSION = "1.5.0" as const;
+// 1.6.0 (Phase 0 P0-1) added the EXPORT_OMITS_PARTS warning, `OmittedPart`,
+// and the optional `omittedParts` of WorkbookModel and VerificationReceipt.
+// Every 1.5.0 shape is unchanged.
+export const CONTRACTS_VERSION = "1.6.0" as const;
 
 // ---------------------------------------------------------------------------
 // Limits and fixed settings
@@ -138,12 +141,48 @@ export type WorkbookWarningCode =
   | "EXTERNAL_LINK"
   | "VBA_PRESENT"
   | "PIVOT_PRESENT"
-  | "DATE_1904";
+  | "DATE_1904"
+  /**
+   * Added in 1.6.0. The workbook holds parts a copy written by DreadSheet
+   * cannot keep (ExcelJS rewrites the whole package): `WorkbookModel.omittedParts`
+   * lists them, and the message names them in words.
+   */
+  | "EXPORT_OMITS_PARTS";
 
 export interface WorkbookWarning {
   readonly code: WorkbookWarningCode;
   readonly message: string;
   readonly cell?: CellRef;
+}
+
+/**
+ * Added in 1.6.0. Kinds of package content ExcelJS 4.4 drops when it writes
+ * a workbook back, found by exporting a workbook that holds each one:
+ * charts, drawing shapes (text boxes, connectors, groups), pictures it does
+ * not read (in headers, groups, or absolute anchors), pivot tables and their
+ * data caches, slicers, timelines, threaded comments, form and ActiveX
+ * controls, and the VBA project. Pictures in cell-anchored drawings and
+ * legacy notes are written back and never listed.
+ */
+export type OmittedPartKind =
+  | "chart"
+  | "shape"
+  | "image"
+  | "pivotTable"
+  | "pivotCache"
+  | "slicer"
+  | "timeline"
+  | "threadedComment"
+  | "formControl"
+  | "vbaProject";
+
+/** Added in 1.6.0. Content of one kind that a copy written by DreadSheet does not include. */
+export interface OmittedPart {
+  readonly kind: OmittedPartKind;
+  /** How many: charts, shapes, pictures, pivot tables, caches, slicers, timelines, comment threads, controls; 1 for the VBA project. */
+  readonly count: number;
+  /** The package parts that hold them, as stored (e.g. "xl/charts/chart1.xml"), sorted. */
+  readonly parts: readonly string[];
 }
 
 export interface WorkbookModel {
@@ -157,6 +196,11 @@ export interface WorkbookModel {
   readonly nonEmptyCellCount: number;
   readonly formulaCount: number;
   readonly warnings: readonly WorkbookWarning[];
+  /**
+   * Added in 1.6.0. What a copy written by DreadSheet will not include, one
+   * entry per kind in `OmittedPartKind` order; absent when it keeps everything.
+   */
+  readonly omittedParts?: readonly OmittedPart[];
 }
 
 // ---------------------------------------------------------------------------
@@ -424,6 +468,12 @@ export interface VerificationReceipt {
    * 0, and cells that read them). Only a family patch may change these.
    */
   readonly loadedErrorsFixed?: readonly CellKey[];
+  /**
+   * Added in 1.6.0. Set on export when the written copy does not include
+   * content of the source workbook (`WorkbookModel.omittedParts`): the same
+   * list the analyst confirmed with "Download anyway".
+   */
+  readonly omittedParts?: readonly OmittedPart[];
 }
 
 // ---------------------------------------------------------------------------

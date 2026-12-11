@@ -3,17 +3,17 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "predev": "node scripts/copy-fixtures.mjs",
     "dev": "next dev --webpack",
-    "prebuild": "node scripts/copy-fixtures.mjs",
     "build": "next build --webpack",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --project=!scale",
     "test:props": "vitest run tests/properties",
+    "test:scale": "vitest run --project=scale",
     "stub": "tsx tools/run-dreadsheet.ts --mode stub",
     "fixtures": "tsx tools/generate-fixtures.ts",
     "stress-workbooks": "tsx tools/generate-stress-workbooks.ts",
+    "demo-workbook": "tsx tools/generate-demo-workbook.ts",
     "test:hooks": "node scripts/hooks/selftest.mjs"
   },
   "dependencies": {

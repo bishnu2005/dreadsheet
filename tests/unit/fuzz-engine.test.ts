@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import * as ExcelJS from "exceljs";
 import * as fc from "fast-check";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type CellKey,
   type CellRef,
@@ -27,6 +27,7 @@ import {
   runFuzzJob,
 } from "../../src/core/fuzz-engine";
 import { type HfInstance, toScalar } from "../../src/core/hf-parity";
+import { type RunBudget, runBudget, setRunBudget } from "../../src/core/run-budget";
 import { isLoadError, type LoadResult, loadWorkbook } from "../../src/core/workbook-adapter";
 
 // Pass-through wrappers around fast-check so tests can see how the engine calls it
@@ -57,6 +58,20 @@ beforeEach(() => {
   spy.limits.length = 0;
   spy.limitOverride = undefined;
 });
+
+/**
+ * tests/setup/run-budget.ts runs every test under the run-count budget (Requirement 11.13); the tests of the
+ * time-limit mechanics themselves select the wall-clock budget the browser UI uses.
+ */
+function underWallClock(): void {
+  let previous: RunBudget = "runCount";
+  beforeEach(() => {
+    previous = setRunBudget("wallClock");
+  });
+  afterEach(() => {
+    setRunBudget(previous);
+  });
+}
 
 const FIXTURES_DIR = path.resolve(process.cwd(), "fixtures");
 const clock = () => "1970-01-01T00:00:00.000Z";
@@ -207,6 +222,8 @@ describe("time limits (Req 11.12, 11.13)", () => {
 });
 
 describe("fc.check calls (Req 11.1)", () => {
+  underWallClock();
+
   it("calls fc.check once per rule with seed, numRuns, VeryVerbose, and the time-limit plugin", async () => {
     const { loaded, cfg } = await fixtureJob(RUNWAY, RUNWAY_DOMAINS, undefined, { seed: 99, numRuns: 50 });
     run(loaded, cfg);
@@ -499,7 +516,34 @@ describe("determinism (Req 11.11)", () => {
   });
 });
 
+describe("run-count budget (Req 11.13)", () => {
+  it("is the budget every test runs under", () => {
+    expect(runBudget()).toBe("runCount");
+  });
+
+  it("calls fc.check without the time-limit plugin, so the run count alone bounds each rule", async () => {
+    const { loaded, cfg } = await fixtureJob(RUNWAY, RUNWAY_DOMAINS, undefined, { seed: 99, numRuns: 50 });
+    run(loaded, cfg);
+    expect(spy.checkParams).toHaveLength(2);
+    for (const params of spy.checkParams) {
+      expect(params).toStrictEqual({ seed: 99, numRuns: 50, verbose: fc.VerbosityLevel.VeryVerbose, plugins: [] });
+    }
+    expect(spy.limits).toStrictEqual([]);
+  });
+
+  it("is never interrupted, even with a time limit of 0 ms", async () => {
+    const { loaded, cfg } = await fixtureJob(EDGE, EDGE_DOMAINS, undefined, { timeLimitMs: 0 });
+    const summary = run(loaded, cfg);
+    expect(summary.interrupted).toBe(false);
+    // Every configured rule finished: it either held for its runs or has a counterexample.
+    const reported = new Set([...summary.passedRuleIds, ...summary.failures.map((f) => f.ruleId)]);
+    expect(cfg.rules.map((r) => r.id).filter((id) => !reported.has(id))).toEqual([]);
+  });
+});
+
 describe("interruption (Req 11.10, 11.14-11.18)", () => {
+  underWallClock();
+
   const texts = [
     "THE RunwayMonths SHALL have no errors",
     "WHEN OpEx > Revenue THE RunwayMonths SHALL be >= 0",

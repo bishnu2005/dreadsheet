@@ -12,7 +12,7 @@ import { DreadsheetWorkerClient, WorkerRequestError } from "../../src/worker/cli
 import type { WorkerRequestMessage, WorkerResponseMessage } from "../../src/worker/protocol";
 import { Session, SessionError } from "../../src/worker/session";
 
-const sample = (name: string): OpenItem => ({ fileName: name, source: { kind: "sample", name } });
+const sample = (name: string): OpenItem => ({ fileName: name, source: { kind: "demo" } });
 
 function ids(state: TabsState): string[] {
   return state.tabs.map((tab) => (tab.kind === "workbook" ? `${tab.id}:${tab.fileName}` : `${tab.id}:blank`));
@@ -35,6 +35,12 @@ describe("tab bar", () => {
     expect(refused[0]).toMatch(/^model\.xlsm: .*save a copy as \.xlsx/i);
     expect(refused.join(" ")).toMatch(/old\.xls: /);
     expect(refused.join(" ")).toMatch(/data\.csv: /);
+  });
+
+  it("refuses any other file type (a drop of a PDF or an image) with one clear sentence", () => {
+    const { accepted, refused } = screenFiles([sample("report.pdf"), sample("photo.png")]);
+    expect(accepted).toEqual([]);
+    expect(refused).toEqual(["report.pdf is not an .xlsx workbook. Only .xlsx files are read.", "photo.png is not an .xlsx workbook. Only .xlsx files are read."]);
   });
 
   it("fills the blank new-tab page in place, and reuses it instead of adding a second blank", () => {

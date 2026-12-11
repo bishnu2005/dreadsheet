@@ -57,12 +57,15 @@ const CASES = [
   ["guard-shell.mjs", shell("git reset --soft HEAD~1"), 0],
 ];
 
+// Every case, the scan included, logs to a temporary file so a failure never writes the real audit log.
+const env = { ...process.env, DREADSHEET_HOOK_AUDIT_LOG: path.join(tmpdir(), "dreadsheet-hook-selftest.log") };
+
 let failed = 0;
 for (const [script, event, expected] of CASES) {
   const result = spawnSync(process.execPath, [path.join(DIR, script)], {
     input: JSON.stringify(event),
     encoding: "utf8",
-    env: { ...process.env, DREADSHEET_HOOK_AUDIT_LOG: path.join(tmpdir(), "dreadsheet-hook-selftest.log") },
+    env,
   });
   const ok = result.status === expected;
   if (!ok) failed++;
@@ -73,6 +76,7 @@ for (const [script, event, expected] of CASES) {
 const scan = spawnSync(process.execPath, [path.join(DIR, "check-core-boundary.mjs"), "--scan"], {
   input: "{}",
   encoding: "utf8",
+  env,
 });
 console.log(`${scan.status === 0 ? "ok  " : "FAIL"} check-core-boundary.mjs --scan on current src/core exit=${scan.status}`);
 if (scan.status !== 0) failed++;

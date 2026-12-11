@@ -602,9 +602,9 @@ export function verifyFailureText(receipt: VerificationReceipt, sentenceOf: (rul
   return `The fixed formula still breaks ${name}${drop}.`;
 }
 
-const PROMINENT_CODES: ReadonlySet<WorkbookWarning["code"]> = new Set(["VBA_PRESENT", "DATE_1904", "PIVOT_PRESENT"]);
+const PROMINENT_CODES: ReadonlySet<WorkbookWarning["code"]> = new Set(["VBA_PRESENT", "DATE_1904", "PIVOT_PRESENT", "EXPORT_OMITS_PARTS"]);
 
-/** Load warnings shown as a banner, not only in the collapsed list: macros, 1904 dates, pivot tables. */
+/** Load warnings shown as a banner, not only in the collapsed list: macros, 1904 dates, pivot tables, parts a download leaves out. */
 export function prominentNotices(warnings: readonly WorkbookWarning[]): string[] {
   return warnings.filter((warning) => PROMINENT_CODES.has(warning.code)).map((warning) => warning.message);
 }

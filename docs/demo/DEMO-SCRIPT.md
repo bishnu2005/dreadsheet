@@ -21,7 +21,7 @@ Three libraries that were never meant to talk to each other are stitched into on
 | Skeleton | **ExcelJS** | Opens the real `.xlsx`, and writes the patched one back | Drop the file; "Download verified .xlsx" |
 | Brain | **HyperFormula** | Recalculates all 5,009 formulas in the browser and compares each with the value Excel saved | Toolbar: `VERIFIED 5,007 · DIVERGENT 2` |
 | Nervous system | **fast-check** | Throws 30,012 test inputs at the rules, then shrinks a failure to the smallest example | "What breaks it" tab |
-| Stitches | **Web Worker + one frozen contract** (`src/core/contracts.ts`) | Lets three incompatible data models speak one language, off the main thread | The grid never freezes; zero network |
+| Stitches | **Web Worker + one frozen contract** (`src/core/contracts.ts`) | Lets three incompatible data models speak one language, off the main thread | The grid never freezes; files never leave the browser |
 | The lab | **Kiro**: specs, steering, hooks | Kept the pure core pure, protected the property tests, and verified every task | `.kiro/` folder at the end |
 
 ## What is inside `demo-excelsheet.xlsx`
@@ -43,7 +43,7 @@ Verified numbers:
 - **Audit:** 3 of 6 suggested rules break (4 problems with the custom rule) in about 0.3 s.
 - **Fixes and export:** Verify all fixes everything in under 0.5 s, and the export is `demo-excelsheet.verified.xlsx`.
 - **Re-audit of the export:** "No break found in 6 rules".
-- **Network:** 0 requests after page load. **Console:** 0 errors.
+- **Network:** no request carries workbook data; in the verified run a drag-and-drop added no request after the page loaded. **Console:** 0 errors.
 
 ## Before you record
 
@@ -63,7 +63,7 @@ Verified numbers:
 | 1:00 – 1:20 | `02 LOGIC RULES` kholo. Suggested rules dikhao. New rule mein: Output = **RunwayMonths B5**, condition = **not drop below**, value **0** → **ADD RULE**. | "Next, Logic Rules. DreadSheet wrote these rules itself, in plain English, from the formulas: runway, payment and IRR must never show an error. I can add my own business rule too: runway must never drop below zero. These sentences compile into properties that fast-check can attack." |
 | 1:20 – 1:45 | Header mein **START AUDIT** dabao. Status: "4 problems found · 3 fixes ready to verify". `03 WHAT BREAKS IT` kholo → **RunwayMonths B5** chip dabao. Grid mein "WHAT-IF" cells aur red `#DIV/0!` dikhao, panel mein *Test value vs Your value* table aur "How the break travels". | "Start audit. fast-check fires thirty thousand test inputs inside a Web Worker, and in about three hundred milliseconds it breaks three formulas. Here is the smallest example: when revenue equals OpEx, burn becomes zero and runway divides by zero. The grid marks these as what-if test values, with my real numbers right next to them, so nobody confuses a test with the file." |
 | 1:45 – 2:15 | `04 PATCH & EXPORT` kholo. **Project IRR E2** pe click karo, fixed formula dikhao. **VERIFY ALL (3)** dabao → "FIXED 4 OF 4 PROBLEMS · ALL VERIFIED". **RunwayMonths B5** pe click karo: grid mein green "FIXED 0.0", aur do proofs padho. **DOWNLOAD VERIFIED .XLSX** dabao. | "Now the fix. No lazy IFERROR blanket: for IRR it writes a targeted sign-change guard, and the runway guard covers both of my rules at once. Verify all runs two proofs per fix: the break can no longer happen across ten thousand new tests, and my current numbers stay exactly the same. Then ExcelJS writes the patched workbook, and DreadSheet re-opens its own download and re-audits it before handing it over." |
-| 2:15 – 2:30 | Downloads se `demo-excelsheet.verified.xlsx` ko wapas grid pe drop karo → **START AUDIT** → status "No break found in 6 rules." Network tab: still 0. (Time ho to `Transactions` tab pe row 5,000 tak scroll.) | "And the proof: I drop the fixed file back in and audit it. No break found, and still zero network requests." |
+| 2:15 – 2:30 | Downloads se `demo-excelsheet.verified.xlsx` ko wapas grid pe drop karo → **START AUDIT** → status "No break found in 6 rules." Network tab: still 0. (Time ho to `Transactions` tab pe row 5,000 tak scroll.) | "And the proof: I drop the fixed file back in and audit it. No break found, and the Network tab still shows nothing leaving the browser." |
 | 2:30 – 2:50 | Kiro IDE: `.kiro/specs/01-engine-core` (requirements → design → tasks), `.kiro/steering/`, `.kiro/hooks/`. Terminal: 545 tests + 34 hook checks passing. | "Kiro is the lab that made this monster possible. The spec took the engine from requirements to design to tasks. Steering kept each engine's quirks in context only when Kiro touched that code. And hooks guarded the stitches: one keeps the core pure, so the same engine runs in the worker, in tests and on the command line; another forbids weakening a property test, so fix the code, not the property; and every spec task ends with a typecheck and the full test suite. 545 tests and 34 hook checks, all green. DreadSheet: software-grade testing for Excel, stitched together with Kiro." |
 
 ## What to say about Kiro (for the write-up and Q&A)

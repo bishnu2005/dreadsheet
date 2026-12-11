@@ -39,7 +39,10 @@ main thread can import it without pulling the engine into the page bundle.
 
 Every workbook tab creates one `DreadsheetWorkerClient` (`src/worker/client.ts`), which creates one
 dedicated worker from `dreadsheet.worker.ts`. Webpack emits the worker and its ExcelJS and HyperFormula
-chunks as separate same-origin files; they load when the first workbook opens.
+chunks as separate same-origin files; they load when the first workbook opens. The editor
+(`WorkbookWorkspace`) is a chunk of its own too (`src/components/workspace-chunk.ts`), so the start page
+does not load or run it: it loads on hover, focus, or a drag, or when a workbook opens, and a failure
+to load is reported on the start page.
 
 - **Requests run one at a time.** The worker chains requests (`LOAD_WORKBOOK`, `COMPILE_RULES`,
   `RUN_FUZZ`, `VERIFY_PATCH`, `EXPORT_XLSX`, `EXPORT_EDITED`, `SET_CELLS`, `REBASE`) on a promise
@@ -135,10 +138,18 @@ HyperFormula instance then).
 ## Audit, verification, and export in the worker
 
 - **Load:** the package is checked before parsing (`workbook-signature.ts` refuses encrypted, `.xls`,
-  `.xlsb`, Word, PowerPoint, text, and empty files with plain messages; `workbook-census.ts` counts
-  sheets and cells from the XML and refuses files over the limits). ExcelJS parses; HyperFormula is
-  built with the Excel-parity configuration; every formula's cached value is compared to the engine's
-  (Trust Ledger). Then the Structural Scan, the dependency graph, input detection, and suggested rules.
+  `.xlsb`, Word, PowerPoint, text, and empty files with plain messages). `zip-limits.ts` then reads the
+  zip's central directory (with ZIP64) and refuses a declared expansion over the limits, and counts the
+  inflated bytes as every part is streamed, so a zip bomb is stopped before it is unpacked; every later
+  read of a part goes through the same counter. `workbook-census.ts` counts sheets and cells from the
+  XML, refuses files over the limits, and lists what a download cannot keep (`export-loss.ts`, below).
+  ExcelJS parses; HyperFormula is built with the Excel-parity configuration (a half-built instance is
+  destroyed when the build throws); every formula's cached value is compared to the engine's (Trust
+  Ledger). Then the Structural Scan, the dependency graph, input detection, and suggested rules.
+- **Load failures** are classified in `load-failure.ts`: too large to unpack (an expansion limit, or
+  an out-of-memory error), damaged packed data, a damaged XML part named in words with the first
+  problem found, or a fault in DreadSheet (`INTERNAL`, with a one-line `DS-LOAD-READ` /
+  `DS-LOAD-CHECK` diagnostic carrying the contracts version). Library text never reaches the user.
 - **Audit:** one seeded fast-check run per rule (seed 4242 in demo mode), shrinking failures and
   recording the shrink path.
 - **Verify:** a proposed guard is written into every copy of the formula (same relative formula in a
@@ -151,6 +162,64 @@ HyperFormula instance then).
   again and every audited rule is fuzzed again with the audit's seed and runs. The file is named
   `.verified.xlsx`, `.patched.xlsx` (parity warning only), or `.partially-patched.xlsx` from what that
   re-check finds, and it is refused when a rule that held in the audit breaks on the written file.
+- **Export honesty (contracts 1.6.0):** ExcelJS rewrites the whole package and drops parts its model
+  has no place for. `export-loss.ts` lists them at load as `WorkbookModel.omittedParts` (charts,
+  drawing shapes, absolutely anchored pictures, pivot tables and caches, slicers, timelines, threaded
+  comments, form controls, the VBA project), with an `EXPORT_OMITS_PARTS` load warning; a test checks
+  the list against what an export actually drops. The UI shows "This copy will not include: …" before
+  either download and waits for "Download anyway" (`download-gate.ts`, `OmittedParts.tsx`); the
+  export receipts carry the same `omittedParts`.
+- **Fuzz budget:** `run-budget.ts` holds the process-wide budget. The browser uses `wallClock`: plans
+  are sized from a measured pilot and each `fc.check` is cut off by `fc.interruptAfterTimeLimit`.
+  Vitest sets `runCount` (`tests/setup/run-budget.ts`): plans are sized from a fixed nominal cost per
+  test and no time limit is installed, so test results do not depend on machine speed (Requirement
+  11.13 as amended in Phase 0). Whole-workbook suites have Vitest lanes of their own (`heavy`,
+  `stress`) with longer timeouts, and they run in parallel with the rest. The property suite keeps
+  its own wall-clock limit per property, so it runs first, alone, before the other lanes start.
+
+## Privacy and response headers
+
+The app sends no workbook data anywhere: `src/` calls no network API at all (no `fetch`, XHR,
+beacon, WebSocket, or EventSource), there is no analytics or sign-in package, and `vercel.json` sends
+a Content-Security-Policy on every route with `connect-src 'none'` (Phase 1A), `form-action 'none'`,
+and no third-party host, plus `nosniff`, `Referrer-Policy: no-referrer`, a deny-all
+`Permissions-Policy`, and `Cross-Origin-Opener-Policy: same-origin`.
+`tests/unit/privacy-claims.test.ts` checks all of this. `node scripts/serve-out.mjs` serves the built
+`out/` with the same headers for a local browser check. (`next.config.ts` cannot set headers with
+`output: 'export'`; the hosting config does.)
+
+Two consequences of `connect-src 'none'`:
+
+- **Try Demo** (`src/components/demo-workbook.ts`) loads `demo/saas-operating-model.xlsx` through a
+  dynamic `import()`. A webpack rule in `next.config.ts` inlines `.xlsx` imports as base64 `data:` URLs,
+  so the workbook arrives as a script chunk (allowed by `script-src 'self'`) and is decoded with
+  `atob`, never fetched. The chunk loads only when the pointer or focus reaches Try Demo, and the same
+  moment starts a spare worker (`prewarmWorker` in `src/worker/client.ts`) so the worker's start-up
+  overlaps the click. `tools/generate-demo-workbook.ts` writes the workbook deterministically
+  (`npm run demo-workbook`); `tests/unit/demo-workbook.test.ts` checks it.
+- **Page links are plain `<a href>`.** A `next/link` `<Link>` fetches the next page's data, which the
+  policy blocks; the ESLint rule that asks for `<Link>` is off, and the privacy test fails on any
+  `next/link` import. The storefront pages (`/pricing`, `/terms`, `/privacy`, `/refund`) are static
+  Server Components; their settings, including the Paddle hosted checkout links once Paddle approves,
+  live in `src/components/site/storefront.ts`, the one source file allowed to name an `https://`
+  address. Checkout is a link that leaves the site: no Paddle script loads on a DreadSheet page.
+
+## Links to other workbooks on export
+
+ExcelJS 4.4 drops `xl/externalLinks/*` and the workbook's `<externalReferences>` when it writes a
+package, but keeps every formula and defined name that points through them (`[1]Rates!B2`), so an
+export used to point at links it no longer had. `src/core/external-links.ts` reads the links from the
+source package before the ExcelJS load, and the exporter puts them back into the written package: the
+same parts, part relationships, content types, and list order, with the relationship type and
+namespace copied from the source (`tests/unit/external-links.test.ts`).
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push and pull request. A guard job
+(`scripts/ci/guard-locked.mjs`) fails when `tests/properties/` changes or `.kiro/hook-audit.log` is
+committed; then typecheck, lint, `npm test`, `npm run test:props`, the hook self-test, and the
+webpack build run. CI replaces the Kiro hooks as the gate; `.kiro/specs/` is kept as history and new
+work is tracked in `docs/ROADMAP.md`.
 
 ## Limits and measured cost
 

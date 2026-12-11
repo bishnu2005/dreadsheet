@@ -7,29 +7,33 @@
  * every tab's state, an inactive tab renders nothing, and closing a tab
  * terminates its worker, which frees that workbook's memory.
  *
- * Files open from the picker, the sample menu, or a drop anywhere on the
- * page; several dropped files open in several tabs.
+ * Files open from Browse files, from Try Demo, or from a drop anywhere in the
+ * window; several dropped files open in several tabs.
  */
 import { TriangleAlert, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { DEMO_FILE_NAME } from "./demo-workbook";
 import Landing from "./landing/Landing";
 import { closeTab as closeTabIn, newBlankTab, NO_TABS, type OpenItem, openTabs, screenFiles, selectTab, type TabsState } from "./tab-state";
 import type { InspectorTab, Notice, TabSummary } from "./types";
 import WorkbookTabs from "./WorkbookTabs";
-import WorkbookWorkspace from "./WorkbookWorkspace";
+import { loadWorkspace, preloadWorkspace, type WorkspaceView } from "./workspace-chunk";
 
-const PREFERRED_SAMPLE = "saas-runway.xlsx";
+function carriesFiles(event: DragEvent): boolean {
+  return event.dataTransfer?.types.includes("Files") === true;
+}
 
-export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonly string[] }) {
+export default function DreadSheetApp() {
   const [tabState, setTabState] = useState<TabsState>(NO_TABS);
   const { tabs, activeId } = tabState;
   const [summaries, setSummaries] = useState<Readonly<Record<string, TabSummary>>>({});
   const [notice, setNotice] = useState<Notice>();
   const [dragging, setDragging] = useState(false);
+  /** The workbook editor, once its script chunk has loaded (workspace-chunk.ts). In an object, as React calls a bare function passed to a state setter. */
+  const [editor, setEditor] = useState<{ readonly View: WorkspaceView }>();
   const fileInputRef = useRef<HTMLInputElement>(null);
   /** Where the picked files go: a blank tab to fill, and the inspector tab to open. */
   const pendingRef = useRef<{ into?: string; openTab?: InspectorTab }>({});
-  const defaultSample = fixtures.includes(PREFERRED_SAMPLE) ? PREFERRED_SAMPLE : fixtures[0];
 
   /** Opens workbooks in new tabs; the first one replaces the blank tab `into`, when given. */
   const open = useCallback((items: readonly OpenItem[], into?: string, openTab?: InspectorTab) => {
@@ -59,15 +63,13 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
     [open, activeTab, summaries],
   );
 
-  const openSample = useCallback((name: string, openTab?: InspectorTab) => open([{ fileName: name, source: { kind: "sample", name } }], blankTarget, openTab), [open, blankTarget]);
+  // The demo opens on Logic Rules: its suggested rules are ticked, one press of Start audit away.
+  const openDemo = useCallback(() => open([{ fileName: DEMO_FILE_NAME, source: { kind: "demo" } }], blankTarget, "rules"), [open, blankTarget]);
 
-  const pickFiles = useCallback(
-    (openTab?: InspectorTab) => {
-      pendingRef.current = { ...(blankTarget === undefined ? {} : { into: blankTarget }), ...(openTab === undefined ? {} : { openTab }) };
-      fileInputRef.current?.click();
-    },
-    [blankTarget],
-  );
+  const pickFiles = useCallback(() => {
+    pendingRef.current = blankTarget === undefined ? {} : { into: blankTarget };
+    fileInputRef.current?.click();
+  }, [blankTarget]);
 
   const newTab = useCallback(() => setTabState((prev) => newBlankTab(prev)), []);
 
@@ -91,6 +93,27 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
     [closeTab],
   );
 
+  // The first workbook tab waits for the editor's script chunk, unless a hover or a drag loaded it already.
+  const needsEditor = editor === undefined && tabs.some((tab) => tab.kind === "workbook");
+  useEffect(() => {
+    if (!needsEditor) return;
+    let cancelled = false;
+    loadWorkspace().then(
+      (View) => {
+        if (!cancelled) setEditor({ View });
+      },
+      () => {
+        if (cancelled) return;
+        // No workbook is open yet, so nothing is lost by going back to the start page.
+        setTabState(NO_TABS);
+        setNotice({ tone: "error", text: "The workbook editor did not load. Check your connection, then open the file again." });
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [needsEditor]);
+
   const onSummary = useCallback((id: string, summary: TabSummary) => {
     setSummaries((prev) => (prev[id] === summary ? prev : { ...prev, [id]: summary }));
   }, []);
@@ -106,22 +129,51 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
     return () => window.removeEventListener("beforeunload", warn);
   }, [unsaved]);
 
-  const dropProps = {
-    onDragOver: (event: React.DragEvent<HTMLDivElement>) => {
-      if (!event.dataTransfer.types.includes("Files")) return;
-      event.preventDefault();
+  // Window-level drop guard (P1-5). Listening on the window in the capture phase catches a file
+  // dropped anywhere (the grid, a dialog, the page margin) before any element sees it, so the
+  // browser never navigates away to the file; the overlay shows while files are over the window.
+  const dropRef = useRef<(files: readonly File[]) => void>(() => undefined);
+  useEffect(() => {
+    dropRef.current = (files) => openFiles(files, blankTarget);
+  }, [openFiles, blankTarget]);
+  useEffect(() => {
+    // dragenter and dragleave fire for every element crossed; the window is left when they balance.
+    let depth = 0;
+    const onEnter = (event: DragEvent) => {
+      if (!carriesFiles(event)) return;
+      depth += 1;
       setDragging(true);
-    },
-    onDragLeave: (event: React.DragEvent<HTMLDivElement>) => {
-      if (event.relatedTarget === null || !event.currentTarget.contains(event.relatedTarget as Node)) setDragging(false);
-    },
-    onDrop: (event: React.DragEvent<HTMLDivElement>) => {
+      preloadWorkspace();
+    };
+    const onOver = (event: DragEvent) => {
+      if (!carriesFiles(event)) return;
       event.preventDefault();
+      if (event.dataTransfer !== null) event.dataTransfer.dropEffect = "copy";
+    };
+    const onLeave = (event: DragEvent) => {
+      if (!carriesFiles(event)) return;
+      depth = Math.max(0, depth - 1);
+      if (depth === 0) setDragging(false);
+    };
+    const onDrop = (event: DragEvent) => {
+      if (!carriesFiles(event)) return;
+      event.preventDefault();
+      depth = 0;
       setDragging(false);
-      const files = [...event.dataTransfer.files];
-      if (files.length > 0) openFiles(files, blankTarget);
-    },
-  };
+      const files = [...(event.dataTransfer?.files ?? [])];
+      if (files.length > 0) dropRef.current(files);
+    };
+    window.addEventListener("dragenter", onEnter, true);
+    window.addEventListener("dragover", onOver, true);
+    window.addEventListener("dragleave", onLeave, true);
+    window.addEventListener("drop", onDrop, true);
+    return () => {
+      window.removeEventListener("dragenter", onEnter, true);
+      window.removeEventListener("dragover", onOver, true);
+      window.removeEventListener("dragleave", onLeave, true);
+      window.removeEventListener("drop", onDrop, true);
+    };
+  }, []);
 
   const input = (
     <input
@@ -141,6 +193,12 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
     />
   );
 
+  const overlay = dragging ? (
+    <div data-testid="drop-overlay" className="pointer-events-none fixed inset-3 z-[60] flex items-center justify-center border-4 border-dashed border-ink bg-lime/60">
+      <span className="nb ds-display bg-paper px-6 py-3 text-2xl">{tabs.length === 0 ? "Drop .xlsx to open" : "Drop .xlsx to open in a new tab"}</span>
+    </div>
+  ) : null;
+
   const banner =
     notice === undefined ? null : (
       <div
@@ -157,58 +215,45 @@ export default function DreadSheetApp({ fixtures }: { readonly fixtures: readonl
 
   if (tabs.length === 0) {
     return (
-      <div {...dropProps}>
+      <div>
         {input}
-        <Landing
-          fixtures={fixtures}
-          defaultSample={defaultSample}
-          error={notice?.tone === "error" ? notice.text : undefined}
-          dragging={dragging}
-          embedded={false}
-          onUpload={pickFiles}
-          onSample={openSample}
-        />
+        <Landing error={notice?.tone === "error" ? notice.text : undefined} embedded={false} onUpload={pickFiles} onDemo={openDemo} />
+        {overlay}
       </div>
     );
   }
 
   return (
-    <div className="flex h-screen min-h-0 flex-col bg-paper text-ink" {...dropProps}>
+    <div className="flex h-screen min-h-0 flex-col bg-paper text-ink">
       {input}
       <WorkbookTabs tabs={tabs} activeId={activeId} summaries={summaries} onSelect={setActiveId} onClose={closeTab} onNew={newTab} />
       {banner}
       <div className="relative flex min-h-0 flex-1 flex-col">
         {tabs.map((tab) =>
           tab.kind === "workbook" ? (
-            <WorkbookWorkspace
-              key={tab.id}
-              entry={tab}
-              active={tab.id === activeId}
-              onSummary={onSummary}
-              onFailed={onFailed}
-              onClose={closeTab}
-              onOpenAnother={() => pickFiles()}
-            />
+            editor !== undefined ? (
+              <editor.View
+                key={tab.id}
+                entry={tab}
+                active={tab.id === activeId}
+                onSummary={onSummary}
+                onFailed={onFailed}
+                onClose={closeTab}
+                onOpenAnother={() => pickFiles()}
+              />
+            ) : tab.id === activeId ? (
+              <p key={tab.id} role="status" className="p-6 text-sm font-semibold">
+                Opening {tab.fileName}
+              </p>
+            ) : null
           ) : tab.id === activeId ? (
             <div key={tab.id} className="min-h-0 flex-1 overflow-y-auto">
-              <Landing
-                fixtures={fixtures}
-                defaultSample={defaultSample}
-                error={undefined}
-                dragging={false}
-                embedded
-                onUpload={pickFiles}
-                onSample={openSample}
-              />
+              <Landing error={undefined} embedded onUpload={pickFiles} onDemo={openDemo} />
             </div>
           ) : null,
         )}
-        {dragging ? (
-          <div className="pointer-events-none absolute inset-3 z-50 flex items-center justify-center border-4 border-dashed border-ink bg-lime/60">
-            <span className="nb ds-display bg-paper px-6 py-3 text-2xl">Drop .xlsx to open in a new tab</span>
-          </div>
-        ) : null}
       </div>
+      {overlay}
     </div>
   );
 }

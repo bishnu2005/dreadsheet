@@ -49,6 +49,7 @@ import {
 } from "./contracts";
 import { buildArbitrary, isDomainError, printRule } from "./ears-compiler";
 import { type HfInstance, toScalar } from "./hf-parity";
+import { timeLimitPlugins } from "./run-budget";
 import { scalarEqual, withinTolerance } from "./scalar";
 import { SheetGrid } from "./workbook-grid";
 import { foldDepthFirst } from "./workbook-walk";
@@ -56,7 +57,11 @@ import { foldDepthFirst } from "./workbook-walk";
 /** `timeLimitMs` for fuzz runs started from the browser UI (Requirement 11.12). */
 export const INTERACTIVE_TIME_LIMIT_MS = 2500;
 
-/** `timeLimitMs` for Deterministic_Mode: `npm run test:props` and `--mode stub` (Requirement 11.13). */
+/**
+ * `timeLimitMs` for Deterministic_Mode: `npm run test:props` and `--mode stub` (Requirement 11.13). Under the
+ * run-count budget (`run-budget.ts`, selected for every test run) it is carried in the config but bounds nothing:
+ * the run count does, so a busy machine cannot change a result.
+ */
 export const DETERMINISTIC_TIME_LIMIT_MS = 10_000;
 
 // ---------------------------------------------------------------------------
@@ -860,7 +865,8 @@ function checkRule(
     seed: replay?.seed ?? job.seed,
     numRuns: job.numRuns,
     verbose: fc.VerbosityLevel.VeryVerbose,
-    plugins: [fc.interruptAfterTimeLimit(job.timeLimitMs)],
+    // The time limit under the wall-clock budget; under the run-count budget (tests) numRuns alone bounds the check.
+    plugins: timeLimitPlugins(job.timeLimitMs, fc.interruptAfterTimeLimit),
     ...(replay === undefined ? {} : { path: replay.path }),
   });
 }

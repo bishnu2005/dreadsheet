@@ -49,6 +49,7 @@ import {
   VERIFY_NUM_RUNS,
   verifyPatch,
 } from "../core/patch-verifier";
+import { runBudget } from "../core/run-budget";
 import { normalizeScalar, scalarEqual, withinTolerance } from "../core/scalar";
 import { buildLedger } from "../core/trust-ledger";
 import { isLoadError, LOAD_STAGES, type LoadResult, loadWorkbook } from "../core/workbook-adapter";
@@ -132,6 +133,23 @@ const SHARED_SCOPE_SHARE = 0.5;
 
 /** Tests of an audited rule run first to measure what one test costs (see `Session.runRule`). */
 export const PILOT_RUNS = 16;
+
+/**
+ * Under the run-count budget (tests and CI, see `core/run-budget.ts`) plans
+ * are sized from a nominal cost instead of a stopwatch, so a busy machine
+ * cannot change how many runs a rule gets: a fixed part per test plus this
+ * many milliseconds per unit of `Session.dirtyWork`. Calibrated on a mid-range
+ * laptop, rounded up so heavy rules get smaller plans: a consolidation total
+ * that recalculates 20,000 formulas (about 680,000 units) costs about 20 ms
+ * and gets MIN_HELD_RUNS; a rule over a few thousand cells keeps its full plan.
+ */
+export const NOMINAL_MS_PER_TEST = 0.05;
+export const NOMINAL_MS_PER_WORK_UNIT = 3e-5;
+
+/** What one test of a job whose inputs make `work` units of `Session.dirtyWork` costs under the run-count budget. */
+export function nominalCostMs(work: number): number {
+  return NOMINAL_MS_PER_TEST + Math.max(0, work) * NOMINAL_MS_PER_WORK_UNIT;
+}
 
 /** A failing cell of the audit that `retestOpen` tests again, with its rules not proven yet. */
 interface RetestEntry {
@@ -665,9 +683,15 @@ export class Session {
    * than MIN_HELD_RUNS, with the time to finish them (at most
    * VERIFY_TIME_LIMIT_MS), so it reports what it tested instead of timing
    * out. The pilot's runs are the plan's first runs (same seed), so a failure
-   * it finds is the plan's own first failure, shrunk the same way.
+   * it finds is the plan's own first failure, shrunk the same way. Under the
+   * run-count budget the cost is `nominalCostMs(nominalWork())` instead of
+   * the pilot's stopwatch, so the plan is the same on every machine.
    */
-  private runRule(scoped: Workbook, config: FuzzJobConfig): { readonly summary: FuzzJobSummary | FuzzPreError; readonly plan: number; readonly costMs?: number } {
+  private runRule(
+    scoped: Workbook,
+    config: FuzzJobConfig,
+    nominalWork: () => number,
+  ): { readonly summary: FuzzJobSummary | FuzzPreError; readonly plan: number; readonly costMs?: number } {
     const numRuns = config.numRuns;
     const pilotRuns = Math.min(PILOT_RUNS, numRuns);
     // Preparing a job walks the subject's precedents; it is timed on its own so it does not count as test cost.
@@ -679,7 +703,8 @@ export class Session {
     const t2 = now();
     if (isFuzzPreError(pilot)) return { summary: pilot, plan: numRuns };
     const tests = pilot.runsCompleted + (pilot.failures[0]?.shrinkTrace.length ?? 0);
-    const costMs = Math.max(1e-3, t2 - t1 - (t1 - t0)) / Math.max(1, tests);
+    // Under the run-count budget (tests) the plan comes from the work a test makes the engine do, never a stopwatch.
+    const costMs = runBudget() === "runCount" ? nominalCostMs(nominalWork()) : Math.max(1e-3, t2 - t1 - (t1 - t0)) / Math.max(1, tests);
     if (pilot.failures.length > 0 || pilotRuns >= numRuns) return { summary: pilot, plan: numRuns, costMs };
     if (numRuns * costMs <= AUDIT_RULE_TIME_LIMIT_MS) {
       return { summary: runFuzzJob(scoped.model, scoped.hf, scoped.ledger, config, systemClock), plan: numRuns, costMs };
@@ -709,6 +734,18 @@ export class Session {
       }
     }
     return scopeWorkbook(full, loaded.graph, starts, loaded.scopable);
+  }
+
+  /** The `dirtyWork` of a job on `scoped`: the work inside its scope, plus the work outside when it runs on the full workbook. */
+  private scopeWork(inputs: readonly FuzzInput[], keys: Iterable<CellKey>, scoped: ScopedWorkbook): number {
+    const work = this.dirtyWork(inputs, this.require().graph.closure([...keys]));
+    return scoped.partial ? work.inside : work.inside + work.outside;
+  }
+
+  /** The `dirtyWork` of a job on the session's full instance: everything its inputs reach. */
+  private fullWork(inputs: readonly FuzzInput[]): number {
+    const work = this.dirtyWork(inputs, new Set());
+    return work.inside + work.outside;
   }
 
   /**
@@ -891,7 +928,7 @@ export class Session {
           open.set(rule.subjectKey, scoped);
         }
         const config: FuzzJobConfig = { ...base, inputs: subjectInputs, rules: [rule.ast] };
-        const run = this.runRule(scoped, config);
+        const run = this.runRule(scoped, config, () => this.scopeWork(subjectInputs, ruleKeys.get(rule.subjectKey) ?? [], scoped));
         const summary = run.summary;
         if (run.costMs !== undefined) costs.set(rule.subjectKey, Math.max(costs.get(rule.subjectKey) ?? 0, run.costMs));
         if (!isFuzzPreError(summary) && run.plan < numRuns && summary.passedRuleIds.includes(rule.ast.id)) {
@@ -1820,7 +1857,7 @@ export class Session {
    */
   private retestOne(workbook: Workbook, entry: RetestEntry, written: ReadonlySet<CellKey>, salt: number): RetestOutcome {
     const { job } = entry;
-    const run = this.runRule(workbook, { ...job, jobId: `${job.jobId}~recheck` });
+    const run = this.runRule(workbook, { ...job, jobId: `${job.jobId}~recheck` }, () => this.fullWork(job.inputs));
     const summary = run.summary;
     if (isFuzzPreError(summary)) return { kind: "broken", held: [] };
     if (summary.failures.length === 0) {
@@ -1891,9 +1928,11 @@ export class Session {
       const pilot = fc.sample(writer.assignments, { seed: writer.seed, numRuns: Math.min(PILOT_RUNS, planned) });
       const started = now();
       pilot.forEach(check);
-      const costMs = Math.max(1e-3, now() - started) / Math.max(1, pilot.length);
+      // Under the run-count budget (tests) the plan and the deadline come from the nominal cost of the shared work.
+      const counted = runBudget() === "runCount";
+      const costMs = counted ? nominalCostMs(this.fullWork(inputs)) : Math.max(1e-3, now() - started) / Math.max(1, pilot.length);
       const plan = planned * costMs <= AUDIT_RULE_TIME_LIMIT_MS ? planned : Math.min(planned, Math.max(MIN_HELD_RUNS, Math.floor(AUDIT_RULE_TIME_LIMIT_MS / costMs)));
-      const deadline = now() + VERIFY_TIME_LIMIT_MS;
+      const deadline = counted ? Number.POSITIVE_INFINITY : now() + VERIFY_TIME_LIMIT_MS;
       const rest = plan > pilot.length && open() > 0 ? fc.sample(writer.assignments, { seed: writer.seed, numRuns: plan }).slice(pilot.length) : [];
       for (const assignment of rest) {
         if (now() > deadline || open() === 0) break;
@@ -2200,6 +2239,7 @@ export class Session {
       bytes: toArrayBuffer(written.bytes),
       receipts: written.receipts,
       coverage,
+      omittedParts: written.omittedParts,
       elapsedMs: Math.round(now() - started),
     };
   }
@@ -2665,6 +2705,6 @@ export class Session {
     if (edits.length === 0) throw new SessionError("INTERNAL", "There are no edits to save.");
     const written = await exportEdited(loaded.bytes, loaded.result.model, edits);
     if (isExportError(written)) throw new SessionError(written.code === "PATCH_NOT_VERIFIED" ? "INTERNAL" : written.code, written.message);
-    return { fileName: `${baseName(loaded.fileName)}.edited.xlsx`, bytes: toArrayBuffer(written.bytes), editCount: edits.length };
+    return { fileName: `${baseName(loaded.fileName)}.edited.xlsx`, bytes: toArrayBuffer(written.bytes), editCount: edits.length, omittedParts: written.omittedParts };
   }
 }

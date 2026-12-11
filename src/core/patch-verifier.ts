@@ -79,6 +79,7 @@ import {
   runFuzzJob,
 } from "./fuzz-engine";
 import { buildEvaluatedInstance, cannotEvaluate, cellKey, engineFormula, type HfInstance, toScalar } from "./hf-parity";
+import { timeLimitPlugins } from "./run-budget";
 import { scalarEqual } from "./scalar";
 import { buildLedger } from "./trust-ledger";
 
@@ -1332,7 +1333,7 @@ function checkPreservation(
       seed: before.seed,
       numRuns: before.numRuns,
       endOnFailure: true,
-      plugins: [fc.interruptAfterTimeLimit(before.timeLimitMs)],
+      plugins: timeLimitPlugins(before.timeLimitMs, fc.interruptAfterTimeLimit),
     });
     if (details.counterexample !== null) {
       if (found.length === 0) {
