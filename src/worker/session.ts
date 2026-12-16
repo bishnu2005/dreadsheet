@@ -2861,7 +2861,6 @@ export class Session {
     return { ref: edit.ref, cached: edit.value, ...format };
   }
 
-  /** The file with the analyst's edits and no fix: "Download edited copy". */
   /**
    * Diff MVP: the workbook in this tab, with the analyst's edits, against another file read with every load check
    * but no formula engine. Nothing in this tab changes; the other file's bytes are dropped once it is read.
@@ -2880,6 +2879,7 @@ export class Session {
     return { diff, editCount: this.edits.size, elapsedMs: Math.round(now() - started) };
   }
 
+  /** The file with the analyst's edits and no fix: "Download edited copy". */
   async exportEdits(): Promise<EditedExportPayload> {
     if (this.dirty) this.rebase();
     const loaded = this.require();

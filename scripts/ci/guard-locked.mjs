@@ -9,11 +9,12 @@
  * The range checked:
  * - `base` when given (e.g. origin/main): base...HEAD, the changes of HEAD since it left base;
  * - pull_request (GITHUB_EVENT_NAME): origin/$GITHUB_BASE_REF...HEAD;
- * - push: $BEFORE..$GITHUB_SHA, or origin/$DEFAULT_BRANCH...HEAD for a new branch;
+ * - push: $BEFORE..$GITHUB_SHA, or origin/$DEFAULT_BRANCH...HEAD for a new branch and for a branch whose last
+ *   pushed commit was replaced (amended or rebased): nothing holds that commit any more, so a CI checkout lacks it;
  * - otherwise: no range, so only the tracked-file check runs.
  *
  * Plain Node and git, so it runs the same on Windows, macOS, and Linux.
- * Exit 0 passes, 1 fails the check, 2 means git could not answer.
+ * Exit 0 passes, 1 fails the check, 2 means git could not answer, or the default branch itself was rewritten.
  */
 import { spawnSync } from "node:child_process";
 
@@ -31,6 +32,10 @@ function git(args) {
 
 const ZERO = /^0+$/;
 
+function hasCommit(sha) {
+  return spawnSync("git", ["cat-file", "-e", `${sha}^{commit}`]).status === 0;
+}
+
 function range() {
   const explicit = process.argv[2];
   if (explicit !== undefined) return `${explicit}...HEAD`;
@@ -39,9 +44,14 @@ function range() {
   if (event === "push") {
     const before = process.env.BEFORE ?? "";
     const after = process.env.GITHUB_SHA ?? "HEAD";
-    if (before !== "" && !ZERO.test(before)) return `${before}..${after}`;
+    const isNewBranch = before === "" || ZERO.test(before);
+    if (!isNewBranch && hasCommit(before)) return `${before}..${after}`;
     const fallback = process.env.DEFAULT_BRANCH;
     if (fallback && process.env.GITHUB_REF !== `refs/heads/${fallback}`) return `origin/${fallback}...HEAD`;
+    if (!isNewBranch) {
+      console.error(`guard-locked: the last pushed commit ${before} was replaced, and there is no other branch to compare with. Check this push by hand.`);
+      process.exit(2);
+    }
   }
   return undefined;
 }

@@ -3,7 +3,7 @@
 import { ArrowLeftRight, RefreshCw, X } from "lucide-react";
 import { useState } from "react";
 import type { CellKey } from "@/core/contracts";
-import type { CellEntry, DiffEntry, NameDiff, SheetDiff, WorkbookDiff } from "@/core/workbook-diff";
+import type { CellEntry, DiffEntry, NameDiff, SheetDiff, TabOrder, WorkbookDiff } from "@/core/workbook-diff";
 import { changeCount, contentText, diffSummary, entryKindText, resultText, sheetLabel, sheetStatusText } from "./diff-text";
 import { formatCount } from "./format";
 import { BUTTON_SMALL, HEADING } from "./inspector/ui";
@@ -24,7 +24,9 @@ interface Props {
 
 /** Entries listed before "Show more". */
 const PAGE = 300;
-const NAMES = "names";
+/** Entries of the list that are not sheets. Excel allows no ":" in a sheet name, so no sheet can be mistaken for one. */
+const NAMES = ":names";
+const TABS = ":tabs";
 
 function Content({ text, result, tone }: { readonly text: string; readonly result: string | undefined; readonly tone: "before" | "after" }) {
   if (text === "") return <span className="text-pencil">empty</span>;
@@ -122,16 +124,42 @@ function NameRows({ names }: { readonly names: readonly NameDiff[] }) {
   );
 }
 
+/** The tabs of both versions side by side, by place; a place with another name in the second version is marked. */
+function TabRows({ order }: { readonly order: TabOrder }) {
+  return (
+    <>
+      {Array.from({ length: Math.max(order.before.length, order.after.length) }, (_, i) => {
+        const before = order.before[i] ?? "";
+        const after = order.after[i] ?? "";
+        return (
+          <tr key={i} className="border-b border-grid align-top">
+            <td className="py-1.5 pr-3 pl-3 font-semibold tabular-nums">Tab {i + 1}</td>
+            <td className="py-1.5 pr-3 [overflow-wrap:anywhere]">{before === "" ? <span className="text-pencil">none</span> : before}</td>
+            <td className="py-1.5 pr-3 [overflow-wrap:anywhere]">
+              {after === "" ? <span className="text-pencil">none</span> : <span className={before === after ? "" : "bg-lime/40 px-0.5 font-semibold"}>{after}</span>}
+            </td>
+          </tr>
+        );
+      })}
+    </>
+  );
+}
+
 /**
  * The two-file diff: the workbook in this tab against another file, sheet by sheet. Before on the left, after on the
  * right; what went is struck through, what came is marked. Cells of the open workbook link back to the grid.
  */
 export default function DiffView({ diff, openSide, editCount, busy, onSwap, onCompareAgain, onClose, onShowCell }: Props) {
   const firstChanged = diff.sheets.find((sheet) => sheet.status !== "same" || sheet.before !== sheet.after);
-  const [selected, setSelected] = useState<string>(firstChanged !== undefined ? sheetLabel(firstChanged) : diff.names.length > 0 ? NAMES : (diff.sheets[0] ? sheetLabel(diff.sheets[0]) : NAMES));
+  const [chosen, setSelected] = useState<string>(
+    firstChanged !== undefined ? sheetLabel(firstChanged) : diff.names.length > 0 ? NAMES : diff.tabOrder !== undefined ? TABS : diff.sheets[0] ? sheetLabel(diff.sheets[0]) : NAMES,
+  );
   const [withResults, setWithResults] = useState(false);
   const [shown, setShown] = useState(PAGE);
-  const sheet: SheetDiff | undefined = diff.sheets.find((candidate) => sheetLabel(candidate) === selected) ?? (selected === NAMES ? undefined : diff.sheets[0]);
+  // "Compare again" can bring a report without the part that was chosen: the first sheet shows instead.
+  const overview = (chosen === NAMES && (diff.names.length > 0 || diff.sheets.length === 0)) || (chosen === TABS && diff.tabOrder !== undefined);
+  const sheet: SheetDiff | undefined = overview ? undefined : (diff.sheets.find((candidate) => sheetLabel(candidate) === chosen) ?? diff.sheets[0]);
+  const selected = sheet === undefined ? chosen : sheetLabel(sheet);
   const openName = sheet === undefined ? undefined : openSide === "before" ? sheet.before : sheet.after;
   const entries = (sheet?.entries ?? []).filter((entry) => withResults || entry.type !== "cell" || entry.kind !== "result");
   const results = diff.sheets.reduce((total, candidate) => total + candidate.counts.results, 0);
@@ -220,6 +248,19 @@ export default function DiffView({ diff, openSide, editCount, busy, onSwap, onCo
                 </button>
               </li>
             ) : null}
+            {diff.tabOrder !== undefined ? (
+              <li>
+                <button
+                  type="button"
+                  aria-current={selected === TABS ? "true" : undefined}
+                  onClick={() => select(TABS)}
+                  className={`nb-focus block w-full border-2 border-ink px-2 py-1.5 text-left text-sm ${selected === TABS ? "bg-lime" : "bg-paper hover:bg-lime/30"}`}
+                >
+                  <span className="block font-semibold">Tab order</span>
+                  <span className="block text-[11px] font-bold uppercase">Changed</span>
+                </button>
+              </li>
+            ) : null}
           </ul>
           {results > 0 ? (
             <label className="mt-3 flex cursor-pointer items-start gap-1.5 text-xs font-semibold">
@@ -230,7 +271,7 @@ export default function DiffView({ diff, openSide, editCount, busy, onSwap, onCo
         </nav>
 
         <div className="min-w-0 flex-1 overflow-auto">
-          {sheet === undefined && selected !== NAMES ? (
+          {sheet === undefined && selected !== NAMES && selected !== TABS ? (
             <p className="p-4 text-sm">Neither file has a sheet.</p>
           ) : sheet !== undefined && (sheet.status === "added" || sheet.status === "removed") ? (
             <p className="p-4 text-sm font-semibold">
@@ -259,7 +300,9 @@ export default function DiffView({ diff, openSide, editCount, busy, onSwap, onCo
                 </tr>
               </thead>
               <tbody>
-                {selected === NAMES || sheet === undefined ? (
+                {selected === TABS && diff.tabOrder !== undefined ? (
+                  <TabRows order={diff.tabOrder} />
+                ) : sheet === undefined ? (
                   <NameRows names={diff.names} />
                 ) : (
                   entries.slice(0, shown).map((entry, i) =>
@@ -273,14 +316,14 @@ export default function DiffView({ diff, openSide, editCount, busy, onSwap, onCo
               </tbody>
             </table>
           )}
-          {sheet !== undefined && selected !== NAMES && entries.length > shown ? (
+          {sheet !== undefined && entries.length > shown ? (
             <div className="border-t-2 border-ink p-3">
               <button type="button" onClick={() => setShown((prev) => prev + PAGE)} className={BUTTON_SMALL}>
                 Show {formatCount(Math.min(PAGE, entries.length - shown))} more of {formatCount(entries.length)}
               </button>
             </div>
           ) : null}
-          {sheet !== undefined && selected !== NAMES && sheet.unlisted > 0 ? (
+          {sheet !== undefined && sheet.unlisted > 0 ? (
             <p className="p-3 text-xs text-pencil">
               {formatCount(sheet.unlisted)} more changes on this sheet are counted above but not listed.
             </p>

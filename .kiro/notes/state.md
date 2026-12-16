@@ -4,7 +4,8 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
 ## Phase 1B: RAM diet, Diff, Phantom Links, Keep checking (2026-12-16, `docs/ROADMAP.md`)
 
-Branch `feat/phase-1b`, cut from `feat/phase-0-1a`. `main` is untouched and nothing is pushed. Deferred
+Branch `feat/phase-1b`, cut from `feat/phase-0-1a`. `main` is untouched. `b6d869c` was pushed on
+2026-12-16 with the owner's go-ahead and passed CI on GitHub (guard, checks, scale). Deferred
 items stay deferred (Bloat X-ray, link breaker, worker hibernation, all of Phase 2).
 
 - **RAM diet (item 3):** `pristine` was not a duplicate: it is the same object as the loaded model. The
@@ -67,7 +68,22 @@ items stay deferred (Bloat X-ray, link breaker, worker hibernation, all of Phase
   pairs are paired in order.
 - **Still open for the owner (from 1A):** the placeholders in `src/components/site/storefront.ts`, the
   refund window, and a lawyer's review of the legal pages.
-- **Next:** stop for the owner's review. Pushing `feat/phase-1b` and starting Phase 2 each need a go-ahead.
+- **Review after the push (2026-12-16), three fixes in a commit of their own:**
+  - `scripts/ci/guard-locked.mjs` failed a push whose last pushed commit had been amended away (the red run
+    of `feat/phase-0-1a` at `a8cda9f`): a CI checkout lacks that commit. It now checks the whole branch
+    against `main` then, and stops with exit 2 when `main` itself was rewritten. Replayed with that push:
+    the old script exits 2, the new one passes. `tests/unit/guard-locked.test.ts` (4). The old run stays red.
+  - Compare said nothing when only the order of the sheets had changed (a 3D reference such as
+    `SUM(Jan:Mar!A1)` depends on it). `WorkbookDiff.tabOrder`, a sentence in the summary, and a "Tab order"
+    entry in the list. The list's own entries can no longer be mistaken for a sheet called "names".
+  - Outdated lines here, in `docs/ROADMAP.md`, and in `KNOWN_LIMITATIONS.md`.
+  - Extra check, not kept as a test: 4,000 random sheets, each compared with itself and with one edit, one
+    inserted row, and one deleted row; every report was right.
+  - Checks, all exit 0: typecheck 6 s; lint 18 s; `test:hooks` 34/34; build 29 s; `npm test` 45 files,
+    891 tests, 126.14 s; `test:props` 12, 18.48 s; `test:scale` 1, 271.28 s. Browser check on that build:
+    the Phase 1B flow and a copy of the demo with its tabs reordered; 0 CSP violations, 0 console errors,
+    0 fetch/XHR.
+- **Next:** wait for the owner. Pushing the review fixes and starting Phase 2 each need a go-ahead.
 
 ## Phase 1A: storefront, landing redesign, Try Demo (2026-12-10, `docs/ROADMAP.md`)
 

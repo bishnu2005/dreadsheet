@@ -72,6 +72,10 @@ export function diffSummary(diff: WorkbookDiff): string {
   if (first.length > 0) sentences.push(`${list(first)}.`);
   if (changed.length > 0) sentences.push(`${list(changed)} changed.`);
   if (t.results > 0) sentences.push(`${plural(t.results, "formula")} kept ${t.results === 1 ? "its" : "their"} formula but saved another result.`);
+  if (diff.tabOrder !== undefined) {
+    const rest = sentences.length === 0 ? " The cells, formulas, and defined names are the same." : "";
+    sentences.push(`The sheet tabs are in a different order.${rest}`);
+  }
   const text = sentences.join(" ");
   return text.charAt(0).toUpperCase() + text.slice(1);
 }

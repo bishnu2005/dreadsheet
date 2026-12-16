@@ -45,9 +45,9 @@ Phase 0 report.
 | P0-6 | `vercel.json` security headers and CSP | Done |
 | P1-1 | Test fuzz runs bounded by run count; heavy suites in their own lanes | Deterministic: done. Runtime target not met (see P1-1) |
 | P1-3 | `buildParityInstance` destroys its instance on error | Done |
-| P1-4 | GitHub Actions CI | Done (not yet run on GitHub: no `.git`) |
-| P2-7 | `.kiro/hook-audit.log` untracked and ignored | Done (ignore rule and delete; untrack needs `.git`) |
-| P1-6 | Branch/remote sync check (only with `.git`) | Skipped: no `.git` |
+| P1-4 | GitHub Actions CI | Done. Runs on GitHub since 2026-12-11 and passed on `feat/phase-1b` at `b6d869c`; the guard now also handles a branch whose pushed commit was amended |
+| P2-7 | `.kiro/hook-audit.log` untracked and ignored | Done |
+| P1-6 | Branch/remote sync check (only with `.git`) | Done after Phase 0, once `.git` was in place (2026-12-11) |
 
 ### P0-1 Export silently drops charts, drawings, images, pivots, comments, controls, VBA
 
@@ -204,7 +204,7 @@ Phase 1B status, with evidence in `.kiro/notes/state.md`:
 | ID | Item | Status |
 | --- | --- | --- |
 | Item 3 | RAM diet on the 350k workbook | Done. Peak worker heap 439-637 MB over six runs (gate: 700 MB); the Phase 1A build peaked at 798-807 MB in the paired runs. 12/12 fixes in every run, after one press of Keep checking: on the test machine Verify all alone proves 8/12 before its time limit, as the Phase 1A build does |
-| Item 4 | Diff MVP (`src/core/workbook-diff.ts`, Compare in the toolbar) | Done. Exact on 5 pairs, inserted rows included |
+| Item 4 | Diff MVP (`src/core/workbook-diff.ts`, Compare in the toolbar) | Done. Exact on 5 pairs, inserted rows included; also reports sheets that changed places |
 | Item 5 | Phantom Links Finder (`src/core/link-finder.ts`, in Structural Scan) | Done. Every planted reference found on 3 fixtures, none extra |
 | P1-2 | Time-limit message and Keep checking | Done. At a measured 4.45x slowdown the message appears (36 of 10,000) and Keep checking reaches 12/12 |
 

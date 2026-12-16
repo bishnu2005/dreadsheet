@@ -48,6 +48,7 @@ function lines(diff: WorkbookDiff): string[] {
       else out.push(`  column ${entry.side} ${entry.letters} (${entry.cells} cells)`);
     }
   }
+  if (diff.tabOrder !== undefined) out.push(`tabs ${diff.tabOrder.before.join(", ")} -> ${diff.tabOrder.after.join(", ")}`);
   for (const name of diff.names) out.push(`name ${name.name}${name.sheet === undefined ? "" : ` (${name.sheet})`}: ${name.before ?? "(none)"} -> ${name.after ?? "(none)"}${name.hidden ? " hidden" : ""}`);
   return out;
 }
@@ -149,6 +150,34 @@ describe("diff pair 3: sheets renamed, added, and removed", () => {
       "sheet (none) -> Notes: added",
       "sheet Scratch -> (none): removed",
     ]);
+  });
+});
+
+describe("tab order", () => {
+  const inputs = { A1: "Rate", B1: 0.05 };
+  const model = { A1: "Interest", B1: f("Inputs!B1*1000", 50) };
+  const notes = { A1: "Read me", A2: "Version 3" };
+
+  it("reports sheets that only changed places, and reads the same the other way round", async () => {
+    const before = await workbook("v1.xlsx", { Inputs: inputs, Model: model, Notes: notes });
+    const after = await workbook("v2.xlsx", { Notes: notes, Inputs: inputs, Model: model });
+    const diff = diffWorkbooks(before, after);
+    expect(lines(diff)).toEqual(["sheet Notes: same", "sheet Inputs: same", "sheet Model: same", "tabs Inputs, Model, Notes -> Notes, Inputs, Model"]);
+    expect(diff.same).toBe(false);
+    expect(reversedDiff(diff).tabOrder).toEqual(diffWorkbooks(after, before).tabOrder);
+  });
+
+  it("follows a renamed sheet that moved", async () => {
+    const before = await workbook("v1.xlsx", { Inputs: inputs, Notes: notes });
+    const after = await workbook("v2.xlsx", { "Read first": notes, Inputs: inputs });
+    expect(lines(diffWorkbooks(before, after))).toEqual(["sheet Notes -> Read first: same", "sheet Inputs: same", "tabs Inputs, Notes -> Read first, Inputs"]);
+  });
+
+  it("does not count a sheet put in or taken out as a new order", async () => {
+    const two = await workbook("v1.xlsx", { Inputs: inputs, Model: model });
+    const three = await workbook("v2.xlsx", { Notes: notes, Inputs: inputs, Model: model });
+    expect(diffWorkbooks(two, three).tabOrder).toBeUndefined();
+    expect(diffWorkbooks(three, two).tabOrder).toBeUndefined();
   });
 });
 

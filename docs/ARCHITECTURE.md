@@ -239,14 +239,17 @@ instance), and compares it with the open workbook, edits included (`src/core/wor
    `renameSheets` in `patch-family.ts`), as Excel does when rows, columns, or sheet names move, and only
    then compared. A shifted copy is not a change; a reference to a deleted row is.
 4. The same change down a column is one entry. Defined names are compared the same way.
+5. Sheets both versions have that stand in another order are reported as a changed tab order
+   (`WorkbookDiff.tabOrder`); a sheet added or removed is not.
 
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every push and pull request. A guard job
 (`scripts/ci/guard-locked.mjs`) fails when `tests/properties/` changes or `.kiro/hook-audit.log` is
-committed; then typecheck, lint, `npm test`, `npm run test:props`, the hook self-test, and the
-webpack build run. CI replaces the Kiro hooks as the gate; `.kiro/specs/` is kept as history and new
-work is tracked in `docs/ROADMAP.md`.
+committed. It checks what the push added, or the whole branch against `main` when the branch is new or
+its last pushed commit was amended away (`tests/unit/guard-locked.test.ts`). Then typecheck, lint,
+`npm test`, `npm run test:props`, the hook self-test, and the webpack build run. CI replaces the Kiro
+hooks as the gate; `.kiro/specs/` is kept as history and new work is tracked in `docs/ROADMAP.md`.
 
 ## Limits and measured cost
 

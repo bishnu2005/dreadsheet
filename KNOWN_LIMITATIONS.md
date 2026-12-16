@@ -146,8 +146,9 @@ How the app is built is in `docs/ARCHITECTURE.md`.
 
 ## Comparing two workbooks
 
-- Sheets, rows, columns, values, formulas, and defined names are compared.
-  Formats, charts, column widths, notes, and other objects are not.
+- Sheets, their tab order, rows, columns, values, formulas, and defined names
+  are compared. Formats, charts, column widths, notes, other objects, and
+  whether a sheet is hidden are not.
 - A sheet that was renamed and also rewritten so that less than about 40%
   of it matches is reported as one sheet removed and one added.
 - Where more than 250,000 row pairs are left after matching the rows that are

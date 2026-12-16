@@ -39,6 +39,15 @@ describe("diff summary", () => {
     );
   });
 
+  it("says when the tabs are in another order, alone or after the other changes", () => {
+    const tabOrder = { before: ["A", "B"], after: ["B", "A"] };
+    const unchanged = sheet({ before: "A", after: "A", status: "same" });
+    expect(diffSummary({ ...diff([unchanged]), tabOrder })).toBe("The sheet tabs are in a different order. The cells, formulas, and defined names are the same.");
+    expect(diffSummary({ ...diff([sheet({ before: "A", after: "A", status: "changed", counts: { ...NONE, values: 1 } })]), tabOrder })).toBe(
+      "1 value changed. The sheet tabs are in a different order.",
+    );
+  });
+
   it("uses the singular for one of each", () => {
     expect(diffSummary(diff([sheet({ before: "S", after: "S", status: "changed", counts: { ...NONE, rowsRemoved: 1, columnsAdded: 1, results: 1 } })]))).toBe(
       "1 row removed and 1 column added. 1 formula kept its formula but saved another result.",

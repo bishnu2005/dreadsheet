@@ -1,6 +1,6 @@
 /**
- * Diff of two versions of a workbook: sheets added, removed, and renamed; rows and columns inserted and deleted;
- * and every change to a constant, a formula, a saved result, or a defined name.
+ * Diff of two versions of a workbook: sheets added, removed, renamed, and reordered; rows and columns inserted and
+ * deleted; and every change to a constant, a formula, a saved result, or a defined name.
  *
  * Rows are matched by their content (`row-align.ts`), so a row inserted near the top does not make every row below
  * it look changed. A formula counts as changed only when it means something else: the copies of one formula down a
@@ -109,12 +109,20 @@ export interface NameDiff {
   readonly hidden: boolean;
 }
 
+/** Every sheet of each version by name, in tab order. */
+export interface TabOrder {
+  readonly before: readonly string[];
+  readonly after: readonly string[];
+}
+
 export interface WorkbookDiff {
   readonly before: string;
   readonly after: string;
   /** Sheets in the second version's order, then the removed ones. */
   readonly sheets: readonly SheetDiff[];
   readonly names: readonly NameDiff[];
+  /** Present when the sheets both versions have are in another order. A sheet added or removed moves no other. */
+  readonly tabOrder?: TabOrder;
   /** Nothing differs, saved results included. */
   readonly same: boolean;
 }
@@ -630,6 +638,14 @@ function comparePair(pair: SheetPair, sameFormula: (before: WorkbookCell, after:
   };
 }
 
+/** The tabs of both versions when the sheets they share changed places. */
+function reorderedTabs(olds: readonly SheetIndex[], news: readonly SheetIndex[], matched: ReadonlyMap<SheetIndex, SheetIndex>): TabOrder | undefined {
+  const shared = new Set(matched.values());
+  const places = news.filter((sheet) => shared.has(sheet));
+  const moved = olds.flatMap((sheet) => matched.get(sheet) ?? []).some((sheet, i) => sheet !== places[i]);
+  return moved ? { before: olds.map((sheet) => sheet.name), after: news.map((sheet) => sheet.name) } : undefined;
+}
+
 /** Compares two versions of a workbook. `before` is the older one. */
 export function diffWorkbooks(before: DiffSource, after: DiffSource): WorkbookDiff {
   const interner = new Interner();
@@ -690,8 +706,9 @@ export function diffWorkbooks(before: DiffSource, after: DiffSource): WorkbookDi
     (text, sheet) => placedBefore(text, sheet === undefined ? undefined : pairs.get(lower(sheet))),
     placedAfter,
   );
-  const same = names.length === 0 && sheets.every((sheet) => sheet.status === "same" && sheet.before === sheet.after);
-  return { before: before.fileName, after: after.fileName, sheets, names, same };
+  const tabOrder = reorderedTabs(olds, news, matched);
+  const same = names.length === 0 && tabOrder === undefined && sheets.every((sheet) => sheet.status === "same" && sheet.before === sheet.after);
+  return { before: before.fileName, after: after.fileName, sheets, names, ...(tabOrder === undefined ? {} : { tabOrder }), same };
 }
 
 /** Defined names Excel keeps for itself. */
@@ -743,6 +760,7 @@ export function reversedDiff(diff: WorkbookDiff): WorkbookDiff {
     after: diff.before,
     same: diff.same,
     names: diff.names.map((name) => swapContent(name)),
+    ...(diff.tabOrder === undefined ? {} : { tabOrder: { before: diff.tabOrder.after, after: diff.tabOrder.before } }),
     sheets: diff.sheets.map(({ counts, entries, status, ...sheet }) => ({
       ...swapContent(sheet),
       status: status === "added" ? "removed" : status === "removed" ? "added" : status,
