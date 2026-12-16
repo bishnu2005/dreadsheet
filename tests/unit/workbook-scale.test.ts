@@ -34,6 +34,15 @@ describe("Workbook_Census countSheetCells", () => {
     expect(countSheetCells(xml)).toBe(2); // A1 (top-left) and C2
   });
 
+  it("reads single-quoted merge and cell addresses the same as double-quoted ones (P2-9)", () => {
+    const cells = "<row r='1'><c r='A1'><v>1</v></c><c r = 'B1'><v>2</v></c></row><row r='2'><c r='A2'><v>3</v></c><c r=\"B2\"><v>4</v></c><c r='C2'><v>5</v></c></row>";
+    expect(countSheetCells(sheetXml(cells, "<mergeCells count='1'><mergeCell ref='A1:B2'/></mergeCells>"))).toBe(2);
+    expect(countSheetCells(sheetXml(cells, '<mergeCells count="1"><mergeCell ref = "A1:B2"/></mergeCells>'))).toBe(2);
+    // Mismatched quotes are not an address: the cell is counted as a value, never placed in a merge.
+    // (Read as A2, it would sit inside A1:A2 and not count.)
+    expect(countSheetCells(sheetXml("<row r='1'><c r='A1'><v>1</v></c></row><row r='2'><c r='A2\"><v>2</v></c></row>", "<mergeCells><mergeCell ref='A1:A2'/></mergeCells>"))).toBe(2);
+  });
+
   it("ignores elements whose name only starts with c, and returns 0 without sheetData", () => {
     expect(countSheetCells(sheetXml('<row r="1"><col/><cell><v>9</v></cell><c r="A1"><v>1</v></c></row>'))).toBe(1);
     expect(countSheetCells("<worksheet/>")).toBe(0);

@@ -7,15 +7,15 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEMO_SEED } from "../../src/core/contracts";
-import { closeTab, newBlankTab, NO_TABS, type OpenItem, openTabs, screenFiles, selectTab, type TabsState } from "../../src/components/tab-state";
+import { closeTab, newBlankTab, NO_TABS, openBatchTab, type OpenItem, openTabs, screenFiles, selectTab, type TabsState } from "../../src/components/tab-state";
 import { DreadsheetWorkerClient, WorkerRequestError } from "../../src/worker/client";
 import type { WorkerRequestMessage, WorkerResponseMessage } from "../../src/worker/protocol";
 import { Session, SessionError } from "../../src/worker/session";
 
-const sample = (name: string): OpenItem => ({ fileName: name, source: { kind: "sample", name } });
+const sample = (name: string): OpenItem => ({ fileName: name, source: { kind: "demo" } });
 
 function ids(state: TabsState): string[] {
-  return state.tabs.map((tab) => (tab.kind === "workbook" ? `${tab.id}:${tab.fileName}` : `${tab.id}:blank`));
+  return state.tabs.map((tab) => (tab.kind === "workbook" ? `${tab.id}:${tab.fileName}` : `${tab.id}:${tab.kind}`));
 }
 
 describe("tab bar", () => {
@@ -28,6 +28,20 @@ describe("tab bar", () => {
     expect(more.activeId).toBe("tab-4");
   });
 
+  it("opens one Batch tab: in place of a blank tab, or at the end, and the same one again later", () => {
+    const blank = newBlankTab(openTabs(NO_TABS, [sample("a.xlsx")]));
+    const inBlank = openBatchTab(blank, blank.activeId);
+    expect(ids(inBlank)).toEqual(["tab-1:a.xlsx", "tab-3:batch"]);
+    expect(inBlank.activeId).toBe("tab-3");
+    const opened = openTabs(inBlank, [sample("b.xlsx")], "tab-3");
+    // A file never takes the batch tab's place.
+    expect(ids(opened)).toEqual(["tab-1:a.xlsx", "tab-3:batch", "tab-4:b.xlsx"]);
+    const back = openBatchTab(opened);
+    expect(ids(back)).toEqual(ids(opened));
+    expect(back.activeId).toBe("tab-3");
+    expect(ids(openBatchTab(NO_TABS))).toEqual(["tab-1:batch"]);
+  });
+
   it("refuses files by name before reading them, and keeps the rest", () => {
     const { accepted, refused } = screenFiles([sample("model.xlsm"), sample("ok.xlsx"), sample("old.xls"), sample("data.csv"), sample("bin.xlsb")]);
     expect(accepted.map((item) => item.fileName)).toEqual(["ok.xlsx"]);
@@ -35,6 +49,12 @@ describe("tab bar", () => {
     expect(refused[0]).toMatch(/^model\.xlsm: .*save a copy as \.xlsx/i);
     expect(refused.join(" ")).toMatch(/old\.xls: /);
     expect(refused.join(" ")).toMatch(/data\.csv: /);
+  });
+
+  it("refuses any other file type (a drop of a PDF or an image) with one clear sentence", () => {
+    const { accepted, refused } = screenFiles([sample("report.pdf"), sample("photo.png")]);
+    expect(accepted).toEqual([]);
+    expect(refused).toEqual(["report.pdf is not an .xlsx workbook. Only .xlsx files are read.", "photo.png is not an .xlsx workbook. Only .xlsx files are read."]);
   });
 
   it("fills the blank new-tab page in place, and reuses it instead of adding a second blank", () => {

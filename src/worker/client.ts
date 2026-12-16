@@ -19,7 +19,7 @@ export class WorkerRequestError extends Error {
   }
 }
 
-type Progress = ResponseOf<"FUZZ_PROGRESS">;
+export type Progress = ResponseOf<"FUZZ_PROGRESS">;
 /** A stage of a load, verification, or export. */
 export type StageProgress = ResponseOf<"PROGRESS">;
 
@@ -39,6 +39,44 @@ export interface Running<T> {
   readonly promise: Promise<T>;
 }
 
+function createWorker(): Worker {
+  // Webpack 5 bundles this module-worker form into its own chunk. Next.js does not set
+  // `output.module`, so webpack emits it as a classic dedicated worker (`type: undefined`)
+  // that loads its ExcelJS / HyperFormula chunks with importScripts from the same origin.
+  return new Worker(new URL("./dreadsheet.worker.ts", import.meta.url), { type: "module", name: "dreadsheet" });
+}
+
+/** At most one worker started ahead of the next tab (see `prewarmWorker`). */
+let spare: { readonly worker: Worker; failed: boolean } | undefined;
+
+/**
+ * Starts a worker ahead of the next workbook, when the pointer or focus reaches Try Demo or Browse
+ * files. A worker spends about 0.2 s loading its ExcelJS and HyperFormula chunks before it reads
+ * anything; started on intent, that time passes while the pointer travels to the click, and the
+ * next `DreadsheetWorkerClient` takes this worker instead of starting its own. Idempotent.
+ */
+export function prewarmWorker(): void {
+  if (spare !== undefined || typeof Worker === "undefined") return;
+  const entry = { worker: createWorker(), failed: false };
+  // A spare that failed to start is not handed out: its error event has already fired.
+  entry.worker.addEventListener(
+    "error",
+    () => {
+      entry.failed = true;
+    },
+    { once: true },
+  );
+  spare = entry;
+}
+
+function takeWorker(): Worker {
+  const entry = spare;
+  spare = undefined;
+  if (entry !== undefined && !entry.failed) return entry.worker;
+  entry?.worker.terminate();
+  return createWorker();
+}
+
 export class DreadsheetWorkerClient {
   private readonly worker: Worker;
   private readonly pending = new Map<string, Pending>();
@@ -46,10 +84,7 @@ export class DreadsheetWorkerClient {
   private closed = false;
 
   constructor(onCrash: (message: string) => void) {
-    // Webpack 5 bundles this module-worker form into its own chunk. Next.js does not set
-    // `output.module`, so webpack emits it as a classic dedicated worker (`type: undefined`)
-    // that loads its ExcelJS / HyperFormula chunks with importScripts from the same origin.
-    this.worker = new Worker(new URL("./dreadsheet.worker.ts", import.meta.url), { type: "module", name: "dreadsheet" });
+    this.worker = takeWorker();
     this.worker.addEventListener("message", (event: MessageEvent<WorkerResponseMessage>) => this.receive(event.data));
     this.worker.addEventListener("error", (event: ErrorEvent) => {
       const message = event.message || "The DreadSheet worker stopped unexpectedly.";
@@ -82,8 +117,14 @@ export class DreadsheetWorkerClient {
     return this.send({ type: "COMPILE_RULES", rules }, "RULES_COMPILED").promise;
   }
 
-  fuzz(seed: number, numRuns: number, rules: readonly RuleSpec[], onProgress: (progress: Progress) => void): Running<ResponseOf<"FUZZ_DONE">> {
-    return this.send({ type: "RUN_FUZZ", seed, numRuns, rules }, "FUZZ_DONE", [], onProgress);
+  fuzz(
+    seed: number,
+    numRuns: number,
+    rules: readonly RuleSpec[],
+    onProgress: (progress: Progress) => void,
+    options: { readonly patient?: boolean } = {},
+  ): Running<ResponseOf<"FUZZ_DONE">> {
+    return this.send({ type: "RUN_FUZZ", seed, numRuns, rules, ...options }, "FUZZ_DONE", [], onProgress);
   }
 
   /** Asks the worker to stop a running audit, verification, or export at its next checkpoint. */
@@ -93,8 +134,17 @@ export class DreadsheetWorkerClient {
     this.worker.postMessage({ type: "CANCEL_RUN", requestId, targetRequestId } satisfies WorkerRequestMessage);
   }
 
-  verify(patchId: string, onStage?: (progress: StageProgress) => void): Running<ResponseOf<"PATCH_VERIFIED">> {
-    return this.send({ type: "VERIFY_PATCH", patchId }, "PATCH_VERIFIED", [], undefined, onStage);
+  verify(
+    patchId: string,
+    onStage?: (progress: StageProgress) => void,
+    options: { readonly patient?: boolean } = {},
+  ): Running<ResponseOf<"PATCH_VERIFIED">> {
+    return this.send({ type: "VERIFY_PATCH", patchId, ...options }, "PATCH_VERIFIED", [], undefined, onStage);
+  }
+
+  /** Goes on with every re-test the time limit cut short. */
+  keepChecking(onStage?: (progress: StageProgress) => void): Running<ResponseOf<"CHECKED_MORE">> {
+    return this.send({ type: "KEEP_CHECKING" }, "CHECKED_MORE", [], undefined, onStage);
   }
 
   exportXlsx(patchIds: readonly string[], onStage?: (progress: StageProgress) => void): Running<ResponseOf<"XLSX_EXPORTED">> {
@@ -107,6 +157,11 @@ export class DreadsheetWorkerClient {
 
   setCells(inputs: readonly CellInput[]): Promise<ResponseOf<"CELLS_SET">> {
     return this.send({ type: "SET_CELLS", inputs }, "CELLS_SET").promise;
+  }
+
+  /** Compares this tab's workbook with another file; `bytes` is transferred. */
+  compare(fileName: string, bytes: ArrayBuffer, onStage?: (progress: StageProgress) => void): Running<ResponseOf<"COMPARED">> {
+    return this.send({ type: "COMPARE", fileName, bytes }, "COMPARED", [bytes], undefined, onStage);
   }
 
   rebase(): Promise<ResponseOf<"WORKBOOK_REBASED">> {

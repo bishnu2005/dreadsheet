@@ -210,12 +210,12 @@ const DEMO_TABS = [
   { name: "budget-350k.xlsx", cells: "350k cells", memory: 58 },
 ] as const;
 
-/** 05: three workbook tabs, each with its own worker; closing one frees its memory; zero network requests. */
+/** 05: three workbook tabs, each with its own worker; closing one frees its memory; no workbook leaves the browser. */
 export function TabsDemo() {
   return (
     <Frame
       title="Several workbooks, one browser tab"
-      summary="Three workbooks are open in their own tabs, up to 350,000 cells; closing a tab frees its memory, and the network counter stays at zero."
+      summary="Three workbooks are open in their own tabs, up to 350,000 cells; closing a tab frees its memory, and none of the files leaves this browser."
     >
       <div className="flex border-2 border-ink text-[11px]">
         {DEMO_TABS.map((tab, i) => (
@@ -245,7 +245,7 @@ export function TabsDemo() {
       </div>
       <div className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
         <p className="flex items-center gap-1.5 border-2 border-ink px-2 py-1 font-bold">
-          <ShieldCheck size={12} /> Network after load: 0 requests
+          <ShieldCheck size={12} /> Files uploaded: none
         </p>
         <p className="border-2 border-ink px-2 py-1 font-bold">Grid draws ~2,000 cells, whatever the sheet size</p>
       </div>

@@ -32,6 +32,7 @@ import type { CellKey, TrustLabel } from "@/core/contracts";
 import { translateFormula } from "@/core/patch-family";
 import type { CellInput } from "@/worker/protocol";
 import { type CellDisplayState, trustDisplay } from "./audit-state";
+import { editShortcut } from "./edit-history";
 import { columnIndex, columnLetters, formatScalar, isCellError, splitKey } from "./format";
 import type { Highlight } from "./types";
 import { contentText, sampleTextLengths, type ViewCell, type WorkbookView } from "./workbook-view";
@@ -624,15 +625,12 @@ export default function LedgerGrid(props: Props) {
         return;
       }
     }
-    if (ctrl && (event.key === "z" || event.key === "Z")) {
+    // Ctrl/Cmd+Z undo; Ctrl/Cmd+Y and Ctrl/Cmd+Shift+Z redo.
+    const shortcut = editShortcut(event);
+    if (shortcut !== undefined) {
       event.preventDefault();
-      if (event.shiftKey) props.onRedo();
+      if (shortcut === "redo") props.onRedo();
       else props.onUndo();
-      return;
-    }
-    if (ctrl && (event.key === "y" || event.key === "Y")) {
-      event.preventDefault();
-      props.onRedo();
       return;
     }
     if (ctrl && (event.key === "a" || event.key === "A")) {

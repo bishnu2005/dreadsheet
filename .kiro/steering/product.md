@@ -48,7 +48,8 @@ Deferred items and their rationale live in #[[file:v2_deferred.md]].
 - No runtime LLM calls and no API keys shipped to the browser.
   Reason: zero data egress and zero secrets in a static bundle.
 - No full spreadsheet editor. Edits happen only through patch proposals.
-- No CSV export. ExcelJS CSV code path is affected by CVE-2026-78209.
+- No CSV export of a workbook. ExcelJS CSV code path is affected by CVE-2026-78209.
+  (Batch mode's summary of results is written by `src/core/csv.ts`.)
 - No VBA/macros, pivot tables, or `INDIRECT` evaluation. These cells are
   labeled `Unsupported`, never guessed.
 

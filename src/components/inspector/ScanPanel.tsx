@@ -3,14 +3,18 @@
 import { RefreshCw } from "lucide-react";
 import type { ReactNode } from "react";
 import type { CellKey, InstantScanReport } from "@/core/contracts";
+import type { LinkReport } from "@/core/link-finder";
 import { expandRange, formatCount } from "../format";
 import type { Focus } from "../types";
 import type { WorkbookView } from "../workbook-view";
+import LinksSection from "./LinksSection";
 import { BUTTON_SMALL, HEADING } from "./ui";
 
 interface Props {
   readonly view: WorkbookView;
   readonly scan: InstantScanReport;
+  /** Links to other workbooks; `undefined` when they could not be read. */
+  readonly links: LinkReport | undefined;
   readonly focus: Focus | undefined;
   readonly intentional: ReadonlySet<string>;
   /** Edits since the scan ran: it describes the workbook before them. */
@@ -64,7 +68,7 @@ function firstSentence(text: string): string {
   return end < 0 ? text : text.slice(0, end + 1);
 }
 
-export default function ScanPanel({ view, scan, focus, intentional, needsRecheck, busy, busyReason, onRecheck, onFocus, onToggleIntentional, onSelectCell }: Props) {
+export default function ScanPanel({ view, scan, links, focus, intentional, needsRecheck, busy, busyReason, onRecheck, onFocus, onToggleIntentional, onSelectCell }: Props) {
   const activeId = focus?.kind === "scan" ? focus.id : undefined;
   const total = scan.counts.loops + scan.counts.mergedTraps + scan.counts.lostLeadingZeros;
   const warnings = view.warnings;
@@ -202,6 +206,8 @@ export default function ScanPanel({ view, scan, focus, intentional, needsRecheck
           ))}
         </Group>
       ) : null}
+
+      <LinksSection links={links} onSelectCell={onSelectCell} />
 
       {warnings.length > 0 ? (
         <details>

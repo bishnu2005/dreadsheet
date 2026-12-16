@@ -28,6 +28,7 @@ import {
   runFuzzJob,
 } from "../../src/core/fuzz-engine";
 import { type HfInstance, toScalar } from "../../src/core/hf-parity";
+import { setRunBudget } from "../../src/core/run-budget";
 import {
   ENGINE_VERSIONS,
   EXCELJS_VERSION,
@@ -638,7 +639,14 @@ describe("Patch_Verifier rejections", () => {
   it("issues no receipt when the time limit interrupts verification", async () => {
     const c = await fixtureCase(RUNWAY, RUNWAY_DOMAINS);
     const patch = patchOf(synthesize(c));
-    const error = await verifyError(c.loaded, patch, { ...c.cfg, timeLimitMs: 0 });
+    // The wall-clock budget the browser UI uses; tests otherwise run under the run-count budget (Req 11.13).
+    const previous = setRunBudget("wallClock");
+    let error: PatchVerifyError;
+    try {
+      error = await verifyError(c.loaded, patch, { ...c.cfg, timeLimitMs: 0 });
+    } finally {
+      setRunBudget(previous);
+    }
     expect(error.code).toBe("INTERRUPTED");
     expect(error.patchId).toBe(patch.patchId);
     // Shown to the user as is: plain words, no internal patch id.

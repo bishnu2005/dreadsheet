@@ -22,7 +22,7 @@ This description of the Frankenstein category is based on the Kiroween category 
 
 **File:** `fixtures/kiro-demo-excelsheet.xlsx`  
 **Size:** 5,027 non-empty cells across `Loan`, `Cashflows`, and `Archive`  
-**Public sample after a production build:** `public/fixtures/kiro-demo-excelsheet.xlsx`
+**How to open it:** drop the file on the start page or use Browse files. (Until Phase 1A a production build also served it from `public/fixtures/` for the sample menu; that menu is gone, and the start page's Try Demo button opens `demo/saas-operating-model.xlsx` instead.)
 
 This workbook is deliberately large enough to show sheet switching and virtualized scrolling, while keeping the audit model small and deterministic. The 5,001-cell `Archive` sheet contains only literal values, so it proves grid scale without turning thousands of unrelated cells into fuzz inputs.
 

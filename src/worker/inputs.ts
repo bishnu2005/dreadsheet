@@ -15,7 +15,7 @@
  * Rates use cents, not `rate` doubles: HyperFormula 3.5 PMT returns #NUM! for
  * tiny positive rates, which would block every guard from verifying.
  */
-import type { CellKey, FuzzDomain, WorkbookCell, WorkbookModel } from "../core/contracts";
+import type { CellKey, FuzzDomain, FuzzInput, WorkbookCell, WorkbookModel } from "../core/contracts";
 import type { DetectedInput } from "./protocol";
 import { keyOf, type WorkbookGraph } from "./graph";
 
@@ -131,27 +131,60 @@ function isFuzzableValue(cell: WorkbookCell): cell is WorkbookCell & { readonly 
 }
 
 /**
- * Detected inputs in workbook order: scalar numbers with at least one formula
- * reading them. Value cells no formula reads (most of a raw data table) are
- * never inputs, so they cost nothing at fuzz time.
+ * The detected inputs of a workbook by cell id: scalar numbers with at least
+ * one formula reading them. Value cells no formula reads (most of a raw data
+ * table) are never inputs, so they cost nothing at fuzz time.
+ *
+ * A consolidation workbook has 260,000 of them and a rule fuzzes at most 24,
+ * so an input's domain is worked out when a rule picks it, not kept per cell.
  */
-export function detectInputs(model: WorkbookModel, graph: WorkbookGraph): DetectedInput[] {
-  const inputs: DetectedInput[] = [];
-  for (const sheet of model.sheets) {
-    let labels: Map<WorkbookCell, string> | undefined;
-    for (const cell of sheet.cells) {
-      if (!isFuzzableValue(cell)) continue;
-      const key: CellKey = keyOf(cell.ref.sheet, cell.ref.address);
-      const readBy = graph.readers(key);
-      if (readBy === 0) continue;
-      labels ??= sheetLabels(sheet.cells);
-      inputs.push({
-        key,
-        input: { ref: cell.ref, domain: inferDomain(cell.cached, cell.numFmt) },
-        label: graph.nameOf(key) ?? labels.get(cell) ?? "",
-        readBy,
-      });
+export class InputSet {
+  private readonly flags: Uint8Array;
+  /** Cell ids of the inputs, in workbook order. */
+  readonly ids: Uint32Array;
+
+  constructor(private readonly graph: WorkbookGraph) {
+    const { cells } = graph;
+    const found: number[] = [];
+    this.flags = new Uint8Array(cells.size);
+    for (let id = 0; id < cells.size; id++) {
+      if (!isFuzzableValue(cells.cellOf(id)) || graph.readersOfId(id) === 0) continue;
+      this.flags[id] = 1;
+      found.push(id);
     }
+    this.ids = Uint32Array.from(found);
   }
-  return inputs;
+
+  get size(): number {
+    return this.ids.length;
+  }
+
+  has(key: CellKey): boolean {
+    const id = this.graph.cells.idOf(key);
+    return id >= 0 && this.flags[id] === 1;
+  }
+
+  /** What a rule fuzzes in the input cell `id`. */
+  inputOf(id: number): FuzzInput {
+    const cell = this.graph.cells.cellOf(id);
+    if (!isFuzzableValue(cell)) throw new Error(`${this.graph.cells.keyOf(id)} is not an input.`);
+    return { ref: cell.ref, domain: inferDomain(cell.cached, cell.numFmt) };
+  }
+}
+
+/** Every detected input in full, in workbook order, with its display label. */
+export function detectInputs(model: WorkbookModel, graph: WorkbookGraph): DetectedInput[] {
+  const set = new InputSet(graph);
+  const labels = new Map<string, Map<WorkbookCell, string>>();
+  return Array.from(set.ids, (id) => {
+    const cell = graph.cells.cellOf(id);
+    const { sheet } = cell.ref;
+    let own = labels.get(sheet);
+    if (own === undefined) {
+      own = sheetLabels(model.sheets.find((candidate) => candidate.name === sheet)?.cells ?? []);
+      labels.set(sheet, own);
+    }
+    const key = keyOf(sheet, cell.ref.address);
+    return { key, input: set.inputOf(id), label: graph.nameOf(key) ?? own.get(cell) ?? "", readBy: graph.readersOfId(id) };
+  });
 }

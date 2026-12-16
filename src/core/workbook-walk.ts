@@ -11,7 +11,7 @@
  */
 export function foldDepthFirst<K, V>(
   start: K,
-  memo: Map<K, V>,
+  memo: Memo<K, V>,
   provisional: V,
   children: (key: K) => readonly K[],
   combine: (key: K, values: readonly V[]) => V,
@@ -46,4 +46,10 @@ export function foldDepthFirst<K, V>(
     frames[frames.length - 1]?.values.push(result);
   }
   return result;
+}
+
+/** What the fold remembers per key: a `Map`, or something smaller when keys are cell ids. */
+export interface Memo<K, V> {
+  get(key: K): V | undefined;
+  set(key: K, value: V): unknown;
 }

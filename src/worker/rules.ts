@@ -30,7 +30,10 @@ import { compileRules, printRule } from "../core/ears-compiler";
 import { relativeFormula } from "../core/patch-family";
 import { calledFunctions } from "../core/preflight-scanner";
 import { columnLetters, keyOf, type WorkbookGraph } from "./graph";
-import type { CompiledRule, DetectedInput, RuleCoverage, RuleSpec } from "./protocol";
+import type { CompiledRule, RuleCoverage, RuleSpec } from "./protocol";
+
+/** The detected inputs of a workbook, asked by key (`InputSet`, or a plain set of keys). */
+type InputKeys = Pick<ReadonlySet<CellKey>, "has">;
 
 export const MAX_INFERRED_RULES = 16;
 
@@ -269,7 +272,7 @@ interface Proposal {
   readonly basis: string;
 }
 
-function proposalsFor(graph: WorkbookGraph, key: CellKey, cell: WorkbookCell, inputKeys: ReadonlySet<CellKey>): Proposal[] {
+function proposalsFor(graph: WorkbookGraph, key: CellKey, cell: WorkbookCell, inputKeys: InputKeys): Proposal[] {
   const formula = cell.formula ?? "";
   const subject = operandText(graph, key, cell);
   const plainSubject = cellOperandText(cell.ref.sheet, cell.ref.address);
@@ -359,16 +362,15 @@ function outputScore(graph: WorkbookGraph, key: CellKey, sheet: string): number 
 function cliffProposals(
   graph: WorkbookGraph,
   labels: ReadonlyMap<CellKey, CellTrustEntry>,
-  inputKeys: ReadonlySet<CellKey>,
+  inputKeys: InputKeys,
   loopCells: ReadonlySet<CellKey>,
   probe: Probe,
 ): { readonly key: CellKey; readonly proposal: Proposal }[] {
   const found: { key: CellKey; proposal: Proposal }[] = [];
   /** Cells examined per formula shape; a shape with a proposal is done. */
   const tries = new Map<string, number>();
-  const position = new Map<CellKey, number>();
   let examined = 0;
-  for (const [key, cell] of graph.cells) {
+  for (const [key, cell] of graph.cells.formulas()) {
     if (found.length >= MAX_CLIFF_RULES || examined >= MAX_CLIFF_CANDIDATES) break;
     if (cell.formula === undefined || cell.readError !== undefined || typeof cell.cached !== "number") continue;
     const label = labels.get(key)?.label;
@@ -391,13 +393,12 @@ function cliffProposals(
       for (const compareKey of conditionKeys(graph, conditions, feederCell.ref.sheet)) compared.add(compareKey);
     }
     if (compared.size === 0) continue;
-    if (position.size === 0) [...graph.cells.keys()].forEach((cellKey, i) => position.set(cellKey, i));
-    const depth = graph.distances([key]);
+    const depth = graph.closure([key]);
     // Nearest to the output first, then in workbook order. Index cells (month 1, 2, 3, ...) are positions, not
     // amounts: a cohort that "drops" when its start month moves later is what a start month means.
     const tested = [...graph.closure(compared)]
       .filter((feeder) => inputKeys.has(feeder) && !isIndexCell(graph, feeder))
-      .sort((a, b) => (depth.get(a) ?? Number.MAX_SAFE_INTEGER) - (depth.get(b) ?? Number.MAX_SAFE_INTEGER) || (position.get(a) ?? 0) - (position.get(b) ?? 0))
+      .sort((a, b) => (depth.get(a) ?? Number.MAX_SAFE_INTEGER) - (depth.get(b) ?? Number.MAX_SAFE_INTEGER) || graph.cells.idOf(a) - graph.cells.idOf(b))
       .slice(0, MAX_CLIFF_PROBES);
     for (const input of tested) {
       const loaded = graph.cells.get(input)?.cached;
@@ -430,19 +431,17 @@ export function inferRules(
   model: WorkbookModel,
   ledger: readonly CellTrustEntry[],
   graph: WorkbookGraph,
-  inputs: readonly DetectedInput[],
+  inputKeys: InputKeys,
   loopCells: ReadonlySet<CellKey>,
   probe?: Probe,
 ): InferredRules {
   const labels = new Map<CellKey, CellTrustEntry>(ledger.map((entry) => [keyOf(entry.ref.sheet, entry.ref.address), entry]));
-  const inputKeys = new Set(inputs.map((input) => input.key));
 
   // Templates in workbook order of their first cell, split by tier: 0 = may raise an error, 1 = SUM checks only.
   const tiers: Map<string, Candidate[]>[] = [new Map(), new Map()];
   const sheetOrder = new Map(model.sheets.map((sheet, i) => [sheet.name, i]));
-  let order = 0;
-  for (const [key, cell] of graph.cells) {
-    order++;
+  for (const [key, cell] of graph.cells.formulas()) {
+    const order = graph.cells.idOf(key) + 1;
     if (cell.formula === undefined || cell.readError !== undefined) continue;
     const entry = labels.get(key);
     if (entry === undefined || entry.label === "Unsupported") continue;
@@ -534,7 +533,7 @@ export function inferRules(
       if (picked.some((entry) => entry.candidate.key === key)) continue;
       const cell = graph.cells.get(key);
       if (cell === undefined) continue;
-      const position = [...graph.cells.keys()].indexOf(key) + 1;
+      const position = graph.cells.idOf(key) + 1;
       const candidate: Candidate = { key, order: position, sheet: cell.ref.sheet, proposals: [proposal] };
       const rules = compileFor(candidate);
       if (rules.length === 0) continue;

@@ -2,6 +2,326 @@
 
 Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
+## Phase 2 Core: PDF report, Batch, licence keys, launch prep (2026-12-16, `docs/ROADMAP.md`)
+
+Branch `feat/phase-2`, cut from `feat/phase-1b` at `9ca0295`. That commit was pushed on 2026-12-16 with the
+owner's go-ahead and passed CI (guard, checks, scale). `main` is untouched. Phase 2 Core (`b127e21`) was
+pushed on 2026-12-16 with the owner's go-ahead and passed CI: the scale job first failed in `npm ci`
+(exit 152, the test never started) and passed on a re-run of the same commit. The surgical export writer, Team tier, Office.js, Tauri,
+licence webhooks, and PPP pricing stay deferred.
+
+- **PDF Audit Sign-Off Report (item 1):** `src/report/` (model, text, writer, canvas painter), shown in
+  Patch & Export by `src/components/pro/ReportSection.tsx`. `FUZZ_DONE` now carries `engines` and `editCount`.
+  Gate, `tests/unit/sign-off-report.test.ts` (10, `heavy` lane): the PDF's text is read back and compared
+  with the file and the receipts, for the demo (`f3ecdabb…cca09`, 3 receipts) and the 85k workbook
+  (`a7c8957b…529d4`, 7 receipts). `pdf-lib` is a chunk of its own (421,785 bytes) that loads on the first
+  report. The start page grew by 0.9 KB gzip (190,666 to 191,542 bytes).
+- **Batch mode (item 2):** `src/components/batch/`. One worker per file, two at a time, ended after each
+  file. `tests/unit/batch-runner.test.ts` (10): 20 files, results equal to a tab's own audit, a bad file and a
+  crashed worker fail alone, Stop, the CSV.
+- **Licence keys (item 3):** `src/core/ed25519.ts` and `licence.ts` (pure, no Web Crypto), the owner's CLI
+  `tools/licence.ts` (`npm run licence`), `src/components/pro/`. `tests/unit/licence.test.ts` (15) checks the
+  verifier against Node's own Ed25519. The private key and the list of issued licences are in `.dreadsheet`
+  in the owner's home folder, never in the repository. The app stores a key only when "Remember this key"
+  is ticked; `/privacy` says so.
+- **Checkout (item 3):** `src/components/site/Checkout.tsx` turns a Pricing button on for a Paddle address
+  only. The three links in `storefront.ts` are still empty, so the buttons read "Checkout opens soon".
+- **Launch prep (item 4):** `README.md`, `/verify`, share images (`tools/share-image.html` is the template),
+  a DreadSheet icon in place of the Next.js one. Pricing, Terms, and Refund no longer promise a ship date
+  for the report, because it exists.
+- **Browser check** (headless Chrome, `out/` with the `vercel.json` headers, final build):
+  - Licence, report, and download on three setups: `http://127.0.0.1` (secure context), the same with the
+    connection off, and a plain-http host name where `crypto.subtle` is missing. A damaged key is refused, a
+    real one unlocks in about 40 ms, the PDF's two SHA-256 values match the demo and its download, 3
+    receipts. 0 CSP violations, 0 console errors, 0 exceptions, GET requests only, one host. With the
+    connection off, audit, Verify all, unlock, and the `.xlsx` download work; the first PDF report says it
+    needs the connection once, and Chrome logs those 3 script files as not loaded. On plain http Chrome
+    logs that it ignores Cross-Origin-Opener-Policy there.
+  - Batch: 20 files (350k, two 85k, two unreadable) in 129 s, at most 2 workers, page heap at most 28 MB,
+    no crash. 18 reports, each with the SHA-256 of its file; the 2 unreadable files say why. The 350k file
+    is "Partly fixed" (8 of 12): 4 checks reached the time limit, as Verify all does in a tab.
+  - Hindi and Japanese names print correctly. No page is wider than a 375 or 768 px screen.
+- **Found by the browser check and fixed:** a report did not say when the time limit was why a fix is
+  unproven (350k workbook; now in the PDF, the Batch table, and the CSV); the key form pushed the fixes
+  down the panel (now behind "Enter licence key"); `/verify` and the start page's feature sections were
+  wider than a 375 px screen.
+- **Edits after a re-check (older than this phase), fixed in a commit of its own:** after Re-check or an
+  audit on an edited workbook the page counted 0 edits, so "Download edited copy" and the unsaved warning
+  went away, and Undo left the edited value on screen while the worker had the file's. `WORKBOOK_REBASED`
+  carries `editCount`; `WorkbookView.rebased` keeps it and knows that its snapshot holds edits. The
+  unsaved warning (`hasUnsavedWork`) now ends when a downloaded file holds the edits: an edited copy, or a
+  fixed copy. `tests/unit/edit-history.test.ts` (4 new). Seen before and after in Chrome. Checks, all exit 0:
+  typecheck, lint, `test:hooks`, build, `npm test` 49 files, 947 tests, 177 s; `test:props` 12, 23 s.
+- **The live site** (`siteUrl`) still serves the build of 2026-12-10 from `main`, without a
+  Content-Security-Policy header. `README.md` and `/verify` tell readers to look for that header, so they are
+  true only once this branch is deployed.
+- **Done Gate (final code), all exit 0:** `npm run typecheck` 5 s; `npm run lint` 19 s; `npm test` 49 files,
+  943 tests, 172 s; `npm run test:props` 5 files, 12 tests, 21 s; `npm run test:hooks` 4 s; `npm run build`.
+  `npm run test:scale` 1 test, 286 s, run after the push.
+- **Locked files:** `tests/properties/`, `fixtures/`, `tests/stress-workbooks/`, and
+  `tests/regression-workbooks/` are unchanged.
+- **Open for the owner:** seller name, contact email, governing law, and the three Paddle links in
+  `storefront.ts`; the Paddle application; a lawyer's review; a backup of the signing key.
+- **Next:** wait for the owner: push the edit-count fix, decide when to merge into `main`, and decide on the
+  surgical export writer.
+
+## Phase 1B: RAM diet, Diff, Phantom Links, Keep checking (2026-12-16, `docs/ROADMAP.md`)
+
+Branch `feat/phase-1b`, cut from `feat/phase-0-1a`. `main` is untouched. `b6d869c` was pushed on
+2026-12-16 with the owner's go-ahead and passed CI on GitHub (guard, checks, scale). Deferred
+items stay deferred (Bloat X-ray, link breaker, worker hibernation, all of Phase 2).
+
+- **RAM diet (item 3):** `pristine` was not a duplicate: it is the same object as the loaded model. The
+  two real retainers were (1) per-cell indexes keyed by strings, built separately by the fuzz engine,
+  the patch verifier, the rule compiler, and the precedent graph, plus one object per detected input,
+  and (2) HyperFormula's dependent lists, which reserve room for 17 entries and mostly hold one. Now
+  `src/core/cell-index.ts` keeps one typed-array index per model (about 3 bytes a cell),
+  `src/worker/graph.ts` and `src/worker/inputs.ts` work on cell ids, and `trimDependentLists` in
+  `hf-parity.ts` cuts the lists to length.
+- **Heap on the 350k workbook** (Chrome, production build, `wallClock` budget, worker heap sampled over the
+  DevTools protocol, old and new builds run in turn on the same machine):
+  | Run | Phase 1A build: peak | Phase 1B build: peak |
+  | --- | --- | --- |
+  | Natural collection, 3 runs each | 807, 804, 805 MB | 631, 504, 494 MB |
+  | Forced collection between stages, 2 runs each | 798, 799 MB | 442, 439 MB |
+  | Held after load / audit / Verify all (forced) | 170 / 248 / 251 MB | 84 / 105 / 125 MB |
+
+  Outside the pairs: the 1B build also peaked at 637 MB, the 1A build at 686 MB, and the 1A build at
+  1,118-1,195 MB on 2026-12-11. The peak follows Chrome's collector, so judge by repeated runs or by
+  the held figures, never by one run. Every 1B run ended at 12/12 after one press of Keep checking
+  (about 15 s); Verify all alone proves 8/12 on this machine, and the 1A build stops there. At a measured
+  4.45x slowdown (a CPU cap on Chrome's renderer processes, since DevTools throttling does not slow
+  workers): "Checked 36 of 10,000 inputs before the time limit", then 12/12 after 138 s, peak 365 MB.
+  Comparing the 350k workbook with a second copy of itself: 2.7 s, peak 478 MB. 0 CSP violations and 0
+  console errors in all runs.
+- **Keep checking (P1-2, item 6):** a re-test the clock stops is a `CutShort` (cell, tests done, tests
+  planned), shown in Patch & Export as "Checked N of 10,000 inputs before the time limit: …" with a Keep
+  checking button. `KEEP_CHECKING` goes on from the test it stopped at until 200 tests held
+  (`MIN_HELD_RUNS`, the same bar as before; it does not run all 10,000), at most 10 minutes a check, and
+  Stop keeps the tests made. Rules the audit could not finish get the same button.
+  `tests/unit/keep-checking.test.ts` (7).
+- **Phantom Links Finder (item 5):** pure `src/core/link-finder.ts` and `package-xml.ts` read the package
+  XML (ExcelJS drops most places a link hides). Formulas, defined names with hidden ones, charts, data
+  validation, conditional formatting, also sparklines, shapes, form controls, tables, and pivot
+  sources. Shown in Structural Scan (`LinksSection.tsx`). `tests/unit/link-finder.test.ts` (17): three
+  planted fixtures, each compared with the exact list, so a missed or an extra place fails.
+- **Diff (item 4):** pure `src/core/workbook-diff.ts` and `row-align.ts`; `placedFormula` and
+  `renameSheets` in `patch-family.ts` move each old formula to where its references went before
+  comparing. Worker request `COMPARE`; toolbar button Compare; `DiffView.tsx` takes the workbook area
+  until it is closed or an audit starts. Edits in the open workbook are part of the comparison.
+  `tests/unit/workbook-diff.test.ts` (5 pairs, exact output, plus the reverse direction and external
+  references) and `tests/unit/diff-text.test.ts` (7).
+- **Found by the browser check and fixed:** a re-saved `[1]Rates!$B$2` came back as `'[1]Rates'!$B$2` and
+  was listed as a changed name; Re-check dropped the links list; Start audit ran hidden behind an open
+  comparison.
+- **Browser check** (headless Chrome 158 against `out/` with the `vercel.json` headers): the demo's one
+  planted link is listed, also after an edit and Re-check; a changed copy of the demo gives exactly the
+  planted changes ("1 sheet added and 2 rows added. 1 value and 24 formulas changed."), Swap sides,
+  click-to-cell, and a refused file work; 0 CSP violations, 0 console errors, 0 exceptions, 0 fetch/XHR,
+  0 off-origin requests.
+- **Done Gate (final code):**
+  all exit 0: `npm run typecheck` 5 s; `npm run lint` 20 s; `npm test` 44 files, 883 tests, 130.70 s;
+  `npm run test:props` 5 files, 12 tests, 19.09 s; `npm run test:hooks` 34/34, with the core boundary
+  scan; `npm run test:scale` 1 test, 280.70 s; `npm run build` 6 static routes. The browser check was run
+  again on that build and passed.
+- **Locked files:** `tests/properties/`, `fixtures/`, `tests/stress-workbooks/`, and
+  `tests/regression-workbooks/` are unchanged.
+- **Known limits** (`KNOWN_LIMITATIONS.md`): links built as text (`INDIRECT`) and `HYPERLINK` targets are
+  not found; Compare ignores formats, charts, and column widths; rewritten blocks over 250,000 row
+  pairs are paired in order.
+- **Still open for the owner (from 1A):** the placeholders in `src/components/site/storefront.ts`, the
+  refund window, and a lawyer's review of the legal pages.
+- **Review after the push (2026-12-16), three fixes in a commit of their own:**
+  - `scripts/ci/guard-locked.mjs` failed a push whose last pushed commit had been amended away (the red run
+    of `feat/phase-0-1a` at `a8cda9f`): a CI checkout lacks that commit. It now checks the whole branch
+    against `main` then, and stops with exit 2 when `main` itself was rewritten. Replayed with that push:
+    the old script exits 2, the new one passes. `tests/unit/guard-locked.test.ts` (4). The old run stays red.
+  - Compare said nothing when only the order of the sheets had changed (a 3D reference such as
+    `SUM(Jan:Mar!A1)` depends on it). `WorkbookDiff.tabOrder`, a sentence in the summary, and a "Tab order"
+    entry in the list. The list's own entries can no longer be mistaken for a sheet called "names".
+  - Outdated lines here, in `docs/ROADMAP.md`, and in `KNOWN_LIMITATIONS.md`.
+  - Extra check, not kept as a test: 4,000 random sheets, each compared with itself and with one edit, one
+    inserted row, and one deleted row; every report was right.
+  - Checks, all exit 0: typecheck 6 s; lint 18 s; `test:hooks` 34/34; build 29 s; `npm test` 45 files,
+    891 tests, 126.14 s; `test:props` 12, 18.48 s; `test:scale` 1, 271.28 s. Browser check on that build:
+    the Phase 1B flow and a copy of the demo with its tabs reordered; 0 CSP violations, 0 console errors,
+    0 fetch/XHR.
+- **Next:** wait for the owner. Pushing the review fixes and starting Phase 2 each need a go-ahead.
+
+## Phase 1A: storefront, landing redesign, Try Demo (2026-12-10, `docs/ROADMAP.md`)
+
+Approved by the owner after Phase 0, with Phase 1 split into 1A and 1B. Phase 1B
+(RAM diet, Diff MVP, Phantom Links Finder, P1-2) is the section above.
+
+- **Option (b):** `vitest.config.mts` has a `scale` project holding only
+  `tests/unit/stress-06-mega-scale.test.ts`. `npm test` runs `--project=!scale`; `npm run test:scale`
+  runs it alone; CI has a separate `scale` job (45 min timeout). First measured run of `npm test`
+  without it: 142 s (36 files, 814 tests), against ~363 s with it and the 196.46 s baseline.
+- **Demo workbook:** `tools/generate-demo-workbook.ts` (`npm run demo-workbook`) writes
+  `demo/saas-operating-model.xlsx` deterministically (same bytes on every run; sha256 `f3ecdabb…cca09`,
+  124,206 bytes): Assumptions (2 named inputs), Customers (1,600 accounts), Model (24 months of
+  actuals); 19,449 cells, 3,297 formulas, all `Verified`. Three planted families: `Customers!K2:K1601`
+  `=J2/H2` (1,600 copies, the "fix every copy" case), `Model!F5:F28` `=(B5-C5)/B5`, `Model!I5:I28`
+  `=(E5-MinCash)/H5`; one phantom link (`FX_EUR_USD` → `[1]Rates!$B$2` in "FX Rates 2024.xlsx", read by
+  no formula). Every formula reads its own row and named inputs only: a month-on-month cash chain made
+  Verify all take ~60 s, the row-local design takes ~15 s. Node session flow: load 0.53 s, audit 1.0 s
+  (6 rules fail, 3 candidates), Verify all 14.6 s (3/3), download 1.9 s (`.verified.xlsx`, 1,648 family
+  cells patched, nothing omitted, the link kept), re-audit 6/6 passed. `tests/unit/demo-workbook.test.ts`
+  (3, `heavy` lane) checks the properties, not the bytes, so an Excel-saved copy can replace the file.
+- **External links on export (found while building the demo):** ExcelJS 4.4 dropped
+  `xl/externalLinks/*` and `<externalReferences>` but kept `[1]…` formulas and names. New pure
+  `src/core/external-links.ts`; `writeWorkbook` restores the links (relationship type and namespace
+  copied from the source). `tests/unit/external-links.test.ts` (4); `export-loss.test.ts` still 28/28.
+- **Try Demo without fetch:** `next.config.ts` adds an always-inline `asset` rule for `.xlsx` (Next's
+  asset generator `filename` option breaks `asset/inline`); `src/components/demo-workbook.ts` does
+  `import("../../demo/saas-operating-model.xlsx")` and decodes with `atob`; source kind `sample` became
+  `demo`; the `fetch` in `WorkbookWorkspace.tsx` is gone. `SampleMenu.tsx`, `scripts/copy-fixtures.mjs`,
+  the predev/prebuild hooks, the `public/fixtures` copy and its ignore rule, and the `page.tsx` readdir
+  are deleted. Hover or focus on Try Demo loads the chunk and starts a spare worker
+  (`prewarmWorker`, `src/worker/client.ts`); Browse files prewarms the worker too.
+- **CSP:** `vercel.json` `connect-src 'none'`. `privacy-claims.test.ts`: no network API at all, the demo
+  loads by `import()`, no `next/link` import (it prefetches page data), absolute URLs only as https
+  checkout links in `src/components/site/storefront.ts`. ESLint `@next/next/no-html-link-for-pages` is
+  off with the reason in `eslint.config.mjs`.
+- **Landing (P1-5, P2-1 to P2-6):** `Landing.tsx` rewritten: `ds-grid-paper` on the root (it now also
+  sets the paper background colour), wordmark-only `SiteHeader`, two-line `h1`, dashed drop zone with
+  Browse files and Try Demo, one privacy line, feature sections without dividers or buttons, footer
+  links (not inside a new tab). Window-level capture-phase `dragenter/dragover/dragleave/drop` guard
+  and one full-window overlay in `DreadSheetApp.tsx`. `use-reveal.ts`: IntersectionObserver fade-up
+  for sections below the fold and paused demo loops off screen; static under reduced motion.
+  Refusals no longer repeat the file name ("report.pdf is not an .xlsx workbook…").
+- **Storefront (item 1):** `/pricing`, `/terms`, `/privacy`, `/refund` (`src/app/*/page.tsx`, static,
+  metadata) with `src/components/site/SiteChrome.tsx` and `storefront.ts`. Owner placeholders (shown
+  marked until set): seller legal name, contact email, governing law, PDF report ship date, three
+  Paddle checkout links; refund window 30 days is a proposed default. Legal texts need a lawyer's
+  review. `tests/unit/storefront.test.ts` (6).
+- **P2-8:** Kiro spec `02-loader-and-landing-fixes`: task 3 closed as superseded, task 4 updated
+  (verification ran here; its commits need a git repository and the owner).
+- **P2-9:** `workbook-census.ts` merge and cell-address patterns accept single quotes; test in
+  `workbook-scale.test.ts`.
+- **Browser check:** installed Chrome 158, headless, temporary
+  profile, driven over the DevTools protocol (`scratchpad/chrome-check.mjs`) against `out/` served by
+  `scripts/serve-out.mjs` with the `vercel.json` headers. Start page at 375/768/1280/1920 and the four
+  storefront pages at 375/1280: 0 console errors, 0 exceptions, 0 CSP violations, 0 fetch/XHR, 0
+  off-origin requests, no horizontal overflow, grid on the root covering the page with no band over
+  it, minimum text contrast 5.27:1. `h1` lines: 2 at 1280 and 1920, 3 at 768, 5 at 375. Motion: 4
+  sections wait below the fold and all show after scrolling; under reduced motion none wait and 0
+  animations run. Drops through Chrome's own drag events: a PDF gets the refusal alert and the page
+  stays; an `.xlsx` on the page margin opens in a tab; an `.xlsx` dropped on a modal `<dialog>` over a
+  workbook opens in a new tab. The demo opens on Logic Rules (6 rules) and its audit reports "6
+  problems found · 3 fixes ready to verify". Try Demo press to grid (final build): 0.82-0.91 s with a
+  150-300 ms hover (cold or warm cache); 1.03-1.10 s with no hover (the worker's own load is ~0.75 s).
+  Mobile 375 px at 4x CPU slowdown over three runs: CLS 0, LCP 136-348 ms, load 608-723 ms, 813 KB,
+  13 requests (localhost, no network throttling). Print media shows every section (a print rule added
+  after a full-page capture showed unscrolled sections blank).
+- **Lighthouse (2026-12-11, 13.8.0 mobile, installed in the scratchpad only, local `out/` without
+  compression):** start page over three runs: Performance 84/86/85, Accessibility 98, Best Practices
+  100, SEO 91; FCP and LCP 1.1 s, TBT 540-630 ms, CLS 0.001. Pricing, Terms, Privacy, Refund:
+  Performance 94/95/97/96, Accessibility 100. The SEO 91 is caused by our own CSP: `connect-src 'none'`
+  blocks Lighthouse's fetch of robots.txt.
+- **Start page speed (2026-12-11, the P2-6 gate):** the first diagnosis (looping animations) was wrong:
+  scores fall near 85 or near 95 at random on the same build, and with every loop off it still scored
+  85. The causes: (1) when Lighthouse launches Chrome, the main thread waits for Chrome's graphics
+  process (60-110 ms, times 4), which pushes the first layout into the counted window; as built,
+  `--disable-gpu` gave 93-96 in five of five runs, and Pricing loses points the same way; (2) layout of
+  five off-screen sections, twice (the web font's arrival is the second); (3) the workbook editor in
+  the start page's script. Fixes: `content-visibility: auto` with measured placeholder heights on
+  `[data-reveal]` sections, and on the "How it works" tile on phones; loops (`[data-loops]`) run only
+  while `use-reveal.ts` reports them on screen, so none run while the page loads; the editor moved to its
+  own chunk (`src/components/workspace-chunk.ts`; start page script 174 KB to 50 KB), preloaded on
+  hover, focus, or drag, with a plain error and a working retry if it fails to load; `<main>` on the
+  start page. Tried and dropped: removing the Arial fallback face (CLS 0.095).
+  After: Performance 96-97 in a running Chrome (7 runs, median 97; 93-95 before), 89-92 on a fresh
+  launch (7 runs, median 91, the stall in all seven; 82-94 before, median 85); Accessibility 100; CLS
+  0.001; storefront pages 99 in a running Chrome. Browser check: 24 checks, 0 errors; at 412, 768, and
+  1280 px no loop runs off screen and no scroll jump; Try Demo 0.78-0.91 s with hover, 0.99-1.10 s
+  without (unchanged). Three new tests in `tests/unit/landing.test.ts`. Checks, all exit 0: typecheck,
+  lint, `npm test` (39 files, 838 tests, 138.19 s), `test:props` (12), `test:hooks` (34), build.
+  `test:scale` was not re-run: no engine code changed.
+- **Git (2026-12-11):** `.git` sat one folder above the project, so it showed every tracked file as
+  deleted. It is now in the project root, and Phase 0 and Phase 1A are on `feat/phase-0-1a`, branched
+  from `origin/main` at `d5c4660`. Earlier "no `.git`" notes are out of date. The branch stops tracking
+  `.kiro/hook-audit.log` (P2-7). Nothing is pushed without the owner's approval.
+- **Done Gate (all exit 0):** `npm run typecheck` 5 s; `npm run lint` 18 s; `npm test` 39 files, 835
+  tests, 138.28 s (wall 141 s; baseline 196.46 s); `npm run test:props` 5 files, 12 tests, 19.91 s;
+  `npm run test:hooks` 34/34 with the core-boundary scan; `npm run test:scale` 1 test, 344.31 s;
+  `npm run build` (6 static routes: `/`, `/pricing`, `/terms`, `/privacy`, `/refund`, `/_not-found`).
+  The print CSS rule came after the test run; the final build and browser check include it.
+- **Locked files:** against the original ZIP, `tests/properties/`, `tests/regression-workbooks/`,
+  `fixtures/`, `tests/stress-workbooks/` 0 differ; 48 modified, 38 added, 3 deleted
+  (`.kiro/hook-audit.log`, `scripts/copy-fixtures.mjs`, `SampleMenu.tsx`).
+- **Next (done):** the owner reviewed Phase 1A and approved Phase 1B.
+
+## Phase 0: fix and stabilize (2026-12-10, `docs/ROADMAP.md`)
+
+Workspace: a ZIP of `main` at `d5c4660` on a Windows 11 machine (16 logical CPUs, 16 GB, Node 24.16.0,
+npm 11.13.0). There is no `.git`, so nothing is committed or pushed, P1-6 is skipped, and the P2-7
+untrack step does not apply. Only Phase 0 is done; Phase 1 waits for the owner's approval.
+
+- **P0-4 Redo:** pure `src/components/edit-history.ts` (`runEdit`, `editShortcut`); the workspace and
+  grid use it. `tests/unit/edit-history.test.ts` (27).
+- **P1-3 HF leak:** `buildParityInstance` destroys a half-built instance. `hf-parity-build.test.ts` (3).
+- **P0-2 Zip bombs:** `src/core/zip-limits.ts` (central directory + ZIP64, then a streaming inflate
+  counter; 256 MB total, 128 MB per part, ratio 250 over 16 MB, 20,000 entries); every census read goes
+  through it. `load-limits.test.ts` (15) with generated bombs from `tests/unit/support/zip-bomb.ts`.
+- **P0-3 Error classes:** `src/core/load-failure.ts`; the adapter's catch-all is split into
+  FILE_TOO_LARGE (limits, out of memory), PARSE_FAILED (damaged data, a damaged part named in words),
+  ENGINE_FAILED, and INTERNAL with a `DS-LOAD-*` diagnostic. `load-errors.test.ts` (31).
+- **P1-1 Deterministic tests:** `src/core/run-budget.ts`; Vitest sets `runCount`
+  (`tests/setup/run-budget.ts`), so no `interruptAfterTimeLimit` and nominal plan costs; the browser
+  keeps `wallClock`. Vitest projects: unit, properties, heavy, stress (own timeouts, all in parallel:
+  `fileParallelism: false` put them in a trailing sequential phase, ~500 s against ~340 s). Requirement
+  11.13 amended. The 06 flow moved to `stress-06-mega-scale.test.ts`; its time checks are runaway
+  guards (180 s per Verify, was 45 s; 900 s per flow, was 240 s). Under run count the flow is about
+  330 s here: load 9, audit 25-28, Verify all 80-85 (LATAM 56-59, 200 consolidation retests), export 34,
+  re-audit 176-182 (I9-I12 run 776/776/200/200 planned tests at 33-37 s each). Real cost per work unit
+  is ~2.5e-4 ms here against the nominal 3e-5. A larger heap changes nothing (8 GB: 332 s).
+  `npm test` took ~340 s with every lane in parallel and ~363 s with properties first, against the
+  196.46 s baseline: the ≤10% target is not met.
+  With every lane in parallel, one of six runs failed. P12 in `tests/properties/` (locked; its own
+  10 s `interruptAfterTimeLimit`) stopped after 195 of its 200 `.xlsx` round trips. The `properties`
+  project now runs first in its own `sequence.groupOrder` group (Vitest awaits each group before the
+  next), and unit, heavy and stress run together after it.
+- **Done Gate (final tree, 2026-12-10):**
+  - `typecheck` and `lint`: exit 0.
+  - `npm test` ×3: 37 files and 815 tests each, in 362.36 s, 364.58 s and 362.79 s.
+  - `test:props`: 5 files, 12 tests.
+  - `test:hooks`: 34/34.
+  - `build`: exit 0.
+  - Against the ZIP, all four locked folders have 0 differing files. 34 files changed, 22 were added
+    and 1 deleted (`.kiro/hook-audit.log`).
+- **P0-1 Export honesty:** contracts 1.6.0 (`EXPORT_OMITS_PARTS`, `OmittedPart`,
+  `WorkbookModel.omittedParts`, `VerificationReceipt.omittedParts`); `src/core/export-loss.ts` lists
+  at load what ExcelJS 4.4 drops (found by exporting each kind: charts, shapes, absolute pictures,
+  pivots and caches, slicers, timelines, threaded comments, controls, VBA; cell-anchored pictures and
+  notes survive). UI: list before download, "Download anyway" for both downloads, banner and load
+  warning, receipt line. `export-loss.test.ts` (28) checks the list equals what an export drops.
+- **P0-5 Privacy copy:** "No network" claims replaced ("Your files never leave this browser", "No
+  uploads · No accounts · No analytics", "Check it yourself: DevTools → Network").
+  `privacy-claims.test.ts` backs them (source scan, dependencies, CSP).
+- **P0-6 Headers:** `vercel.json` (CSP and hardening headers on `/(.*)`); `scripts/serve-out.mjs`
+  serves `out/` with them for the browser check.
+- **P1-4 CI:** `.github/workflows/ci.yml` + `scripts/ci/guard-locked.mjs` (checked in a scratch git
+  repo: passes clean changes, fails edits/deletes under `tests/properties/` and a committed log).
+- **P2-7:** `.kiro/hook-audit.log` ignored after the `.kiro/**` negation and deleted (172 bytes). The
+  hook self-test's `--scan` case wrote the real log when it failed; it now uses the temporary log like
+  the other cases (`scripts/hooks/selftest.mjs`).
+- **Found at the gate:** `load-failure.ts` matched pako's "invalid window size", and the core-boundary
+  scan reads the word `window` as the global. That message only comes from zlib headers, which jszip
+  never inflates (`raw: true`), so the alternative was removed. CI sets `NEXT_TELEMETRY_DISABLED`.
+- **Browser check** (built `out/` served by `scripts/serve-out.mjs` with the `vercel.json` headers, in
+  the desktop app's browser pane):
+  - All 16 refusals were plain messages: zip bombs at 300 MB, 2.6 GB, a lying directory and ZIP64 5 GB;
+    XXE; billion laughs; csv, docx, pptx, xls, xlsb; an empty file and an empty zip; encrypted;
+    truncated; `.xlsm`. Each took 0.2-0.6 s including the fetch. The first, the 300 MB bomb, was read
+    after a fixed 2.5 s wait, so it was not timed.
+  - `vba-inside`, `xss-payloads` and `dde-cmd` open in tabs with no script run (`alert` never called).
+  - `chart-plan`: banner, "will not include: 1 chart" list, "Download anyway" (Cancel and confirm,
+    both for the verified file and for the edited copy), receipt line, "Not included" parts.
+  - `plain-plan` and the `saas-runway` sample: no list and no prompt; audit, Verify all, download.
+  - Redo works through Ctrl+Y, Ctrl+Shift+Z and the button.
+  - 6 workbook tabs open at once; 0 console messages, 0 CSP violations, every request same-origin.
+
 ## Spec 02-loader-and-landing-fixes (in progress, nothing committed or staged)
 
 Task 1.1 (review and complete the core changes), 2026-12-05:

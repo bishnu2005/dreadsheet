@@ -25,6 +25,7 @@
  */
 import * as fc from "fast-check";
 import type { RawCellContent, SimpleCellAddress, SimpleCellRange } from "hyperformula";
+import { type CellIndex, cellIndexOf } from "./cell-index";
 import type { Clock } from "./clock";
 import {
   type CellError,
@@ -43,20 +44,23 @@ import {
   type FuzzJobSummary,
   type MonotonicPair,
   type ShrinkStep,
-  type TrustLabel,
   type WorkbookCell,
   type WorkbookModel,
 } from "./contracts";
 import { buildArbitrary, isDomainError, printRule } from "./ears-compiler";
 import { type HfInstance, toScalar } from "./hf-parity";
+import { timeLimitPlugins } from "./run-budget";
 import { scalarEqual, withinTolerance } from "./scalar";
-import { SheetGrid } from "./workbook-grid";
-import { foldDepthFirst } from "./workbook-walk";
+import { foldDepthFirst, type Memo } from "./workbook-walk";
 
 /** `timeLimitMs` for fuzz runs started from the browser UI (Requirement 11.12). */
 export const INTERACTIVE_TIME_LIMIT_MS = 2500;
 
-/** `timeLimitMs` for Deterministic_Mode: `npm run test:props` and `--mode stub` (Requirement 11.13). */
+/**
+ * `timeLimitMs` for Deterministic_Mode: `npm run test:props` and `--mode stub` (Requirement 11.13). Under the
+ * run-count budget (`run-budget.ts`, selected for every test run) it is carried in the config but bounds nothing:
+ * the run count does, so a busy machine cannot change a result.
+ */
 export const DETERMINISTIC_TIME_LIMIT_MS = 10_000;
 
 // ---------------------------------------------------------------------------
@@ -109,12 +113,12 @@ export function isReplayMiss(value: object): value is ReplayMiss {
 // Workbook index: cell lookup and direct precedents
 // ---------------------------------------------------------------------------
 
-/** A resolved cell: model key, HF address, and workbook-order sort key. */
+/** A resolved cell: model key, HF address, and its id in the model's cell index. */
 interface CellAt {
   readonly key: CellKey;
   readonly address: SimpleCellAddress;
-  /** Sheet position, 0-based row, 0-based column. */
-  readonly order: readonly [number, number, number];
+  /** -1 for a cell the model stores nothing in. */
+  readonly id: number;
 }
 
 const A1_ADDRESS = /^\$?([A-Za-z]{1,3})\$?(\d+)$/;
@@ -133,31 +137,32 @@ function columnLetters(index: number): string {
   return letters;
 }
 
-function byWorkbookOrder(a: CellAt, b: CellAt): number {
-  return a.order[0] - b.order[0] || a.order[1] - b.order[1] || a.order[2] - b.order[2];
-}
-
 function isRange(target: SimpleCellAddress | SimpleCellRange): target is SimpleCellRange {
   return "start" in target && "end" in target;
 }
 
+const NO_CELLS: readonly number[] = Object.freeze([]);
+
 class WorkbookIndex {
-  private readonly cells = new Map<CellKey, WorkbookCell>();
-  private readonly cellsBySheetId = new Map<number, SheetGrid<CellAt>>();
+  /** The model's cells by id, shared with every other index of the same model. */
+  readonly cells: CellIndex;
   private readonly sheetByLowerName = new Map<string, string>();
   private readonly sheetIdByName = new Map<string, number>();
   private readonly sheetById = new Map<number, { readonly name: string; readonly position: number }>();
   private readonly rangeByLowerName = new Map<string, string>();
-  private readonly labels = new Map<CellKey, TrustLabel>();
+  /** Ids of the cells labeled Unsupported. */
+  private readonly unsupported = new Set<number>();
   /** Unsupported cells that are never evaluated themselves (not only fed by one). */
-  private readonly unsupportedRoots = new Set<CellKey>();
-  private readonly directCache = new Map<CellKey, readonly CellAt[]>();
+  private readonly unsupportedRoots = new Set<number>();
+  /** Formula cells only: a value cell reads nothing, and a large workbook is mostly value cells. */
+  private readonly directCache = new Map<number, readonly number[]>();
 
   constructor(
     model: WorkbookModel,
     private readonly hf: HfInstance,
     ledger: readonly CellTrustEntry[],
   ) {
+    this.cells = cellIndexOf(model);
     model.sheets.forEach((sheet, position) => {
       const id = hf.getSheetId(sheet.name);
       if (id === undefined) return;
@@ -165,37 +170,35 @@ class WorkbookIndex {
       if (!this.sheetByLowerName.has(lower)) this.sheetByLowerName.set(lower, sheet.name);
       this.sheetIdByName.set(sheet.name, id);
       this.sheetById.set(id, { name: sheet.name, position });
-      const located = new SheetGrid<CellAt>();
-      for (const cell of sheet.cells) {
-        const at = this.make(sheet.name, cell.ref.row - 1, cell.ref.col - 1);
-        if (at === undefined) continue;
-        this.cells.set(at.key, cell);
-        located.set(at.address.row, at.address.col, at);
-      }
-      this.cellsBySheetId.set(id, located);
     });
     for (const named of model.namedRanges) {
       const lower = named.name.toLowerCase();
       if (!this.rangeByLowerName.has(lower)) this.rangeByLowerName.set(lower, named.range);
     }
     for (const entry of ledger) {
-      const key: CellKey = `${entry.ref.sheet}!${entry.ref.address}`;
-      this.labels.set(key, entry.label);
-      if (entry.label === "Unsupported" && entry.dependsOnUnsupported === undefined) this.unsupportedRoots.add(key);
+      if (entry.label !== "Unsupported") continue;
+      const id = this.cells.idOf(`${entry.ref.sheet}!${entry.ref.address}`);
+      if (id < 0) continue;
+      this.unsupported.add(id);
+      if (entry.dependsOnUnsupported === undefined) this.unsupportedRoots.add(id);
     }
   }
 
-  /** The model cell stored at `key`, or `undefined` for an empty cell. */
-  cell(key: CellKey): WorkbookCell | undefined {
-    return this.cells.get(key);
+  /** The model cell stored at `at`, or `undefined` for an empty cell. */
+  cell(at: CellAt): WorkbookCell | undefined {
+    return at.id < 0 ? undefined : this.cells.cellOf(at.id);
   }
 
-  isUnsupportedRoot(key: CellKey): boolean {
-    return this.unsupportedRoots.has(key);
+  isUnsupportedRoot(id: number): boolean {
+    return this.unsupportedRoots.has(id);
   }
 
-  label(key: CellKey): TrustLabel | undefined {
-    return this.labels.get(key);
+  /** Unsupported cells among `start` and everything it reads, in workbook order. */
+  unsupportedAmong(start: CellAt): number[] {
+    if (this.unsupported.size === 0) return [];
+    return precedentIds(this, start.id)
+      .filter((id) => this.unsupported.has(id))
+      .sort((a, b) => this.cells.compare(a, b));
   }
 
   /** Resolves `sheet` (any case) and an A1 address (any case, `$` allowed) to a cell of a model sheet. */
@@ -221,21 +224,30 @@ class WorkbookIndex {
    * `sheet: -1`, so names are resolved through `WorkbookModel.namedRanges`.
    * Cells loaded as values (including Unsupported cells) have none.
    */
-  direct(cell: CellAt): readonly CellAt[] {
-    const cached = this.directCache.get(cell.key);
+  direct(id: number): readonly number[] {
+    const cached = this.directCache.get(id);
     if (cached !== undefined) return cached;
-    let result: CellAt[] = [];
-    if (this.hf.doesCellHaveFormula(cell.address)) {
-      const targets = this.hf.getCellPrecedents(cell.address).filter((t) => (isRange(t) ? t.start : t).sheet >= 0);
-      targets.push(...this.namedTargets(cell.address));
-      const found = new Map<CellKey, CellAt>();
-      for (const target of targets) {
-        for (const at of this.cellsIn(target)) if (at.key !== cell.key) found.set(at.key, at);
-      }
-      result = [...found.values()].sort(byWorkbookOrder);
-    }
-    this.directCache.set(cell.key, result);
+    const address = this.address(id);
+    if (address === undefined || !this.hf.doesCellHaveFormula(address)) return NO_CELLS;
+    const targets = this.hf.getCellPrecedents(address).filter((t) => (isRange(t) ? t.start : t).sheet >= 0);
+    targets.push(...this.namedTargets(address));
+    const found = new Set<number>();
+    for (const target of targets) for (const at of this.cellsIn(target)) if (at !== id) found.add(at);
+    const result = [...found].sort((a, b) => this.cells.compare(a, b));
+    this.directCache.set(id, result);
     return result;
+  }
+
+  /** The stored cell `id` as the engine addresses it. */
+  atId(id: number): CellAt {
+    const { ref } = this.cells.cellOf(id);
+    return { key: this.cells.keyOf(id), address: { sheet: this.sheetIdByName.get(ref.sheet) ?? -1, row: ref.row - 1, col: ref.col - 1 }, id };
+  }
+
+  private address(id: number): SimpleCellAddress | undefined {
+    const { ref } = this.cells.cellOf(id);
+    const sheet = this.sheetIdByName.get(ref.sheet);
+    return sheet === undefined ? undefined : { sheet, row: ref.row - 1, col: ref.col - 1 };
   }
 
   private namedTargets(address: SimpleCellAddress): (SimpleCellAddress | SimpleCellRange)[] {
@@ -257,14 +269,14 @@ class WorkbookIndex {
     return targets;
   }
 
-  /** Model cells (values and formulas) inside an HF address or range, through the sheet's range index. */
-  private cellsIn(target: SimpleCellAddress | SimpleCellRange): CellAt[] {
-    if (!isRange(target)) {
-      const at = this.fromHf(target);
-      return at !== undefined && this.cells.has(at.key) ? [at] : [];
-    }
-    const { start, end } = target;
-    return this.cellsBySheetId.get(start.sheet)?.inRange(start.row, start.col, end.row, end.col) ?? [];
+  /** Ids of the model cells (values and formulas) inside an HF address or range. */
+  private cellsIn(target: SimpleCellAddress | SimpleCellRange): readonly number[] {
+    const start = isRange(target) ? target.start : target;
+    const position = this.sheetById.get(start.sheet)?.position;
+    if (position === undefined) return NO_CELLS;
+    if (isRange(target)) return this.cells.inRange(position, start.row, start.col, target.end.row, target.end.col);
+    const id = this.cells.idAt(position, start.row, start.col);
+    return id < 0 ? NO_CELLS : [id];
   }
 
   private fromHf(address: SimpleCellAddress): CellAt | undefined {
@@ -279,7 +291,7 @@ class WorkbookIndex {
     return {
       key: `${sheetName}!${columnLetters(col)}${row + 1}`,
       address: { sheet: id, row, col },
-      order: [position, row, col],
+      id: this.cells.idAt(position, row, col),
     };
   }
 
@@ -374,8 +386,11 @@ interface PreparedRule {
   readonly subject: CellAt;
   readonly trigger: Check | undefined;
   readonly assertion: Assertion;
-  /** Transitive precedents of the subject that lie on a path from a fuzz input, inputs first. */
-  readonly precedents: readonly CellAt[];
+  /**
+   * Transitive precedents of the subject that lie on a path from a fuzz input, inputs first. Worked out when a
+   * failure report asks for it: a rule that holds never needs it, and a consolidation total reads 260,000 cells.
+   */
+  readonly precedents: () => readonly CellAt[];
   /** Names the rule id and quotes its canonical EARS_Printer text (Requirement 12.10). */
   readonly description: string;
 }
@@ -430,7 +445,7 @@ function prepareInput(index: WorkbookIndex, hf: HfInstance, input: FuzzInput, se
   const ref: unknown = isRecord(input) ? input.ref : undefined;
   const at = isRecord(ref) ? index.at(ref.sheet, ref.address) : undefined;
   const name = at?.key ?? describeRef(ref);
-  const cell = at === undefined ? undefined : index.cell(at.key);
+  const cell = at === undefined ? undefined : index.cell(at);
   if (at === undefined || cell === undefined) {
     reject("INPUT_NOT_FOUND", `Input ${name} is not a cell with a value in the workbook.`, {
       ...(at === undefined ? {} : { cell: at.key }),
@@ -550,19 +565,30 @@ class RulePreparer {
   }
 }
 
-type PrecedentGraph = Map<CellKey, { readonly cell: CellAt; readonly direct: readonly CellAt[] }>;
-
-/** Every cell the subject reads, transitively, with its direct precedents. */
-function precedentGraph(index: WorkbookIndex, subject: CellAt): PrecedentGraph {
-  const nodes: PrecedentGraph = new Map();
-  const pending: CellAt[] = [subject];
+/** Every stored cell the cell `subject` reads, transitively, itself included; none for an empty cell. */
+function precedentIds(index: WorkbookIndex, subject: number): number[] {
+  const found: number[] = [];
+  if (subject < 0) return found;
+  const seen = new Uint8Array(index.cells.size);
+  const pending: number[] = [subject];
   for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
-    if (nodes.has(next.key)) continue;
-    const direct = index.direct(next);
-    nodes.set(next.key, { cell: next, direct });
-    for (const precedent of direct) if (!nodes.has(precedent.key)) pending.push(precedent);
+    if (seen[next] === 1) continue;
+    seen[next] = 1;
+    found.push(next);
+    for (const precedent of index.direct(next)) if (seen[precedent] === 0) pending.push(precedent);
   }
-  return nodes;
+  return found;
+}
+
+/** A yes/no memo over cell ids for `foldDepthFirst`: one byte a cell. */
+function flagMemo(size: number): Memo<number, boolean> {
+  const flags = new Uint8Array(size);
+  return {
+    get: (id) => (flags[id] === 0 ? undefined : flags[id] === 2),
+    set: (id, value) => {
+      flags[id] = value ? 2 : 1;
+    },
+  };
 }
 
 /**
@@ -570,20 +596,18 @@ function precedentGraph(index: WorkbookIndex, subject: CellAt): PrecedentGraph {
  * or depend on one, ordered inputs first, then by distance from the inputs,
  * ties in workbook order. The subject itself is not included.
  */
-function inputChain(graph: PrecedentGraph, subject: CellAt, inputKeys: ReadonlySet<CellKey>): CellAt[] {
-  const directKeys = (key: CellKey): readonly CellKey[] => (graph.get(key)?.direct ?? []).map((cell) => cell.key);
-  const reaches = new Map<CellKey, boolean>();
-  const reachesInput = (key: CellKey): boolean =>
-    foldDepthFirst(key, reaches, false, directKeys, (at, values) => inputKeys.has(at) || values.includes(true));
-  const members = new Map<CellKey, CellAt>();
-  for (const [key, node] of graph) if (key !== subject.key && reachesInput(key)) members.set(key, node.cell);
+function inputChain(index: WorkbookIndex, subject: CellAt, inputIds: ReadonlySet<number>): CellAt[] {
+  const reaches = flagMemo(index.cells.size);
+  const reachesInput = (id: number): boolean =>
+    foldDepthFirst(id, reaches, false, (at) => index.direct(at), (at, values) => inputIds.has(at) || values.includes(true));
+  const members = new Set<number>();
+  for (const id of precedentIds(index, subject.id)) if (id !== subject.id && reachesInput(id)) members.add(id);
 
-  const depths = new Map<CellKey, number>();
-  const memberPrecedents = (key: CellKey): readonly CellKey[] =>
-    inputKeys.has(key) ? [] : directKeys(key).filter((precedent) => members.has(precedent));
-  const depthOf = (key: CellKey): number =>
-    foldDepthFirst(key, depths, 0, memberPrecedents, (_, values) => values.reduce((depth, value) => Math.max(depth, value + 1), 0));
-  return [...members.values()].sort((a, b) => depthOf(a.key) - depthOf(b.key) || byWorkbookOrder(a, b));
+  const depths = new Map<number, number>();
+  const memberPrecedents = (id: number): readonly number[] => (inputIds.has(id) ? [] : index.direct(id).filter((precedent) => members.has(precedent)));
+  const depthOf = (id: number): number =>
+    foldDepthFirst(id, depths, 0, memberPrecedents, (_, values) => values.reduce((depth, value) => Math.max(depth, value + 1), 0));
+  return [...members].sort((a, b) => depthOf(a) - depthOf(b) || index.cells.compare(a, b)).map((id) => index.atId(id));
 }
 
 function prepareRule(index: WorkbookIndex, inputs: readonly PreparedInput[], ast: EarsRuleAst): PreparedRule {
@@ -598,31 +622,28 @@ function prepareRule(index: WorkbookIndex, inputs: readonly PreparedInput[], ast
   const subject = subjectOperand.cell;
 
   // Requirement 11.8: reject before any run if the subject depends on an Unsupported cell.
-  const graph = precedentGraph(index, subject);
-  const unsupported = [...graph.values()]
-    .map((node) => node.cell)
-    .filter((cell) => index.label(cell.key) === "Unsupported")
-    .sort(byWorkbookOrder);
+  const unsupported = index.unsupportedAmong(subject);
   if (unsupported.length > 0) {
     // Name a cell that is never evaluated itself, not one that is Unsupported only because it reads one.
-    const roots = unsupported.filter((candidate) => index.isUnsupportedRoot(candidate.key));
-    const cell = roots.find((candidate) => candidate.key === subject.key) ?? roots[0] ?? unsupported[0];
+    const roots = unsupported.filter((candidate) => index.isUnsupportedRoot(candidate));
+    const cell = index.cells.keyOf(roots.find((candidate) => candidate === subject.id) ?? roots[0] ?? unsupported[0]);
     const why =
-      cell.key === subject.key
+      cell === subject.key
         ? `its subject ${subject.key} is labeled Unsupported`
-        : `its subject ${subject.key} depends on the Unsupported cell ${cell.key}`;
-    reject("UNSUPPORTED_PRECEDENT", `Rule ${ruleId} cannot be tested because ${why}.`, { ruleId, cell: cell.key });
+        : `its subject ${subject.key} depends on the Unsupported cell ${cell}`;
+    reject("UNSUPPORTED_PRECEDENT", `Rule ${ruleId} cannot be tested because ${why}.`, { ruleId, cell });
   }
 
   const trigger = ast.trigger === undefined ? undefined : preparer.check(ast.trigger);
   const assertion = preparer.assertion(ast.assertion);
-  const inputKeys = new Set(inputs.map((input) => input.cell.key));
+  const inputIds = new Set(inputs.map((input) => input.cell.id));
+  let chain: readonly CellAt[] | undefined;
   return {
     ast,
     subject,
     trigger,
     assertion,
-    precedents: inputChain(graph, subject, inputKeys),
+    precedents: () => (chain ??= inputChain(index, subject, inputIds)),
     description: `Rule ${ruleId} failed: "${canonicalText(ast)}".`,
   };
 }
@@ -860,7 +881,8 @@ function checkRule(
     seed: replay?.seed ?? job.seed,
     numRuns: job.numRuns,
     verbose: fc.VerbosityLevel.VeryVerbose,
-    plugins: [fc.interruptAfterTimeLimit(job.timeLimitMs)],
+    // The time limit under the wall-clock budget; under the run-count budget (tests) numRuns alone bounds the check.
+    plugins: timeLimitPlugins(job.timeLimitMs, fc.interruptAfterTimeLimit),
     ...(replay === undefined ? {} : { path: replay.path }),
   });
 }
@@ -901,7 +923,8 @@ function failureReport(
   // Requirement 12.8: values under the counterexample; the caller restores the inputs afterward.
   writeAssignment(hf, job.inputs, counterexample);
   const observed: Record<CellKey, CellScalar> = {};
-  for (const cell of [...rule.precedents, rule.subject]) observed[cell.key] = readCell(hf, cell);
+  const precedents = rule.precedents();
+  for (const cell of [...precedents, rule.subject]) observed[cell.key] = readCell(hf, cell);
 
   return {
     jobId,
@@ -913,7 +936,7 @@ function failureReport(
     counterexample,
     observed,
     shrinkTrace,
-    precedents: rule.precedents.map((cell) => cell.key),
+    precedents: precedents.map((cell) => cell.key),
     errorMessage: messageOf(details.errorInstance, rule.description),
     // The error of the final (shrunk) counterexample run, so the pair matches `counterexample`.
     ...(details.errorInstance instanceof RuleViolation && details.errorInstance.pair !== undefined

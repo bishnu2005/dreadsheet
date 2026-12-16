@@ -1,0 +1,77 @@
+# Phase 0 P1-4: CI replaces the Kiro hooks as the gate for every change.
+# The guard job fails when tests/properties/ is modified or .kiro/hook-audit.log
+# is committed; the checks job runs the same commands as the local Done Gate,
+# and the scale job runs the 350,087-cell flow (npm run test:scale) beside it.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    name: Locked files
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: tests/properties/ unchanged, .kiro/hook-audit.log not committed
+        env:
+          BEFORE: ${{ github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: node scripts/ci/guard-locked.mjs
+
+  checks:
+    name: Typecheck, lint, tests, build
+    needs: guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # The Next.js CLI's anonymous build telemetry stays off in CI.
+      NEXT_TELEMETRY_DISABLED: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Lint
+        run: npm run lint
+      - name: Tests
+        run: npm test
+      - name: Property tests
+        run: npm run test:props
+      - name: Hook self-test
+        run: npm run test:hooks
+      - name: Build (static export, webpack)
+        run: npm run build
+
+  scale:
+    name: Scale test (350,087 cells)
+    needs: guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: 06 mega-scale flow (load, audit, Verify all, export, re-audit)
+        run: npm run test:scale

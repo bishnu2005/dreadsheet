@@ -17,7 +17,7 @@ import * as ExcelJS from "exceljs";
 import * as fc from "fast-check";
 import JSZip from "jszip";
 import { describe, expect, it, vi } from "vitest";
-import { type CellRef, MAX_CELLS, type WorkbookCell, type WorkbookModel } from "../../src/core/contracts";
+import { type CellRef, CONTRACTS_VERSION, MAX_CELLS, type WorkbookCell, type WorkbookModel } from "../../src/core/contracts";
 import { isLoadError, type LoadError, type LoadResult, loadWorkbook } from "../../src/core/workbook-adapter";
 import { countNonEmptyCells, excelJsBytes, openPackage } from "../../src/core/workbook-census";
 import { LOAD_MESSAGES } from "../../src/core/workbook-signature";
@@ -724,13 +724,17 @@ describe("zips that hold no workbook part (Requirements 3.3, 3.4, 3.8, 3.9, 6.3)
 });
 
 describe("load errors name the right cause (Requirements 4.1, 4.2, 4.4, 6.4)", () => {
-  it("returns PARSE_FAILED with the unreadableWorkbook message for a worksheet part with unclosed XML", async () => {
+  it("returns PARSE_FAILED naming the damaged sheet part and the reason for a worksheet part with unclosed XML", async () => {
     const bytes = await rewritePackage(await baseBytes(), {
       // Drops the first cell's closing tag, so its row closes while the cell is still open.
       text: (name, xml) => (name === "xl/worksheets/sheet2.xml" ? xml.replace("</c>", "") : xml),
     });
     expect(await partText(bytes, "xl/worksheets/sheet2.xml")).not.toBe(await partText(await baseBytes(), "xl/worksheets/sheet2.xml"));
-    expect(await loadError(bytes)).toEqual({ code: "PARSE_FAILED", message: LOAD_MESSAGES.unreadableWorkbook });
+    // P0-3: the plain reason, not "not a valid .xlsx workbook".
+    const error = await loadError(bytes);
+    expect(error.code).toBe("PARSE_FAILED");
+    expect(error.message).toMatch(/^This file is damaged: the part that holds sheet 2's cells \(xl\/worksheets\/sheet2\.xml\) closes <row> while <c> is still open\./);
+    expect(error.message).not.toMatch(RAW_INTERNALS);
   });
 
   it("returns PARSE_FAILED with the unreadableWorkbook message when reading the workbook ExcelJS parsed throws", async () => {
@@ -753,7 +757,13 @@ describe("load errors name the right cause (Requirements 4.1, 4.2, 4.4, 6.4)", (
     try {
       const error = await loadError(await baseBytes(), "budget.xlsx");
       expect(digest).toHaveBeenCalledTimes(1);
-      expect(error).toEqual({ code: "INTERNAL", message: "DreadSheet read budget.xlsx but could not finish checking it: the digest was refused" });
+      // P0-3: DreadSheet's own fault, said so, with one line to copy into a bug report.
+      expect(error).toEqual({
+        code: "INTERNAL",
+        message:
+          "DreadSheet read budget.xlsx but could not finish checking it. This is a fault in DreadSheet, not in your file. " +
+          `To report it, copy this line: DS-LOAD-CHECK Error: the digest was refused [contracts ${CONTRACTS_VERSION}]`,
+      });
       expect(Object.values(LOAD_MESSAGES)).not.toContain(error.message);
       expect(error.message).not.toMatch(/not a valid \.xlsx/);
     } finally {

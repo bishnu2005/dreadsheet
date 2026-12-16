@@ -7,11 +7,30 @@ import type { NextConfig } from "next";
 
 type ResolveFallback = Record<string, string | false | string[]>;
 
+interface WebpackRule {
+  readonly test: RegExp;
+  readonly type: string;
+  readonly parser?: { readonly dataUrlCondition: () => boolean };
+}
+
 interface WebpackConfigShape {
   resolve?: {
     fallback?: ResolveFallback;
   };
+  module?: {
+    rules?: unknown[];
+  };
 }
+
+/**
+ * `.xlsx` imports become base64 `data:` URLs inside a JS chunk: the Try Demo
+ * workbook (demo/saas-operating-model.xlsx) arrives through a dynamic
+ * `import()`, which loads a script, so the page never calls `fetch` and the
+ * CSP can keep `connect-src 'none'`. The rule is an `asset` that always
+ * inlines, rather than `asset/inline`, because Next gives every asset
+ * generator a `filename` option, which `asset/inline` refuses.
+ */
+const XLSX_INLINE: WebpackRule = { test: /\.xlsx$/i, type: "asset", parser: { dataUrlCondition: () => true } };
 
 const nextConfig: NextConfig = {
   output: "export",
@@ -24,6 +43,8 @@ const nextConfig: NextConfig = {
       path: false,
       child_process: false,
     };
+    config.module = config.module ?? {};
+    config.module.rules = [...(config.module.rules ?? []), XLSX_INLINE];
     return config;
   },
 };

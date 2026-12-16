@@ -165,8 +165,11 @@ describe("hostile files", () => {
     try {
       const vba = result.model.warnings.find((warning) => warning.code === "VBA_PRESENT");
       expect(vba?.message).toBe("This workbook contains macros (VBA). DreadSheet never runs them; it checks the formulas as saved.");
-      // The notice is shown as a banner, not only inside the collapsed load-warnings list.
-      expect(prominentNotices(result.model.warnings)).toEqual([vba?.message]);
+      // The notice is shown as a banner, not only inside the collapsed load-warnings list, and so is the
+      // fact that a downloaded copy will not include the macros (contracts 1.6.0, P0-1).
+      const omits = result.model.warnings.find((warning) => warning.code === "EXPORT_OMITS_PARTS");
+      expect(omits?.message).toContain("will not include: the macro project (VBA).");
+      expect(prominentNotices(result.model.warnings)).toEqual([vba?.message, omits?.message]);
     } finally {
       result.hf.destroy();
     }

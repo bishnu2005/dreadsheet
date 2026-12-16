@@ -51,6 +51,7 @@ import {
   type SimpleCellAddress,
   type SimpleCellRange,
 } from "hyperformula";
+import { type CellIndex, cellIndexOf } from "./cell-index";
 import type { Clock } from "./clock";
 import type {
   CellError,
@@ -79,6 +80,7 @@ import {
   runFuzzJob,
 } from "./fuzz-engine";
 import { buildEvaluatedInstance, cannotEvaluate, cellKey, engineFormula, type HfInstance, toScalar } from "./hf-parity";
+import { timeLimitPlugins } from "./run-budget";
 import { scalarEqual } from "./scalar";
 import { buildLedger } from "./trust-ledger";
 
@@ -178,12 +180,6 @@ function rulesPhrase(ruleIds: readonly string[]): string {
 
 function errorText(error: unknown): string {
   return error instanceof Error && error.message !== "" ? error.message : String(error);
-}
-
-function cellsByKey(model: WorkbookModel): Map<CellKey, WorkbookCell> {
-  const cells = new Map<CellKey, WorkbookCell>();
-  for (const sheet of model.sheets) for (const cell of sheet.cells) cells.set(cellKey(cell), cell);
-  return cells;
 }
 
 function hfAddress(hf: HfInstance, cell: WorkbookCell): SimpleCellAddress | undefined {
@@ -450,7 +446,7 @@ class Scratch {
 
   constructor(
     readonly hf: HfInstance,
-    private readonly cells: ReadonlyMap<CellKey, WorkbookCell>,
+    private readonly cells: CellIndex,
   ) {}
 
   address(key: CellKey): SimpleCellAddress | undefined {
@@ -948,7 +944,7 @@ export function synthesizePatch(
 
   // One subject cell for every failure.
   const ruleById = new Map(rules.map((rule) => [rule.id, rule]));
-  const cells = cellsByKey(model);
+  const cells = cellIndexOf(model);
   let subjectKey: CellKey | undefined;
   let subjectOperand: EarsOperand | undefined;
   for (const failure of failures) {
@@ -1063,7 +1059,7 @@ function patchTargets(model: WorkbookModel, patch: PatchProposal): PatchedCell[]
   const patchId = isRecord(raw) && typeof raw.patchId === "string" ? raw.patchId : "(no id)";
   const invalid = (message: string, cell?: CellKey) => verifyError(patchId, "INVALID_PATCH", message, cell);
   if (!isRecord(raw) || !isRecord(raw.target)) return invalid(`Patch ${patchId} has no target cell.`);
-  const cells = cellsByKey(model);
+  const cells = cellIndexOf(model);
   const one = (target: unknown, before: unknown, after: unknown): PatchedCell | PatchVerifyError => {
     if (!isRecord(target)) return invalid(`Patch ${patchId} has no target cell.`);
     const { sheet, address } = target;
@@ -1260,7 +1256,7 @@ function changedCells(original: Rebuilt, patched: Rebuilt, cells: readonly Compa
 
 /** Numeric loaded values of the job inputs, as the assignment of a failure found in the workbook as loaded. */
 function loadedAssignment(original: Rebuilt, config: FuzzJobConfig): FuzzAssignment {
-  const cells = cellsByKey(original.model);
+  const cells = cellIndexOf(original.model);
   const assignment: Record<CellKey, number> = {};
   for (const input of config.inputs) {
     const key: CellKey = `${input.ref.sheet}!${input.ref.address}`;
@@ -1332,7 +1328,7 @@ function checkPreservation(
       seed: before.seed,
       numRuns: before.numRuns,
       endOnFailure: true,
-      plugins: [fc.interruptAfterTimeLimit(before.timeLimitMs)],
+      plugins: timeLimitPlugins(before.timeLimitMs, fc.interruptAfterTimeLimit),
     });
     if (details.counterexample !== null) {
       if (found.length === 0) {
@@ -1347,7 +1343,7 @@ function checkPreservation(
       return verifyError(
         patch.patchId,
         "INTERRUPTED",
-        interruptedMessage(before.timeLimitMs, "checking that your current results stay the same"),
+        interruptedMessage(before.timeLimitMs, "checking that your current results stay the same", details.numRuns, before.numRuns),
       );
     }
   } finally {
@@ -1371,15 +1367,15 @@ function limitText(timeLimitMs: number): string {
 }
 
 /** Shown to the user as is, so it names no internal id; the error's `patchId` carries the patch. */
-function interruptedMessage(timeLimitMs: number, stage: string): string {
+function interruptedMessage(timeLimitMs: number, stage: string, runs: number, planned: number): string {
   return (
     `Verification stopped at the ${limitText(timeLimitMs)} time limit while ${stage}, so the fix is not verified. ` +
-    "Large workbooks can need more time than DreadSheet allows."
+    `Checked ${runs.toLocaleString("en-US")} of ${planned.toLocaleString("en-US")} inputs before the time limit.`
   );
 }
 
-function interrupted(patch: PatchProposal, config: FuzzJobConfig, stage: string): PatchVerifyError {
-  return verifyError(patch.patchId, "INTERRUPTED", interruptedMessage(config.timeLimitMs, stage));
+function interrupted(patch: PatchProposal, config: FuzzJobConfig, stage: string, runs: number, planned: number): PatchVerifyError {
+  return verifyError(patch.patchId, "INTERRUPTED", interruptedMessage(config.timeLimitMs, stage, runs, planned));
 }
 
 /** Outcome of `checkFamilyPreservation`. */
@@ -1538,7 +1534,7 @@ async function runVerification(
       if (isFuzzPreError(summary)) return fromPreError(patch.patchId, summary);
       if (summary.failures.length > 0) return summary.failures[0];
       if (summary.interrupted) {
-        if (summary.runsCompleted < least) return interrupted(patch, job, stageName);
+        if (summary.runsCompleted < least) return interrupted(patch, job, stageName, summary.runsCompleted, wanted);
         leastRuns = Math.min(leastRuns, summary.runsCompleted);
       }
     }

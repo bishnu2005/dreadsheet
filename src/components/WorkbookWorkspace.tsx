@@ -12,7 +12,8 @@ import { TriangleAlert, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type CellKey, type CellScalar, DEMO_SEED } from "@/core/contracts";
 import { type StageProgress, DreadsheetWorkerClient, WorkerRequestError } from "@/worker/client";
-import type { CellInput, CompiledRule, PatchCandidate, RuleSpec } from "@/worker/protocol";
+import type { CellInput, CompiledRule, CutShort, PatchCandidate, RuleSpec } from "@/worker/protocol";
+import { reversedDiff, type WorkbookDiff } from "@/core/workbook-diff";
 import {
   type ActiveFailure,
   type AuditSnapshot,
@@ -20,10 +21,12 @@ import {
   auditSnapshot,
   auditVerdict,
   busyReason,
+  candidatesAfterRecheck,
   candidatesAfterVerify,
   type CellDisplayState,
   cellDisplayState,
   exportReadiness,
+  hasUnsavedWork,
   isVerified,
   type NarratorState,
   narrateState,
@@ -32,11 +35,17 @@ import {
   provenRuleIds,
   replayStepMs,
   staleReason,
+  verificationsAfterRecheck,
   verificationsAfterVerify,
 } from "./audit-state";
 import CellCascade, { CASCADE_MS } from "./CellCascade";
+import { demoWorkbookBytes } from "./demo-workbook";
+import DiffView from "./DiffView";
+import { downloadBytes, XLSX_MIME } from "./download";
+import { type DownloadKind, downloadStep, omittedSentence } from "./download-gate";
 import FormulaBar, { type ScenarioValue } from "./FormulaBar";
 import GridLegend from "./GridLegend";
+import { EMPTY_HISTORY, type EditHistory, type EditRequest, runEdit } from "./edit-history";
 import { columnIndex, formatCount, formatScalar, splitKey } from "./format";
 import { describeRule } from "./labels";
 import Inspector, { type TabBadge } from "./inspector/Inspector";
@@ -45,10 +54,13 @@ import RulesPanel from "./inspector/RulesPanel";
 import ScanPanel from "./inspector/ScanPanel";
 import TriggerPanel from "./inspector/TriggerPanel";
 import LedgerGrid, { type ScrollRequest, type Selection } from "./LedgerGrid";
+import { DownloadAnyway } from "./OmittedParts";
+import ReportSection from "./pro/ReportSection";
 import SheetTabs from "./SheetTabs";
 import StatusBar from "./StatusBar";
 import Toolbar from "./Toolbar";
 import type {
+  CheckingState,
   ExportState,
   Focus,
   FuzzResult,
@@ -63,11 +75,10 @@ import type {
   VerifyState,
   WorkbookState,
 } from "./types";
-import { contentText, WorkbookView } from "./workbook-view";
+import { WorkbookView } from "./workbook-view";
 
 /** Runs per rule for an audit. */
 const NUM_RUNS = 10_000;
-const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
 function describeError(error: unknown): { code: string; message: string } {
   if (error instanceof WorkerRequestError) return { code: error.coreCode ?? error.code, message: error.message };
@@ -84,29 +95,9 @@ function prefersReducedMotion(): boolean {
   return typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
-function downloadBytes(bytes: ArrayBuffer, fileName: string): void {
-  const url = URL.createObjectURL(new Blob([bytes], { type: XLSX_MIME }));
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = fileName;
-  anchor.rel = "noopener";
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
-}
-
 function stageOf(progress: StageProgress): StageState {
   return { stage: progress.stage, done: progress.done, total: progress.total };
 }
-
-/** One undoable edit: what was typed, and what each cell held before. */
-interface EditStep {
-  readonly inputs: readonly CellInput[];
-  readonly previous: readonly CellInput[];
-}
-
-const MAX_UNDO = 100;
 
 interface Props {
   readonly entry: Extract<TabEntry, { kind: "workbook" }>;
@@ -143,6 +134,9 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   const [playing, setPlaying] = useState(false);
   const [intentional, setIntentional] = useState<ReadonlySet<string>>(() => new Set());
   const [verifications, setVerifications] = useState<ReadonlyMap<string, VerifyState>>(() => new Map());
+  /** Cells whose re-test stopped early, as the worker last listed them. */
+  const [cutShort, setCutShort] = useState<readonly CutShort[]>([]);
+  const [checking, setChecking] = useState<CheckingState>();
   const [exportState, setExportState] = useState<ExportState>();
   const [target, setTarget] = useState<CellKey>();
   const [scrollRequest, setScrollRequest] = useState<ScrollRequest>();
@@ -155,9 +149,20 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   /** Edits since the last rebase: the Trust Ledger, scan, and inputs describe the workbook before them. */
   const [needsRebase, setNeedsRebase] = useState(false);
   const [savingEdits, setSavingEdits] = useState(false);
+  /** The last comparison with another file (Diff MVP): the workbook in this tab is `before` unless swapped. */
+  const [comparison, setComparison] = useState<{ readonly diff: WorkbookDiff; readonly file: File; readonly editCount: number; readonly swapped: boolean }>();
+  const [comparing, setComparing] = useState<{ readonly fileName: string; readonly stage?: StageState }>();
+  const compareInputRef = useRef<HTMLInputElement>(null);
+  /** A download waiting for "Download anyway" because the copy will not include parts of the workbook (P0-1). */
+  const [confirming, setConfirming] = useState<DownloadKind | undefined>(undefined);
   const [downloaded, setDownloaded] = useState(false);
-  const undoStack = useRef<EditStep[]>([]);
-  const redoStack = useRef<EditStep[]>([]);
+  /** A file downloaded since the last edit holds every edit. `editSerial` counts edits, so one made during a download stays unsaved. */
+  const [editsSaved, setEditsSaved] = useState(false);
+  const editSerial = useRef(0);
+  const historyRef = useRef<EditHistory>(EMPTY_HISTORY);
+  const [canUndoRedo, setCanUndoRedo] = useState({ undo: false, redo: false });
+  /** The view after every edit already applied; queued edits read `previous` from it, not from a stale render. */
+  const viewRef = useRef<WorkbookView | undefined>(undefined);
   const editQueue = useRef<Promise<void>>(Promise.resolve());
   const gridFocusRef = useRef<HTMLDivElement>(null);
   const tabRef = useRef<InspectorTab>(tab);
@@ -167,6 +172,11 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   // Verify all reads the latest candidates and verifications between its awaits, not the ones it started with.
   const resultRef = useRef<FuzzResult | undefined>(undefined);
   const verificationsRef = useRef<ReadonlyMap<string, VerifyState>>(new Map());
+  const cutShortRef = useRef<readonly CutShort[]>([]);
+  const noteCutShort = useCallback((next: readonly CutShort[]) => {
+    cutShortRef.current = next;
+    setCutShort(next);
+  }, []);
   useEffect(() => {
     resultRef.current = result;
   }, [result]);
@@ -191,21 +201,22 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
     let cancelled = false;
     const open = async () => {
       try {
-        const bytes =
-          entry.source.kind === "file"
-            ? await entry.source.file.arrayBuffer()
-            : await fetch(`/fixtures/${encodeURIComponent(entry.source.name)}`).then((response) => {
-                // Same-origin static file bundled with the app; no workbook data leaves the browser.
-                if (!response.ok) throw new Error(`the sample could not be read (HTTP ${response.status})`);
-                return response.arrayBuffer();
-              });
+        // The demo comes from a script chunk of the app itself (demo-workbook.ts), never from `fetch`.
+        const bytes = entry.source.kind === "file" ? await entry.source.file.arrayBuffer() : await demoWorkbookBytes();
         if (cancelled) return;
         const response = await client.load(entry.fileName, bytes, (progress) => {
           if (!cancelled) setLoading({ stage: stageOf(progress) });
         }).promise;
         if (cancelled) return;
         const next = new WorkbookView(response.snapshot);
-        setWorkbook({ view: next, scan: response.scan, coverage: response.coverage, loadMs: response.elapsedMs });
+        viewRef.current = next;
+        setWorkbook({
+          view: next,
+          scan: response.scan,
+          coverage: response.coverage,
+          ...(response.links === undefined ? {} : { links: response.links }),
+          loadMs: response.elapsedMs,
+        });
         const first = next.sheets[0];
         setActiveSheet(first?.name ?? "");
         const firstKey: CellKey | undefined = first === undefined ? undefined : `${first.name}!A1`;
@@ -245,10 +256,10 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   }, [runId]);
 
   const seed = parseSeed(seedText);
-  const verifying = [...verifications.values()].some((state) => state.status === "running");
+  const verifying = checking !== undefined || [...verifications.values()].some((state) => state.status === "running");
   const exporting = exportState?.status === "running";
   const isLoading = !loaded && workerDown === undefined;
-  const busy = isLoading || run !== undefined || verifying || exporting || rebasing || savingEdits || workerDown !== undefined;
+  const busy = isLoading || run !== undefined || verifying || exporting || rebasing || savingEdits || comparing !== undefined || workerDown !== undefined;
   const enabledRules = rules.filter((row) => row.enabled && row.compiled.ok);
   const busyText =
     busyReason({
@@ -258,7 +269,14 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
       cancelling: run?.cancelling === true,
       verifying,
       exporting,
-    }) ?? (rebasing ? "Wait: DreadSheet is re-checking your edited workbook." : savingEdits ? "Wait for the edited copy to finish writing." : undefined);
+    }) ??
+    (rebasing
+      ? "Wait: DreadSheet is re-checking your edited workbook."
+      : savingEdits
+        ? "Wait for the edited copy to finish writing."
+        : comparing !== undefined
+          ? `Wait for the comparison with ${comparing.fileName} to finish.`
+          : undefined);
   const editBlocked = busyText;
   const auditBlocked = auditBlockedReason({
     hasWorkbook: view !== undefined,
@@ -455,51 +473,38 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   // Editing: live recalculation in the worker, undo and redo
   // ---------------------------------------------------------------------------
 
-  const applyEdit = useCallback(
-    (inputs: readonly CellInput[], record: "new" | "undo" | "redo") => {
-      const client = clientRef.current;
-      const current = workbook?.view;
-      if (client === null || current === undefined || inputs.length === 0) return;
-      const previous = inputs.map((input): CellInput => ({ key: input.key, text: contentText(current, input.key) }));
-      // Typing a cell's own content again changes nothing: no request and no undo step.
-      if (record === "new" && inputs.every((input, i) => input.text === previous[i].text)) return;
-      editQueue.current = editQueue.current.then(async () => {
-        try {
-          const response = await client.setCells(inputs);
-          setWorkbook((prev) => (prev === undefined ? prev : { ...prev, view: prev.view.withChanges(response.edited, response.changes, response.editCount) }));
-          setNeedsRebase(true);
-          setExportState(undefined);
-          setDownloaded(false);
-          const stepEntry: EditStep = { inputs, previous };
-          if (record === "new") {
-            undoStack.current = [...undoStack.current, stepEntry].slice(-MAX_UNDO);
-            redoStack.current = [];
-          } else if (record === "undo") {
-            redoStack.current = [...redoStack.current, { inputs: previous, previous: inputs }];
-          } else {
-            undoStack.current = [...undoStack.current, { inputs: previous, previous: inputs }].slice(-MAX_UNDO);
-          }
-        } catch (error) {
-          setNotice({ tone: "error", text: `The edit was not applied: ${describeError(error).message}` });
-        }
-      });
-    },
-    [workbook],
-  );
+  /**
+   * Edits, Undo, and Redo run one at a time on `editQueue`. Each reads the stacks and the view as the
+   * previous one left them (`runEdit`), so pressing Undo twice quickly undoes two steps, and Redo writes
+   * what was typed back.
+   */
+  const applyEdit = useCallback((request: EditRequest) => {
+    const client = clientRef.current;
+    if (client === null) return;
+    editQueue.current = editQueue.current.then(async () => {
+      const current = viewRef.current;
+      if (current === undefined) return;
+      try {
+        const outcome = await runEdit(historyRef.current, current, request, (inputs) => client.setCells(inputs));
+        historyRef.current = outcome.history;
+        setCanUndoRedo({ undo: outcome.history.undo.length > 0, redo: outcome.history.redo.length > 0 });
+        if (!outcome.applied) return;
+        viewRef.current = outcome.view;
+        setWorkbook((prev) => (prev === undefined ? prev : { ...prev, view: outcome.view }));
+        setNeedsRebase(true);
+        setExportState(undefined);
+        setDownloaded(false);
+        editSerial.current += 1;
+        setEditsSaved(false);
+      } catch (error) {
+        setNotice({ tone: "error", text: `The edit was not applied: ${describeError(error).message}` });
+      }
+    });
+  }, []);
 
-  const onEdit = useCallback((inputs: readonly CellInput[]) => applyEdit(inputs, "new"), [applyEdit]);
-  const onUndo = useCallback(() => {
-    const last = undoStack.current.at(-1);
-    if (last === undefined) return;
-    undoStack.current = undoStack.current.slice(0, -1);
-    applyEdit(last.previous, "undo");
-  }, [applyEdit]);
-  const onRedo = useCallback(() => {
-    const last = redoStack.current.at(-1);
-    if (last === undefined) return;
-    redoStack.current = redoStack.current.slice(0, -1);
-    applyEdit(last.previous, "redo");
-  }, [applyEdit]);
+  const onEdit = useCallback((inputs: readonly CellInput[]) => applyEdit({ kind: "new", inputs }), [applyEdit]);
+  const onUndo = useCallback(() => applyEdit({ kind: "undo" }), [applyEdit]);
+  const onRedo = useCallback(() => applyEdit({ kind: "redo" }), [applyEdit]);
 
   /**
    * Re-checks the edited workbook: Trust Ledger, scan, inputs, and suggested rules. Analyst rules
@@ -514,12 +519,10 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
       await editQueue.current;
       const response = await client.rebase();
       // The version carries on, so results from before the edits stay marked out of date.
-      setWorkbook((prev) => ({
-        view: new WorkbookView(response.snapshot, new Map(), 0, (prev?.view.version ?? 0) + 1),
-        scan: response.scan,
-        coverage: response.coverage,
-        loadMs: response.elapsedMs,
-      }));
+      const rebased = (viewRef.current ?? new WorkbookView(response.snapshot)).rebased(response.snapshot, response.editCount);
+      viewRef.current = rebased;
+      // The links come from the file as it was opened, so a re-check keeps them.
+      setWorkbook((prev) => ({ view: rebased, scan: response.scan, coverage: response.coverage, ...(prev?.links === undefined ? {} : { links: prev.links }), loadMs: response.elapsedMs }));
       const analyst = current.filter((row) => row.spec.origin === "analyst");
       const enabledByText = new Map(current.filter((row) => row.spec.origin === "inferred").map((row) => [row.spec.text, row.enabled]));
       const inferred = response.rules.map((compiled) => ({ spec: compiled.spec, compiled, enabled: enabledByText.get(compiled.spec.text) ?? true }));
@@ -535,16 +538,40 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
     }
   }, []);
 
+  /** Diff MVP: compares the workbook in this tab, with its edits, with another file. Nothing in this tab changes. */
+  const compareWith = useCallback(async (file: File) => {
+    const client = clientRef.current;
+    if (client === null) return;
+    setComparing({ fileName: file.name });
+    try {
+      await editQueue.current;
+      const bytes = await file.arrayBuffer();
+      const { promise } = client.compare(file.name, bytes, (progress) => setComparing({ fileName: file.name, stage: stageOf(progress) }));
+      const compared = await promise;
+      setComparison((prev) => ({ diff: compared.diff, file, editCount: compared.editCount, swapped: prev?.file === file ? prev.swapped : false }));
+    } catch (error) {
+      setNotice({ tone: "error", text: `${file.name} could not be compared: ${describeError(error).message}` });
+    } finally {
+      setComparing(undefined);
+    }
+  }, []);
+
   const saveEdits = useCallback(async () => {
     const client = clientRef.current;
     if (client === null) return;
     setSavingEdits(true);
     try {
       await editQueue.current;
+      const serial = editSerial.current;
       const exported = await client.exportEdited();
-      downloadBytes(exported.bytes, exported.fileName);
+      downloadBytes(exported.bytes, exported.fileName, XLSX_MIME);
+      if (editSerial.current === serial) setEditsSaved(true);
       // The badges, scan, and rules on screen still describe the workbook before the edits: the re-check stays due.
-      setNotice({ tone: "info", text: `Downloaded ${exported.fileName} with your ${formatCount(exported.editCount)} edited ${exported.editCount === 1 ? "cell" : "cells"}. It is not a verified file.` });
+      const omitted = omittedSentence(exported.omittedParts, "after");
+      setNotice({
+        tone: "info",
+        text: `Downloaded ${exported.fileName} with your ${formatCount(exported.editCount)} edited ${exported.editCount === 1 ? "cell" : "cells"}. It is not a verified file.${omitted === undefined ? "" : ` ${omitted}`}`,
+      });
     } catch (error) {
       setNotice({ tone: "error", text: `The edited copy was not written: ${describeError(error).message}` });
     } finally {
@@ -606,7 +633,7 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
     [jumpTo, result, rules],
   );
 
-  const startAudit = useCallback(async () => {
+  const startAudit = useCallback(async (options: { readonly patient?: boolean } = {}) => {
     const client = clientRef.current;
     if (client === null || seed === undefined) return;
     const current = needsRebase ? await rebase(rules) : rules;
@@ -615,13 +642,16 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
     if (specs.length === 0) return;
     const { requestId, promise } = client.fuzz(seed, NUM_RUNS, specs, (progress) => {
       setRun((prev) => (prev?.requestId === progress.requestId ? { ...prev, progress } : prev));
-    });
-    // Stay where the user is: no tab, sheet, or scroll change on start or on completion.
+    }, options);
+    // Stay where the user is: no tab, sheet, or scroll change on start or on completion. A comparison covers the
+    // whole workbook area, so it closes.
+    setComparison(undefined);
     setRun({ requestId, startedAt: performance.now(), elapsedMs: 0, cancelling: false });
     setResult(undefined);
     setFocus((prev) => (prev?.kind === "failure" ? undefined : prev));
     setPlaying(false);
     setVerifications(new Map());
+    noteCutShort([]);
     setExportState(undefined);
     setNotice(undefined);
     setDownloaded(false);
@@ -638,7 +668,7 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
     } finally {
       setRun(undefined);
     }
-  }, [focusFailure, rules, seed, needsRebase, rebase]);
+  }, [focusFailure, rules, seed, needsRebase, rebase, noteCutShort]);
 
   // After a rebase the view object changes; the audit snapshot must use the version the audit ran on.
   useEffect(() => {
@@ -658,15 +688,17 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   // Patch verification and export
   // ---------------------------------------------------------------------------
 
-  const verifyPatch = useCallback(async (patchId: string) => {
+  /** Resolves to whether the verification finished (with any result), not whether the fix holds. */
+  const verifyPatch = useCallback(async (patchId: string, options: { readonly patient?: boolean } = {}): Promise<boolean> => {
     const client = clientRef.current;
-    if (client === null) return;
-    const { requestId, promise } = client.verify(patchId, (progress) => {
+    if (client === null) return false;
+    const onStage = (progress: StageProgress): void => {
       setVerifications((prev) => {
         const state = prev.get(patchId);
         return state?.status === "running" ? new Map(prev).set(patchId, { ...state, stage: stageOf(progress) }) : prev;
       });
-    });
+    };
+    const { requestId, promise } = client.verify(patchId, onStage, options);
     setVerifications((prev) => new Map(prev).set(patchId, { status: "running", requestId }));
     // A new receipt changes what an export would hold, so an earlier export result no longer applies.
     setExportState(undefined);
@@ -683,10 +715,13 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
       }
       // Fixes verified earlier whose waiting cells this verification tested take their new receipts and lists.
       setVerifications((prev) => verificationsAfterVerify(prev, patchId, verified));
+      noteCutShort(verified.cutShort ?? []);
+      return true;
     } catch (error) {
       setVerifications((prev) => new Map(prev).set(patchId, { status: "error", ...describeError(error) }));
+      return false;
     }
-  }, []);
+  }, [noteCutShort]);
 
   /**
    * Verifies every proposal not verified yet, upstream first (the worker orders candidates so), then every
@@ -718,6 +753,45 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
     [verifications],
   );
 
+  /**
+   * "Keep checking": fixes whose own verification the time limit stopped get the time to finish, then the re-tests
+   * it cut off go on where they stopped.
+   */
+  const keepChecking = useCallback(async () => {
+    const client = clientRef.current;
+    if (client === null) return;
+    const stopped = [...verificationsRef.current].flatMap(([patchId, state]) => (state.status === "error" && state.code === "INTERRUPTED" ? [patchId] : []));
+    for (const patchId of stopped) if (!(await verifyPatch(patchId, { patient: true }))) return;
+    if (cutShortRef.current.length === 0) return;
+    const { requestId, promise } = client.keepChecking((progress) => {
+      setChecking((prev) => (prev === undefined ? prev : { ...prev, stage: stageOf(progress) }));
+    });
+    setChecking({ requestId });
+    setExportState(undefined);
+    setDownloaded(false);
+    try {
+      const more = await promise;
+      if (more.followUps.length > 0) {
+        const update = (prev: FuzzResult | undefined): FuzzResult | undefined =>
+          prev === undefined ? prev : { ...prev, candidates: candidatesAfterRecheck(prev.candidates, more.followUps) };
+        resultRef.current = update(resultRef.current);
+        setResult(update);
+      }
+      setVerifications((prev) => verificationsAfterRecheck(prev, more.rechecked));
+      noteCutShort(more.cutShort);
+    } catch (error) {
+      setNotice({ tone: "error", text: `Keep checking did not finish: ${describeError(error).message}` });
+    } finally {
+      setChecking(undefined);
+    }
+  }, [noteCutShort, verifyPatch]);
+
+  const stopChecking = useCallback(() => {
+    if (checking === undefined) return;
+    clientRef.current?.cancel(checking.requestId);
+    setChecking({ ...checking, cancelling: true });
+  }, [checking]);
+
   const readiness = exportReadiness(coverage, stale);
 
   /** One file with every verified patch; the worker names it after re-auditing the bytes. */
@@ -729,10 +803,13 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
       setExportState((prev) => (prev?.status === "running" ? { ...prev, stage: stageOf(progress) } : prev));
     });
     setExportState({ status: "running", requestId });
+    const serial = editSerial.current;
     try {
       const exported = await promise;
-      downloadBytes(exported.bytes, exported.fileName);
+      downloadBytes(exported.bytes, exported.fileName, XLSX_MIME);
       setDownloaded(true);
+      // A fixed copy is written from the edited workbook, so it holds the edits too.
+      if (editSerial.current === serial) setEditsSaved(true);
       setExportState({
         status: "done",
         fileName: exported.fileName,
@@ -740,6 +817,7 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
         byteLength: exported.bytes.byteLength,
         coverage: exported.coverage,
         receipts: exported.receipts,
+        omittedParts: exported.omittedParts,
         elapsedMs: exported.elapsedMs,
       });
     } catch (error) {
@@ -781,7 +859,7 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   // ---------------------------------------------------------------------------
 
   const open = coverage === undefined ? undefined : coverage.failures - coverage.patched;
-  const unsaved = (view?.editCount ?? 0) > 0 || ((coverage?.verifiedPatchIds.length ?? 0) > 0 && !downloaded);
+  const unsaved = hasUnsavedWork({ editCount: view?.editCount ?? 0, editsSaved, verifiedFixes: coverage?.verifiedPatchIds.length ?? 0, fixesSaved: downloaded });
   const summary: TabSummary = useMemo(() => {
     const phase: TabSummary["phase"] = workerDown !== undefined ? "error" : isLoading ? "loading" : busy ? "busy" : "ready";
     const detail = isLoading
@@ -840,6 +918,27 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   const markedSheets = new Set([...highlight.chain.keys()].map((key) => splitKey(key).sheet));
   const selected = selection?.active;
 
+  // Only for an audit that still describes this workbook: a report never mixes two states of it.
+  const reportSection =
+    result === undefined || stale !== undefined ? null : (
+      <ReportSection
+        input={{
+          view,
+          scan: workbook.scan,
+          ...(workbook.links === undefined ? {} : { links: workbook.links }),
+          intentional,
+          rules,
+          result,
+          verifications,
+          cutShort,
+          ...(exportState?.status === "done" ? { download: exportState } : {}),
+        }}
+        unverified={result.candidates.filter((candidate) => candidate.patch !== undefined && verifications.get(candidate.patch.patchId)?.status !== "done").length}
+        undownloaded={(coverage?.verifiedPatchIds.length ?? 0) > 0 && exportState?.status !== "done"}
+        busyReason={busy ? (busyText ?? "Wait for the current job to finish.") : undefined}
+      />
+    );
+
   // The one status line: what is happening, and at most one action. It never switches anything itself.
   const narratorState: NarratorState =
     workerDown !== undefined
@@ -848,8 +947,12 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
         ? { phase: "running", rulesDone: run.progress?.rulesDone ?? 0, ruleCount: run.progress?.ruleCount ?? enabledRules.length, cancelling: run.cancelling }
         : rebasing
           ? { phase: "busy", text: "Re-checking your edited workbook…" }
-          : verifying
-            ? { phase: "busy", text: "Verifying the fix…" }
+          : comparing !== undefined
+            ? { phase: "busy", text: comparing.stage === undefined ? `Comparing with ${comparing.fileName}…` : `${comparing.stage.stage}…` }
+          : checking !== undefined
+            ? { phase: "busy", text: "Checking more inputs…" }
+            : verifying
+              ? { phase: "busy", text: "Verifying the fix…" }
             : exporting
               ? { phase: "busy", text: exportState?.status === "running" && exportState.stage !== undefined ? `${exportState.stage.stage}…` : "Writing the patched workbook and re-checking it…" }
               : notice?.tone === "info"
@@ -913,13 +1016,15 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
         needsRecheck={needsRebase}
         savingEdits={savingEdits}
         onOpenAnother={onOpenAnother}
+        onCompare={() => compareInputRef.current?.click()}
+        comparing={comparing !== undefined}
         onAudit={() => void startAudit()}
         onCancel={cancelAudit}
-        onSaveEdits={() => void saveEdits()}
+        onSaveEdits={() => (downloadStep(view.omittedParts) === "confirm" ? setConfirming("edits") : void saveEdits())}
         onUndo={onUndo}
         onRedo={onRedo}
-        canUndo={undoStack.current.length > 0}
-        canRedo={redoStack.current.length > 0}
+        canUndo={canUndoRedo.undo}
+        canRedo={canUndoRedo.redo}
       />
       {notice?.tone === "error" || notice?.tone === "warning" ? (
         <div role="alert" className={`flex items-center gap-2 border-b-2 border-ink px-4 py-1.5 text-sm font-semibold ${notice.tone === "error" ? "bg-red-wash" : "ds-warning border-x-0 border-t-0"}`}>
@@ -930,6 +1035,20 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
           </button>
         </div>
       ) : null}
+      {confirming === "edits" ? (
+        <div className="border-b-2 border-ink px-4 py-2">
+          <DownloadAnyway
+            parts={view.omittedParts}
+            what="your edited copy"
+            onConfirm={() => {
+              setConfirming(undefined);
+              void saveEdits();
+            }}
+            onCancel={() => setConfirming(undefined)}
+            busyReason={busy ? (busyText ?? "Wait for the current job to finish.") : undefined}
+          />
+        </div>
+      ) : null}
       {notices.map((text) => (
         // Macros, 1904 dates, pivot tables: shown here, not only inside the collapsed load-warnings list.
         <div key={text} className="ds-warning flex items-center gap-2 border-x-0 border-t-0 px-4 py-1 text-xs font-semibold">
@@ -937,6 +1056,33 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
           {text}
         </div>
       ))}
+      <input
+        ref={compareInputRef}
+        type="file"
+        accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        className="hidden"
+        data-testid="compare-input"
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = "";
+          if (file !== undefined) void compareWith(file);
+        }}
+      />
+      {comparison !== undefined ? (
+        <DiffView
+          diff={comparison.swapped ? reversedDiff(comparison.diff) : comparison.diff}
+          openSide={comparison.swapped ? "after" : "before"}
+          editCount={comparison.editCount}
+          busy={busy}
+          onSwap={() => setComparison((prev) => (prev === undefined ? prev : { ...prev, swapped: !prev.swapped }))}
+          onCompareAgain={() => void compareWith(comparison.file)}
+          onClose={() => setComparison(undefined)}
+          onShowCell={(key) => {
+            setComparison(undefined);
+            jumpTo(key);
+          }}
+        />
+      ) : (
       <div className="flex min-h-0 flex-1">
         <main className="relative flex min-w-0 flex-[65_1_0%] flex-col">
           <FormulaBar
@@ -988,6 +1134,7 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
             <ScanPanel
               view={view}
               scan={workbook.scan}
+              links={workbook.links}
               focus={focus}
               intentional={intentional}
               needsRecheck={needsRebase}
@@ -1075,12 +1222,25 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
               onVerify={(patchId) => void verifyPatch(patchId)}
               onCancelVerify={cancelVerify}
               onVerifyAll={() => void verifyAll()}
-              onExport={() => void exportVerified()}
+              cutShort={cutShort}
+              checking={checking}
+              onKeepChecking={() => void keepChecking()}
+              onStopChecking={stopChecking}
+              onKeepAuditing={() => void startAudit({ patient: true })}
+              onExport={() => (downloadStep(view.omittedParts) === "confirm" ? setConfirming("export") : void exportVerified())}
               onCancelExport={cancelExport}
+              confirmingExport={confirming === "export"}
+              onConfirmExport={() => {
+                setConfirming(undefined);
+                void exportVerified();
+              }}
+              onDismissConfirm={() => setConfirming(undefined)}
+              report={reportSection}
             />
           )}
         </Inspector>
       </div>
+      )}
       <StatusBar
         seedText={seedText}
         seedValid={seed !== undefined}

@@ -29,10 +29,12 @@ const REQUEST_TYPES: ReadonlySet<string> = new Set([
   "COMPILE_RULES",
   "RUN_FUZZ",
   "VERIFY_PATCH",
+  "KEEP_CHECKING",
   "EXPORT_XLSX",
   "EXPORT_EDITED",
   "SET_CELLS",
   "REBASE",
+  "COMPARE",
   "CANCEL_RUN",
 ]);
 
@@ -46,7 +48,8 @@ function asRequest(data: unknown): WorkerRequestMessage | undefined {
   const record = data as Record<string, unknown>;
   if (typeof record.type !== "string" || !REQUEST_TYPES.has(record.type)) return undefined;
   if (typeof record.requestId !== "string") return undefined;
-  if (record.type === "LOAD_WORKBOOK" && !(record.bytes instanceof ArrayBuffer)) return undefined;
+  if ((record.type === "LOAD_WORKBOOK" || record.type === "COMPARE") && !(record.bytes instanceof ArrayBuffer)) return undefined;
+  if (record.type === "COMPARE" && typeof record.fileName !== "string") return undefined;
   if (record.type === "SET_CELLS" && !Array.isArray(record.inputs)) return undefined;
   if (record.type === "VERIFY_PATCH" && typeof record.patchId !== "string") return undefined;
   return data as WorkerRequestMessage;
@@ -69,8 +72,8 @@ async function handle(request: WorkerRequestMessage): Promise<void> {
   try {
     switch (request.type) {
       case "LOAD_WORKBOOK": {
-        const { snapshot, scan, rules, coverage, elapsedMs } = await session.load(request.fileName, request.bytes, stageHooks(requestId));
-        post({ type: "WORKBOOK_LOADED", requestId, snapshot, scan, rules, coverage, elapsedMs }, snapshotTransfer(snapshot));
+        const { snapshot, scan, rules, coverage, links, elapsedMs } = await session.load(request.fileName, request.bytes, stageHooks(requestId));
+        post({ type: "WORKBOOK_LOADED", requestId, snapshot, scan, rules, coverage, ...(links === undefined ? {} : { links }), elapsedMs }, snapshotTransfer(snapshot));
         return;
       }
       case "COMPILE_RULES":
@@ -81,13 +84,19 @@ async function handle(request: WorkerRequestMessage): Promise<void> {
           onProgress: (progress) => post({ type: "FUZZ_PROGRESS", requestId, ...progress }),
           isCancelled: () => cancelled.has(requestId),
           yieldControl,
+          patient: request.patient === true,
         });
         post({ type: "FUZZ_DONE", requestId, ...payload });
         return;
       }
       case "VERIFY_PATCH": {
-        const payload = await session.verifyProposal(request.patchId, stageHooks(requestId));
+        const payload = await session.verifyProposal(request.patchId, { ...stageHooks(requestId), patient: request.patient === true });
         post({ type: "PATCH_VERIFIED", requestId, ...payload });
+        return;
+      }
+      case "KEEP_CHECKING": {
+        const payload = await session.keepChecking(stageHooks(requestId));
+        post({ type: "CHECKED_MORE", requestId, ...payload });
         return;
       }
       case "EXPORT_XLSX": {
@@ -108,6 +117,11 @@ async function handle(request: WorkerRequestMessage): Promise<void> {
       case "REBASE": {
         const payload = session.rebase();
         post({ type: "WORKBOOK_REBASED", requestId, ...payload }, snapshotTransfer(payload.snapshot));
+        return;
+      }
+      case "COMPARE": {
+        const payload = await session.compare(request.fileName, request.bytes, stageHooks(requestId));
+        post({ type: "COMPARED", requestId, ...payload });
         return;
       }
       case "CANCEL_RUN":

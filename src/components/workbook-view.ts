@@ -9,7 +9,7 @@
  * return a new view that shares the snapshot, so React sees a new object
  * while the buffers stay put.
  */
-import { type CellKey, type CellScalar, type CellTrustEntry, TRUST_LABELS, type TrustLabel, type WorkbookWarning } from "@/core/contracts";
+import { type CellKey, type CellScalar, type CellTrustEntry, type OmittedPart, TRUST_LABELS, type TrustLabel, type WorkbookWarning } from "@/core/contracts";
 import {
   type CellChanges,
   type EditedCell,
@@ -98,11 +98,13 @@ export class WorkbookView {
   readonly nonEmptyCellCount: number;
   readonly inputCount: number;
   readonly warnings: readonly WorkbookWarning[];
+  /** What a copy downloaded from DreadSheet will not include; empty when nothing (P0-1). */
+  readonly omittedParts: readonly OmittedPart[];
   readonly sheets: readonly SheetSnapshot[];
   readonly counts: Readonly<Record<TrustLabel, number>>;
   /** Single-cell defined names, for display. */
   readonly names: ReadonlyMap<CellKey, string>;
-  /** Cells the analyst changed (0 when every edit was undone). */
+  /** Cells the analyst changed since the file was opened (0 when every edit was undone), re-checked or not. */
   readonly editCount: number;
   /** Increases with every edit, so memoized grids redraw. */
   readonly version: number;
@@ -112,10 +114,20 @@ export class WorkbookView {
   private readonly sheetIndex: ReadonlyMap<string, number>;
   private readonly indexes: Map<number, SheetIndex>;
   private readonly overlay: ReadonlyMap<CellKey, OverlayCell>;
+  /** The snapshot was rebuilt with edits in it, so it is not the workbook as opened. */
+  private readonly rebuilt: boolean;
   readonly snapshot: WorkbookSnapshot;
 
-  constructor(snapshot: WorkbookSnapshot, overlay: ReadonlyMap<CellKey, OverlayCell> = new Map(), editCount = 0, version = 0, indexes?: Map<number, SheetIndex>) {
+  constructor(
+    snapshot: WorkbookSnapshot,
+    overlay: ReadonlyMap<CellKey, OverlayCell> = new Map(),
+    editCount = 0,
+    version = 0,
+    indexes?: Map<number, SheetIndex>,
+    rebuilt = false,
+  ) {
     this.snapshot = snapshot;
+    this.rebuilt = rebuilt;
     this.fileName = snapshot.fileName;
     this.sha256 = snapshot.sha256;
     this.byteLength = snapshot.byteLength;
@@ -123,6 +135,7 @@ export class WorkbookView {
     this.nonEmptyCellCount = snapshot.nonEmptyCellCount;
     this.inputCount = snapshot.inputCount;
     this.warnings = snapshot.warnings;
+    this.omittedParts = snapshot.omittedParts;
     this.sheets = snapshot.sheets;
     this.counts = snapshot.trustCounts;
     this.strings = snapshot.strings;
@@ -331,7 +344,10 @@ export class WorkbookView {
         yield key;
       }
       for (const [key, over] of this.overlay) {
-        if (typeof over.formula === "string" && splitKey(key).sheet === sheet.name && this.slotOf(key, sheetIndex) < 0) yield key;
+        if (typeof over.formula !== "string" || splitKey(key).sheet !== sheet.name) continue;
+        // Formulas the snapshot holds were listed above; this one is in a blank cell or over a value.
+        const slot = this.slotOf(key, sheetIndex);
+        if (slot < 0 || (sheet.flags[slot] & FLAG_FORMULA) === 0) yield key;
       }
     }
   }
@@ -370,14 +386,23 @@ export class WorkbookView {
     return { rows, cols };
   }
 
+  /**
+   * The view after a re-check. `snapshot` holds the analyst's edits, and they still count: they are in no
+   * file until one is downloaded.
+   */
+  rebased(snapshot: WorkbookSnapshot, editCount: number): WorkbookView {
+    return new WorkbookView(snapshot, new Map(), editCount, this.version + 1, undefined, editCount > 0);
+  }
+
   /** The view after an edit: typed-into cells and every value it changed. Shares the snapshot. */
   withChanges(edited: readonly EditedCell[], changes: CellChanges, editCount: number): WorkbookView {
-    if (editCount === 0) return new WorkbookView(this.snapshot, new Map(), 0, this.version + 1, this.indexes);
+    // With every edit undone the snapshot is the workbook again, unless a re-check built it with edits in it.
+    if (editCount === 0 && !this.rebuilt) return new WorkbookView(this.snapshot, new Map(), 0, this.version + 1, this.indexes);
     const overlay = new Map(this.overlay);
     const typed = new Set<CellKey>();
     for (const cell of edited) {
       typed.add(cell.key);
-      overlay.set(cell.key, { value: cell.value, formula: cell.formula ?? null, edited: true, recalculated: cell.formula !== undefined });
+      overlay.set(cell.key, { value: cell.value, formula: cell.formula ?? null, edited: editCount > 0, recalculated: cell.formula !== undefined });
     }
     for (let i = 0; i < changes.count; i++) {
       const sheet = this.sheets[changes.sheets[i]];
@@ -400,7 +425,8 @@ export class WorkbookView {
       const existing = overlay.get(key);
       overlay.set(key, { value, formula: existing?.formula, edited: existing?.edited ?? false, recalculated: true });
     }
-    return new WorkbookView(this.snapshot, overlay, editCount, this.version + 1, this.indexes);
+    if (editCount === 0) for (const [key, cell] of overlay) if (cell.edited) overlay.set(key, { ...cell, edited: false });
+    return new WorkbookView(this.snapshot, overlay, editCount, this.version + 1, this.indexes, this.rebuilt);
   }
 
   /** Every cell an edit touched or recalculated, for the "edited" marks. */

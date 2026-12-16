@@ -31,7 +31,8 @@ export function screenFiles<T extends { readonly fileName: string }>(items: read
   for (const item of items) {
     const problem = fileNameProblem(item.fileName);
     if (problem === undefined) accepted.push(item);
-    else refused.push(`${item.fileName}: ${problem}`);
+    // A reason that already starts with the file name is not prefixed with it again.
+    else refused.push(problem.startsWith(item.fileName) ? problem : `${item.fileName}: ${problem}`);
   }
   return { accepted, refused };
 }
@@ -60,6 +61,17 @@ export function newBlankTab(state: TabsState): TabsState {
   const counter = state.counter + 1;
   const id = `tab-${counter}`;
   return { tabs: [...state.tabs, { id, kind: "blank" }], activeId: id, counter };
+}
+
+/** The batch tab made active: the one already open, else a new one in place of the blank tab `into`, or at the end. */
+export function openBatchTab(state: TabsState, into?: string): TabsState {
+  const batch = state.tabs.find((tab) => tab.kind === "batch");
+  if (batch !== undefined) return { ...state, activeId: batch.id };
+  const counter = state.counter + 1;
+  const opened: TabEntry = { id: `tab-${counter}`, kind: "batch" };
+  const index = into === undefined ? -1 : state.tabs.findIndex((tab) => tab.id === into && tab.kind === "blank");
+  const tabs = index < 0 ? [...state.tabs, opened] : state.tabs.map((tab, i) => (i === index ? opened : tab));
+  return { tabs, activeId: opened.id, counter };
 }
 
 /** `id` made active, when that tab is open. */

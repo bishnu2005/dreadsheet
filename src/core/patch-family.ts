@@ -74,12 +74,15 @@ type Reference =
   | { readonly kind: "columns"; readonly from: Part; readonly to: Part }
   | { readonly kind: "rows"; readonly from: Part; readonly to: Part };
 
+/** Receives each reference with where it stands in the formula: from `start` up to, not including, `end`. */
+type ReferenceVisitor = (reference: Reference, start: number, end: number) => string | undefined;
+
 /**
  * Walks `formula` and replaces every A1 reference with what `visit` returns.
  * Strings, quoted sheet names, and bracketed parts are copied unchanged.
  * Returns `undefined` when `visit` does.
  */
-function scanReferences(formula: string, visit: (reference: Reference) => string | undefined): string | undefined {
+function scanReferences(formula: string, visit: ReferenceVisitor): string | undefined {
   let out = "";
   let i = 0;
   while (i < formula.length) {
@@ -104,7 +107,7 @@ function scanReferences(formula: string, visit: (reference: Reference) => string
           kind: "columns",
           from: { absolute: columns[1] === "$", index: columnNumber(columns[2]) },
           to: { absolute: columns[3] === "$", index: columnNumber(columns[4]) },
-        });
+        }, i, COLUMNS.lastIndex);
         if (text === undefined) return undefined;
         out += text;
         i = COLUMNS.lastIndex;
@@ -117,7 +120,7 @@ function scanReferences(formula: string, visit: (reference: Reference) => string
           kind: "rows",
           from: { absolute: rows[1] === "$", index: Number(rows[2]) },
           to: { absolute: rows[3] === "$", index: Number(rows[4]) },
-        });
+        }, i, ROWS.lastIndex);
         if (text === undefined) return undefined;
         out += text;
         i = ROWS.lastIndex;
@@ -133,7 +136,7 @@ function scanReferences(formula: string, visit: (reference: Reference) => string
             kind: "cell",
             col: { absolute: cell[1] === "$", index: c },
             row: { absolute: cell[3] === "$", index: r },
-          });
+          }, i, CELL.lastIndex);
           if (text === undefined) return undefined;
           out += text;
           i = CELL.lastIndex;
@@ -207,6 +210,75 @@ export function translateFormula(formula: string, rows: number, cols: number): s
       }
     }
   });
+}
+
+/** A sheet name with its "!" that ends right before a reference. */
+const QUALIFIER = /(?:'((?:[^']|'')+)'|([^\s!'"()[\]{},;:=+\-*/^&<>#]+))!$/;
+/** Every string, and every sheet name with its "!", outside references to other workbooks. */
+const QUALIFIERS = /"(?:[^"]|"")*"|'((?:[^']|'')+)'!|(?<![\p{L}\p{N}_.\\'\]])(\[[^\]'[]+\][\p{L}_\\][\p{L}\p{N}_.\\]*)!|(?<![\]#\p{L}\p{N}_.\\])([\p{L}_\\][\p{L}\p{N}_.\\]*)!/gu;
+
+/** Which end of a range a row or column is; "only" for a reference to one cell. */
+export type RangeEnd = "only" | "first" | "last";
+
+/** Where rows and columns went. `sheet` is `undefined` for the formula's own sheet; `undefined` back means the row or column is gone. */
+export interface ReferenceMap {
+  readonly row: (sheet: string | undefined, row: number, end: RangeEnd) => number | undefined;
+  readonly col: (sheet: string | undefined, col: number, end: RangeEnd) => number | undefined;
+}
+
+/**
+ * The formula with every A1 reference written as the position it has after `map` moved it: what the formula would
+ * say once rows and columns are inserted or deleted. Two formulas that mean the same cells give the same text. It is
+ * for comparing only; a reference to something that is gone reads `<gone>`. References to other workbooks stay.
+ */
+export function placedFormula(formula: string, map: ReferenceMap): string {
+  let previous: { readonly end: number; readonly sheet: string | undefined; readonly outside: boolean } | undefined;
+  const text = (part: Part, letter: string, moved: number | undefined): string => `${part.absolute ? "$" : ""}${letter}${moved ?? "<gone>"}`;
+  return (
+    scanReferences(formula, (reference, start, end) => {
+      // The second half of `Sheet!A1:B2` names the sheet of the first.
+      const second = previous !== undefined && previous.end === start - 1 && formula[start - 1] === ":";
+      let sheet: string | undefined;
+      let outside: boolean;
+      if (second && previous !== undefined) ({ sheet, outside } = previous);
+      else {
+        const qualifier = QUALIFIER.exec(formula.slice(0, start));
+        sheet = qualifier === null ? undefined : (qualifier[1]?.replace(/''/g, "'") ?? qualifier[2]);
+        outside = qualifier !== null && (sheet?.includes("[") === true || formula[qualifier.index - 1] === "]");
+      }
+      previous = { end, sheet, outside };
+      const row = (part: Part, at: RangeEnd): string => text(part, "R", outside ? part.index : map.row(sheet, part.index, at));
+      const col = (part: Part, at: RangeEnd): string => text(part, "C", outside ? part.index : map.col(sheet, part.index, at));
+      switch (reference.kind) {
+        case "columns":
+          return `${col(reference.from, "first")}:${col(reference.to, "last")}`;
+        case "rows":
+          return `${row(reference.from, "first")}:${row(reference.to, "last")}`;
+        case "cell": {
+          const at: RangeEnd = second ? "last" : formula[end] === ":" ? "first" : "only";
+          return row(reference.row, at) + col(reference.col, at);
+        }
+      }
+    }) ?? formula
+  );
+}
+
+/** The formula with every sheet name in quotes, and `rename` applied to it; names in other workbooks stay. */
+export function renameSheets(formula: string, rename: (sheet: string) => string): string {
+  if (!formula.includes("!")) return formula;
+  return formula.replace(QUALIFIERS, (whole, quoted: string | undefined, external: string | undefined, bare: string | undefined) => {
+    // A sheet in another workbook keeps its name; `[1]Rates!` and `'[1]Rates'!` are the same reference, written quoted.
+    if (external !== undefined) return `'${external}'!`;
+    const sheet = quoted?.replace(/''/g, "'") ?? bare;
+    if (sheet === undefined || sheet.includes("[")) return whole;
+    return `'${rename(sheet).replace(/'/g, "''")}'!`;
+  });
+}
+
+/** The formula with its references and sheet names blanked: what stays the same when it moves, and when a range grows. */
+export function formulaSkeleton(formula: string): string {
+  const bare = renameSheets(formula, () => "").replaceAll("''!", "");
+  return scanReferences(bare, () => "@") ?? bare;
 }
 
 export interface FormulaFamily {

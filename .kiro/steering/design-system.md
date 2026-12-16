@@ -61,11 +61,15 @@ outline marks input cells.
 - A tab bar of open workbooks runs across the top; each tab is one workbook.
 - In a workbook tab the grid takes the width the inspector leaves; the
   inspector is 35% of the window, 360 to 500 px.
-- `/` shows a start page when no workbook is open, and inside a "New tab": a
-  hero with the upload button and sample menu, then five feature sections
-  that alternate text-left and demo-left. The user asked for this page; it
-  replaces the earlier "no landing page" rule. Opening a workbook goes
-  straight to its grid.
+- `/` shows a start page when no workbook is open, and inside a "New tab"
+  (Phase 1A redesign): one continuous sheet of grid paper with no dividers;
+  the wordmark alone in the top bar; a two-line headline; a dashed drop zone
+  with Browse files and one Try Demo button; one privacy line; then five
+  feature sections that alternate text-left and demo-left. A file dropped
+  anywhere in the window opens. The user asked for this page; it replaces the
+  earlier "no landing page" rule. Opening a workbook goes straight to its grid.
+- `/pricing`, `/terms`, `/privacy`, and `/refund` use the same grid paper,
+  wordmark, and footer, with content on paper tiles (`nb`).
 - Panels are separated by ruled lines and ink borders.
 
 ## Banned
