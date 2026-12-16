@@ -114,9 +114,10 @@ export type Notice = { readonly tone: "info" | "warning" | "error"; readonly tex
 /** Where an open tab's workbook comes from: a file of the user's, or the Try Demo workbook. The bytes are read only when the tab loads. */
 export type WorkbookSource = { readonly kind: "file"; readonly file: Blob } | { readonly kind: "demo" };
 
-/** One tab of the top bar: a new-tab page, or a workbook in its own worker. */
+/** One tab of the top bar: a new-tab page, Batch mode, or a workbook in its own worker. */
 export type TabEntry =
   | { readonly id: string; readonly kind: "blank" }
+  | { readonly id: string; readonly kind: "batch" }
   | { readonly id: string; readonly kind: "workbook"; readonly fileName: string; readonly source: WorkbookSource; readonly openTab?: InspectorTab };
 
 /** What a workbook tab reports to the tab bar. */

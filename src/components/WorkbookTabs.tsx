@@ -6,7 +6,7 @@
  * for a new tab. Closing a tab with unsaved work asks first, inline.
  * The "Local only" badge lives in each workbook's status bar, not here.
  */
-import { Check, FileSpreadsheet, Loader2, Plus, X } from "lucide-react";
+import { Check, FileSpreadsheet, Files, Loader2, Plus, X } from "lucide-react";
 import { useState } from "react";
 import { formatCount } from "./format";
 import type { TabEntry, TabSummary } from "./types";
@@ -37,10 +37,12 @@ export default function WorkbookTabs({ tabs, activeId, summaries, onSelect, onCl
         {tabs.map((tab) => {
           const active = tab.id === activeId;
           const summary = summaries[tab.id];
-          const title = tab.kind === "blank" ? "New tab" : tab.fileName;
+          const title = tab.kind === "blank" ? "New tab" : tab.kind === "batch" ? "Batch" : tab.fileName;
           const status =
             tab.kind === "blank" ? null : summary?.phase === "loading" || summary?.phase === "busy" ? (
               <Loader2 size={13} className="shrink-0 animate-spin motion-reduce:animate-none" aria-label={summary.phase === "loading" ? "Opening" : "Working"} />
+            ) : tab.kind === "batch" ? (
+              <Files size={13} className="shrink-0" aria-hidden />
             ) : summary?.fixed === true ? (
               <Check size={13} className="shrink-0 text-cool" aria-label="Every problem fixed" />
             ) : summary?.open !== undefined && summary.open > 0 ? (
@@ -60,7 +62,7 @@ export default function WorkbookTabs({ tabs, activeId, summaries, onSelect, onCl
                 role="tab"
                 aria-selected={active}
                 onClick={() => onSelect(tab.id)}
-                title={tab.kind === "blank" ? "New tab: open a workbook here" : `${tab.fileName}\n${summary?.detail ?? ""}`}
+                title={tab.kind === "blank" ? "New tab: open a workbook here" : tab.kind === "batch" ? (summary?.detail ?? "Batch") : `${tab.fileName}\n${summary?.detail ?? ""}`}
                 className="nb-focus flex min-w-0 flex-1 items-center gap-1.5 pr-1 pl-2.5 text-left"
               >
                 {status}
@@ -71,6 +73,8 @@ export default function WorkbookTabs({ tabs, activeId, summaries, onSelect, onCl
                       {summary?.cells !== undefined ? shortCount(summary.cells) : summary?.phase === "loading" ? "opening…" : ""}
                       {summary?.unsaved === true ? " · unsaved" : ""}
                     </span>
+                  ) : tab.kind === "batch" ? (
+                    <span className="block truncate text-[10px] leading-tight text-pencil tabular-nums">{(summary?.detail ?? "").replace(/^Batch: /, "")}</span>
                   ) : (
                     <span className="block text-[10px] leading-tight text-pencil">open a workbook</span>
                   )}
@@ -85,7 +89,7 @@ export default function WorkbookTabs({ tabs, activeId, summaries, onSelect, onCl
                       onClose(tab.id);
                     }}
                     className="nb-focus border-2 border-ink bg-paper px-1 leading-4 hover:bg-red-wash"
-                    title="Close without downloading your edits or fixes"
+                    title={tab.kind === "batch" ? "Stop the batch and close without downloading its reports" : "Close without downloading your edits or fixes"}
                   >
                     Close
                   </button>
@@ -97,7 +101,13 @@ export default function WorkbookTabs({ tabs, activeId, summaries, onSelect, onCl
                 <button
                   type="button"
                   aria-label={`Close ${title}`}
-                  title={summary?.unsaved === true ? "Close (your edits or verified fixes are not downloaded yet)" : "Close this tab and free its memory"}
+                  title={
+                    summary?.unsaved !== true
+                      ? "Close this tab and free its memory"
+                      : tab.kind === "batch"
+                        ? "Close (the batch is running, or its reports are not downloaded yet)"
+                        : "Close (your edits or verified fixes are not downloaded yet)"
+                  }
                   onClick={() => {
                     if (summary?.unsaved === true) setConfirming(tab.id);
                     else onClose(tab.id);

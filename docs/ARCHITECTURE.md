@@ -203,10 +203,72 @@ Two consequences of `connect-src 'none'`:
   (`npm run demo-workbook`); `tests/unit/demo-workbook.test.ts` checks it.
 - **Page links are plain `<a href>`.** A `next/link` `<Link>` fetches the next page's data, which the
   policy blocks; the ESLint rule that asks for `<Link>` is off, and the privacy test fails on any
-  `next/link` import. The storefront pages (`/pricing`, `/terms`, `/privacy`, `/refund`) are static
-  Server Components; their settings, including the Paddle hosted checkout links once Paddle approves,
-  live in `src/components/site/storefront.ts`, the one source file allowed to name an `https://`
-  address. Checkout is a link that leaves the site: no Paddle script loads on a DreadSheet page.
+  `next/link` import. The storefront pages (`/pricing`, `/terms`, `/privacy`, `/refund`, `/verify`) are
+  static Server Components; their settings live in `src/components/site/storefront.ts`, the one source
+  file allowed to name an `https://` address.
+
+Checkout is a plain link to a Paddle hosted checkout, so no Paddle script loads on a DreadSheet page. The
+owner pastes each link into `STOREFRONT.checkout`. `Checkout.tsx` turns a button on only for an `https://`
+address on `paddle.io` or `paddle.com`; with no link, or any other address, it stays off and reads
+"Checkout opens soon".
+
+## Audit Sign-Off Report
+
+The report is made in three steps, on the main thread, from what the tab already holds:
+
+1. `src/report/report-model.ts` (`buildReport`) turns the snapshot, the audit results, the verified fixes,
+   and the download's receipts into an `AuditReport`: plain data, no PDF. The engine versions and the
+   number of edits come with `FUZZ_DONE`, so the report describes the audit that ran, not the tab as it is now.
+2. `src/report/make-report.ts` loads the renderer with a dynamic `import()` when "Download PDF report" is
+   pressed. `pdf-lib` (about 420 KB of script) is in a chunk of its own that neither the start page nor
+   the editor loads.
+3. `src/report/pdf-report.ts` lays it out with `Writer` (`pdf-writer.ts`). The standard PDF fonts cover
+   Latin text only. Text in other scripts is drawn by the browser on a canvas and placed as an image
+   (`canvas-glyphs.ts`), so a sheet name in Hindi or Japanese reads as it does on screen.
+
+`tests/unit/sign-off-report.test.ts` makes the PDF for the demo and for the 85k workbook, reads its text
+back, and compares the SHA-256 with the files on disk and each receipt with the verification it came from.
+
+## Batch mode
+
+`src/components/batch/batch-runner.ts` audits up to 20 workbooks, two at a time (`BATCH_LANES`), each as
+a workbook tab would: load, audit with the suggested rules, verify the fixes. Memory is what could take the
+page down, so every file gets a worker of its own that ends when the file is done, a file is read when its
+turn comes, and a finished file leaves its report data behind but never its cells. A file that cannot be
+opened, or a worker that dies, fails its own row and the batch goes on.
+
+The Batch tab (`BatchTab.tsx`, a lazy chunk) shows the summary table and writes the CSV (`src/core/csv.ts`,
+not ExcelJS) and the reports, one by one or as a zip. The CSV quotes every field that needs it and puts an
+apostrophe in front of text that a spreadsheet would run as a formula.
+
+## Licence keys
+
+A Pro key is `DREAD1.<payload>.<signature>`: the licence (number, plan, name, dates) as base64url JSON, and
+an Ed25519 signature over the text before the last dot. `src/core/licence.ts` checks it against the public
+keys in `src/core/licence-public-keys.ts`, with the verifier in `src/core/ed25519.ts`. That verifier is plain
+BigInt arithmetic because `crypto.subtle` is missing on a page that is not a secure context; it takes
+about 40 ms. Nothing is sent anywhere, so a key works with the connection off and cannot be revoked; a
+yearly key stops on its date.
+
+This is an honour system by design: the source is GPL-3.0, and anyone may build it with the check removed.
+
+Keys are made by hand with `tools/licence.ts`, which is not part of the site:
+
+```
+npm run licence -- issue --plan founding --name "Name on the order"
+npm run licence -- check DREAD1.…
+npm run licence -- list
+```
+
+The private key and the list of issued licences are in `.dreadsheet` in the owner's home folder, outside
+the repository (`--dir` changes it). Whoever has `licence-signing-key.pem` can make working keys, and
+nobody can make more of them without it, so it needs a backup that is as private as the original. To change the key, run
+`keygen` with a new `--dir` and add the public key it prints to the list, keeping the old one for as long as
+licences signed with it should work.
+
+The key is kept in the page's memory (`src/components/pro/licence-store.ts`). It is written to
+`localStorage` only when "Remember this key in this browser" is ticked, and "Remove key" deletes it. That
+is the only thing DreadSheet can store in the browser.
 
 ## Links to other workbooks on export
 

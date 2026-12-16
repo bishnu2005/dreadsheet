@@ -46,6 +46,7 @@ import { diffWorkbooks } from "../core/workbook-diff";
 import { FamilyIndex, familyPatch, relativeFormula } from "../core/patch-family";
 import {
   checkFamilyPreservation,
+  ENGINE_VERSIONS,
   isPatchVerifyError,
   type PatchVerifyError,
   type PatchVerifyErrorCode,
@@ -1116,6 +1117,8 @@ export class Session {
       scopes: scopes.filter((scope) => ranSubjects.has(scope.subjectKey)),
       numRuns,
       timeLimitMs: AUDIT_RULE_TIME_LIMIT_MS,
+      engines: ENGINE_VERSIONS,
+      editCount: this.edits.size,
       elapsedMs: Math.round(now() - started),
     };
   }

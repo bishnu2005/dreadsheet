@@ -10,7 +10,7 @@
  * tab" next to open workbooks. A file dropped anywhere opens (the drop guard
  * and the full-window overlay live in DreadSheetApp).
  */
-import { ArrowRight, FolderOpen, ShieldCheck, TriangleAlert, Upload } from "lucide-react";
+import { ArrowRight, Files, FolderOpen, ShieldCheck, TriangleAlert, Upload } from "lucide-react";
 import { type ReactNode, useRef } from "react";
 import { MAX_CELLS, MAX_FILE_BYTES } from "@/core/contracts";
 import { prewarmWorker } from "@/worker/client";
@@ -28,6 +28,8 @@ interface Props {
   readonly embedded: boolean;
   readonly onUpload: () => void;
   readonly onDemo: () => void;
+  /** Opens Batch mode (Pro). */
+  readonly onBatch: () => void;
 }
 
 export interface Feature {
@@ -118,7 +120,7 @@ function FeatureSection({ feature, index }: { readonly feature: Feature; readonl
       data-loops
       aria-labelledby={`feature-${feature.id}-title`}
     >
-      <div className="mx-auto grid max-w-6xl items-center gap-8 px-6 py-12 md:grid-cols-2 md:gap-12 lg:py-16">
+      <div className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-8 px-6 py-12 md:grid-cols-2 md:gap-12 lg:py-16">
         <div className={textLeft ? "md:order-1" : "md:order-2"} data-part="text">
           <p className="ds-condensed text-xs font-bold text-pencil">
             {feature.number} · {feature.title}
@@ -209,6 +211,10 @@ export default function Landing(props: Props) {
                   </button>
                 </div>
                 <p className="text-xs text-pencil">Try Demo opens a SaaS operating model with 3 planted bugs, one of them copied down 1,600 rows.</p>
+                <button type="button" onClick={() => props.onBatch()} data-testid="open-batch" className="nb-focus flex items-center gap-1.5 self-start text-left text-sm font-semibold underline underline-offset-2">
+                  <Files size={15} className="shrink-0" aria-hidden />
+                  Audit up to 20 workbooks at once (Pro)
+                </button>
                 {props.error !== undefined ? (
                   <p role="alert" className="flex items-start gap-1.5 border-2 border-red-ink bg-red-wash px-3 py-2 text-sm font-semibold text-red-ink">
                     <TriangleAlert size={16} className="mt-0.5 shrink-0" aria-hidden />
@@ -220,7 +226,11 @@ export default function Landing(props: Props) {
               <p className="flex items-start gap-2 text-sm font-semibold">
                 <ShieldCheck size={16} className="mt-0.5 shrink-0" aria-hidden />
                 <span>
-                  Your files never leave this browser: no uploads, no accounts, no analytics. Check it yourself: open DevTools → Network, then open a workbook.
+                  Your files never leave this browser: no uploads, no accounts, no analytics. Check it yourself: open DevTools → Network, then open a workbook.{" "}
+                  {/* A new tab from inside the app: leaving the page would close the open workbooks. */}
+                  <a href="/verify" {...(props.embedded ? { target: "_blank", rel: "noopener" } : {})} className="nb-focus underline underline-offset-2">
+                    See how
+                  </a>
                 </span>
               </p>
             </div>

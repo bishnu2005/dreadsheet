@@ -14,6 +14,7 @@
     "fixtures": "tsx tools/generate-fixtures.ts",
     "stress-workbooks": "tsx tools/generate-stress-workbooks.ts",
     "demo-workbook": "tsx tools/generate-demo-workbook.ts",
+    "licence": "tsx tools/licence.ts",
     "test:hooks": "node scripts/hooks/selftest.mjs"
   },
   "dependencies": {
@@ -22,6 +23,7 @@
     "hyperformula": "^3.5.0",
     "lucide-react": "^1.87.0",
     "next": "16.5.0",
+    "pdf-lib": "1.17.1",
     "react": "19.3.1",
     "react-dom": "19.3.1"
   },

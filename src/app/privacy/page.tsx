@@ -20,14 +20,17 @@ export default function Privacy() {
         </p>
         <p>
           The site enforces this with its Content-Security-Policy, which sets <code>connect-src &apos;none&apos;</code>: the page is not allowed to open
-          any network connection, so it could not send a workbook even by mistake. You can check it yourself: open your browser&apos;s developer tools,
-          go to the Network tab, and open a workbook.
+          any network connection, so it could not send a workbook even by mistake. <a href="/verify">Verify it yourself</a> shows how to check this in
+          your own browser.
         </p>
 
         <h2>2. What we do not collect</h2>
         <ul>
           <li>No analytics, tracking, or advertising scripts.</li>
-          <li>No cookies, and nothing stored on your device by the site.</li>
+          <li>
+            No cookies, and nothing stored on your device unless you ask for it: if you tick &quot;Remember this key&quot; when you unlock Pro, your licence
+            key is kept in that browser until you press &quot;Remove key&quot;.
+          </li>
           <li>No accounts and no sign-in.</li>
         </ul>
 
@@ -43,6 +46,10 @@ export default function Privacy() {
           Purchases of Pro are handled by Paddle.com, our Merchant of Record, under Paddle&apos;s own privacy notice. Paddle collects your payment
           details; we never see them. Paddle shares with us what we need to fulfil the order and support you: your name, email address, country, the
           product, and the order number. We use it to issue your licence key, answer your questions, and keep the records the law requires.
+        </p>
+        <p>
+          A licence key holds your name, a licence number, the plan, and its dates. DreadSheet reads it on your computer, sends it nowhere, and prints the
+          name and number on the PDF reports you make.
         </p>
 
         <h2>5. Email</h2>

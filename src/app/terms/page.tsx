@@ -57,18 +57,15 @@ export default function Terms() {
         <ul>
           <li>Pro yearly renews each year until you cancel. Cancelling stops the next renewal; Pro keeps working until the paid year ends.</li>
           <li>Pro lifetime and founding lifetime are paid once and cover Pro for as long as DreadSheet Pro is sold, including later releases.</li>
-          <li>
-            Founding lifetime is limited to the first {STOREFRONT.foundingLimit} buyers and is sold before the PDF report ships. The ship date is stated at
-            checkout: <Fill value={STOREFRONT.pdfReportShipDate} label="PDF report ship date" />.
-          </li>
+          <li>Founding lifetime is the same as Pro lifetime, at a lower price for the first {STOREFRONT.foundingLimit} buyers.</li>
+          <li>We send your licence key by email to the address on your order.</li>
           <li>A licence key is for one person. Please do not share or publish it.</li>
           <li>Prices are in US dollars; tax is added at checkout where the law requires it.</li>
         </ul>
 
         <h2>7. Refunds</h2>
         <p>
-          Any order is refunded in full within {STOREFRONT.refundDays} days. The <a href="/refund">refund policy</a> has the details, including the
-          founding promise.
+          Any order is refunded in full within {STOREFRONT.refundDays} days. The <a href="/refund">refund policy</a> has the details.
         </p>
 
         <h2>8. Changes</h2>

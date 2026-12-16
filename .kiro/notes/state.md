@@ -2,6 +2,63 @@
 
 Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
+## Phase 2 Core: PDF report, Batch, licence keys, launch prep (2026-12-16, `docs/ROADMAP.md`)
+
+Branch `feat/phase-2`, cut from `feat/phase-1b` at `9ca0295`. That commit was pushed on 2026-12-16 with the
+owner's go-ahead and passed CI (guard, checks, scale). `main` is untouched. Phase 2 Core is one local
+commit, not pushed: pushing it needs a go-ahead. The surgical export writer, Team tier, Office.js, Tauri,
+licence webhooks, and PPP pricing stay deferred.
+
+- **PDF Audit Sign-Off Report (item 1):** `src/report/` (model, text, writer, canvas painter), shown in
+  Patch & Export by `src/components/pro/ReportSection.tsx`. `FUZZ_DONE` now carries `engines` and `editCount`.
+  Gate, `tests/unit/sign-off-report.test.ts` (10, `heavy` lane): the PDF's text is read back and compared
+  with the file and the receipts, for the demo (`f3ecdabb…cca09`, 3 receipts) and the 85k workbook
+  (`a7c8957b…529d4`, 7 receipts). `pdf-lib` is a chunk of its own (421,785 bytes) that loads on the first
+  report. The start page grew by 0.9 KB gzip (190,666 to 191,542 bytes).
+- **Batch mode (item 2):** `src/components/batch/`. One worker per file, two at a time, ended after each
+  file. `tests/unit/batch-runner.test.ts` (10): 20 files, results equal to a tab's own audit, a bad file and a
+  crashed worker fail alone, Stop, the CSV.
+- **Licence keys (item 3):** `src/core/ed25519.ts` and `licence.ts` (pure, no Web Crypto), the owner's CLI
+  `tools/licence.ts` (`npm run licence`), `src/components/pro/`. `tests/unit/licence.test.ts` (15) checks the
+  verifier against Node's own Ed25519. The private key and the list of issued licences are in `.dreadsheet`
+  in the owner's home folder, never in the repository. The app stores a key only when "Remember this key"
+  is ticked; `/privacy` says so.
+- **Checkout (item 3):** `src/components/site/Checkout.tsx` turns a Pricing button on for a Paddle address
+  only. The three links in `storefront.ts` are still empty, so the buttons read "Checkout opens soon".
+- **Launch prep (item 4):** `README.md`, `/verify`, share images (`tools/share-image.html` is the template),
+  a DreadSheet icon in place of the Next.js one. Pricing, Terms, and Refund no longer promise a ship date
+  for the report, because it exists.
+- **Browser check** (headless Chrome, `out/` with the `vercel.json` headers, final build):
+  - Licence, report, and download on three setups: `http://127.0.0.1` (secure context), the same with the
+    connection off, and a plain-http host name where `crypto.subtle` is missing. A damaged key is refused, a
+    real one unlocks in about 40 ms, the PDF's two SHA-256 values match the demo and its download, 3
+    receipts. 0 CSP violations, 0 console errors, 0 exceptions, GET requests only, one host. With the
+    connection off, audit, Verify all, unlock, and the `.xlsx` download work; the first PDF report says it
+    needs the connection once, and Chrome logs those 3 script files as not loaded. On plain http Chrome
+    logs that it ignores Cross-Origin-Opener-Policy there.
+  - Batch: 20 files (350k, two 85k, two unreadable) in 129 s, at most 2 workers, page heap at most 28 MB,
+    no crash. 18 reports, each with the SHA-256 of its file; the 2 unreadable files say why. The 350k file
+    is "Partly fixed" (8 of 12): 4 checks reached the time limit, as Verify all does in a tab.
+  - Hindi and Japanese names print correctly. No page is wider than a 375 or 768 px screen.
+- **Found by the browser check and fixed:** a report did not say when the time limit was why a fix is
+  unproven (350k workbook; now in the PDF, the Batch table, and the CSV); the key form pushed the fixes
+  down the panel (now behind "Enter licence key"); `/verify` and the start page's feature sections were
+  wider than a 375 px screen.
+- **Found, not fixed (older than this phase):** after Re-check or an audit on an edited workbook,
+  `WorkbookView.editCount` is 0, so "Download edited copy" and the unsaved-edits warning go away although
+  the edits are still in the workbook (seen in Chrome).
+- **The live site** (`siteUrl`) still serves the build of 2026-12-10 from `main`, without a
+  Content-Security-Policy header. `README.md` and `/verify` tell readers to look for that header, so they are
+  true only once this branch is deployed.
+- **Done Gate (final code), all exit 0:** `npm run typecheck` 5 s; `npm run lint` 19 s; `npm test` 49 files,
+  943 tests, 172 s; `npm run test:props` 5 files, 12 tests, 21 s; `npm run test:hooks` 4 s; `npm run build`.
+  `npm run test:scale` was not run here; it has its own CI job.
+- **Locked files:** `tests/properties/`, `fixtures/`, `tests/stress-workbooks/`, and
+  `tests/regression-workbooks/` are unchanged.
+- **Open for the owner:** seller name, contact email, governing law, and the three Paddle links in
+  `storefront.ts`; the Paddle application; a lawyer's review; a backup of the signing key.
+- **Next:** wait for the owner: push `feat/phase-2`, and decide on the surgical export writer.
+
 ## Phase 1B: RAM diet, Diff, Phantom Links, Keep checking (2026-12-16, `docs/ROADMAP.md`)
 
 Branch `feat/phase-1b`, cut from `feat/phase-0-1a`. `main` is untouched. `b6d869c` was pushed on

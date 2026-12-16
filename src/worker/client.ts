@@ -19,7 +19,7 @@ export class WorkerRequestError extends Error {
   }
 }
 
-type Progress = ResponseOf<"FUZZ_PROGRESS">;
+export type Progress = ResponseOf<"FUZZ_PROGRESS">;
 /** A stage of a load, verification, or export. */
 export type StageProgress = ResponseOf<"PROGRESS">;
 

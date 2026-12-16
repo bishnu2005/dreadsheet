@@ -40,6 +40,7 @@ import {
 import CellCascade, { CASCADE_MS } from "./CellCascade";
 import { demoWorkbookBytes } from "./demo-workbook";
 import DiffView from "./DiffView";
+import { downloadBytes, XLSX_MIME } from "./download";
 import { type DownloadKind, downloadStep, omittedSentence } from "./download-gate";
 import FormulaBar, { type ScenarioValue } from "./FormulaBar";
 import GridLegend from "./GridLegend";
@@ -53,6 +54,7 @@ import ScanPanel from "./inspector/ScanPanel";
 import TriggerPanel from "./inspector/TriggerPanel";
 import LedgerGrid, { type ScrollRequest, type Selection } from "./LedgerGrid";
 import { DownloadAnyway } from "./OmittedParts";
+import ReportSection from "./pro/ReportSection";
 import SheetTabs from "./SheetTabs";
 import StatusBar from "./StatusBar";
 import Toolbar from "./Toolbar";
@@ -76,7 +78,6 @@ import { WorkbookView } from "./workbook-view";
 
 /** Runs per rule for an audit. */
 const NUM_RUNS = 10_000;
-const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
 function describeError(error: unknown): { code: string; message: string } {
   if (error instanceof WorkerRequestError) return { code: error.coreCode ?? error.code, message: error.message };
@@ -91,18 +92,6 @@ function parseSeed(text: string): number | undefined {
 
 function prefersReducedMotion(): boolean {
   return typeof window !== "undefined" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-}
-
-function downloadBytes(bytes: ArrayBuffer, fileName: string): void {
-  const url = URL.createObjectURL(new Blob([bytes], { type: XLSX_MIME }));
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = fileName;
-  anchor.rel = "noopener";
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
 
 function stageOf(progress: StageProgress): StageState {
@@ -568,7 +557,7 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
     try {
       await editQueue.current;
       const exported = await client.exportEdited();
-      downloadBytes(exported.bytes, exported.fileName);
+      downloadBytes(exported.bytes, exported.fileName, XLSX_MIME);
       // The badges, scan, and rules on screen still describe the workbook before the edits: the re-check stays due.
       const omitted = omittedSentence(exported.omittedParts, "after");
       setNotice({
@@ -808,7 +797,7 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
     setExportState({ status: "running", requestId });
     try {
       const exported = await promise;
-      downloadBytes(exported.bytes, exported.fileName);
+      downloadBytes(exported.bytes, exported.fileName, XLSX_MIME);
       setDownloaded(true);
       setExportState({
         status: "done",
@@ -917,6 +906,27 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   const sheet = view.sheets[sheetIndex];
   const markedSheets = new Set([...highlight.chain.keys()].map((key) => splitKey(key).sheet));
   const selected = selection?.active;
+
+  // Only for an audit that still describes this workbook: a report never mixes two states of it.
+  const reportSection =
+    result === undefined || stale !== undefined ? null : (
+      <ReportSection
+        input={{
+          view,
+          scan: workbook.scan,
+          ...(workbook.links === undefined ? {} : { links: workbook.links }),
+          intentional,
+          rules,
+          result,
+          verifications,
+          cutShort,
+          ...(exportState?.status === "done" ? { download: exportState } : {}),
+        }}
+        unverified={result.candidates.filter((candidate) => candidate.patch !== undefined && verifications.get(candidate.patch.patchId)?.status !== "done").length}
+        undownloaded={(coverage?.verifiedPatchIds.length ?? 0) > 0 && exportState?.status !== "done"}
+        busyReason={busy ? (busyText ?? "Wait for the current job to finish.") : undefined}
+      />
+    );
 
   // The one status line: what is happening, and at most one action. It never switches anything itself.
   const narratorState: NarratorState =
@@ -1214,6 +1224,7 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
                 void exportVerified();
               }}
               onDismissConfirm={() => setConfirming(undefined)}
+              report={reportSection}
             />
           )}
         </Inspector>

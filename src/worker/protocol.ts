@@ -16,6 +16,7 @@ import type {
   CellTrustEntry,
   EarsParseError,
   EarsRuleAst,
+  EngineVersions,
   FuzzAssignment,
   FuzzFailureReport,
   FuzzInput,
@@ -571,6 +572,10 @@ export type WorkerResponseMessage =
       readonly scopes: readonly InputScope[];
       readonly numRuns: number;
       readonly timeLimitMs: number;
+      /** What ran the audit, for the sign-off report (a clean audit has no receipt to read it from). */
+      readonly engines: EngineVersions;
+      /** Cells the analyst had changed when the audit ran: it tested the file with these edits in place. */
+      readonly editCount: number;
       readonly elapsedMs: number;
     }
   | {

@@ -17,7 +17,7 @@ import { defineConfig } from "vitest/config";
  * The `scale` project (the 350,087-cell 06 flow, about 330 s on its own) is left out of `npm test`
  * (`--project=!scale`) and runs with `npm run test:scale`, in a CI job of its own.
  */
-const HEAVY = ["tests/unit/chained-fixes.test.ts", "tests/unit/worker-session.test.ts", "tests/unit/demo-workbook.test.ts"];
+const HEAVY = ["tests/unit/chained-fixes.test.ts", "tests/unit/worker-session.test.ts", "tests/unit/demo-workbook.test.ts", "tests/unit/sign-off-report.test.ts"];
 const STRESS = ["tests/unit/stress-workbooks.test.ts"];
 const SCALE = ["tests/unit/stress-06-mega-scale.test.ts"];
 

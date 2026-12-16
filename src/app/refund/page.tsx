@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { ContactEmail, Fill, LegalSheet, SitePage } from "@/components/site/SiteChrome";
+import { ContactEmail, LegalSheet, SitePage } from "@/components/site/SiteChrome";
 import { STOREFRONT } from "@/components/site/storefront";
 
 export const metadata: Metadata = {
@@ -18,11 +18,10 @@ export default function Refund() {
           do not need to give a reason.
         </p>
 
-        <h2>2. The founding promise</h2>
+        <h2>2. Founding licences</h2>
         <p>
-          Founding lifetime licences are sold before the PDF Audit Sign-Off Report ships. If it has not shipped by{" "}
-          <Fill value={STOREFRONT.pdfReportShipDate} label="PDF report ship date" />, every founding buyer can have a full refund on request at any time
-          after that date, even after the {STOREFRONT.refundDays} days have passed.
+          Founding lifetime licences include the PDF Audit Sign-Off Report and Batch mode, as every Pro licence does, and are refunded in the same way:
+          in full within {STOREFRONT.refundDays} days.
         </p>
 
         <h2>3. Yearly renewals</h2>

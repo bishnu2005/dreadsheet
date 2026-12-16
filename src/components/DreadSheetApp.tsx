@@ -12,9 +12,10 @@
  */
 import { TriangleAlert, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { type BatchView, loadBatch } from "./batch/batch-chunk";
 import { DEMO_FILE_NAME } from "./demo-workbook";
 import Landing from "./landing/Landing";
-import { closeTab as closeTabIn, newBlankTab, NO_TABS, type OpenItem, openTabs, screenFiles, selectTab, type TabsState } from "./tab-state";
+import { closeTab as closeTabIn, newBlankTab, NO_TABS, openBatchTab, type OpenItem, openTabs, screenFiles, selectTab, type TabsState } from "./tab-state";
 import type { InspectorTab, Notice, TabSummary } from "./types";
 import WorkbookTabs from "./WorkbookTabs";
 import { loadWorkspace, preloadWorkspace, type WorkspaceView } from "./workspace-chunk";
@@ -31,6 +32,8 @@ export default function DreadSheetApp() {
   const [dragging, setDragging] = useState(false);
   /** The workbook editor, once its script chunk has loaded (workspace-chunk.ts). In an object, as React calls a bare function passed to a state setter. */
   const [editor, setEditor] = useState<{ readonly View: WorkspaceView }>();
+  /** The batch screen, once its script chunk has loaded (batch-chunk.ts). */
+  const [batch, setBatch] = useState<{ readonly View: BatchView }>();
   const fileInputRef = useRef<HTMLInputElement>(null);
   /** Where the picked files go: a blank tab to fill, and the inspector tab to open. */
   const pendingRef = useRef<{ into?: string; openTab?: InspectorTab }>({});
@@ -72,6 +75,7 @@ export default function DreadSheetApp() {
   }, [blankTarget]);
 
   const newTab = useCallback(() => setTabState((prev) => newBlankTab(prev)), []);
+  const openBatch = useCallback(() => setTabState((prev) => openBatchTab(prev, blankTarget)), [blankTarget]);
 
   const closeTab = useCallback((id: string) => {
     // The neighbor to the right takes over, as in a browser; the last tab closing shows the start page.
@@ -114,6 +118,26 @@ export default function DreadSheetApp() {
     };
   }, [needsEditor]);
 
+  // The batch tab waits for its own chunk.
+  const needsBatch = batch === undefined && tabs.some((tab) => tab.kind === "batch");
+  useEffect(() => {
+    if (!needsBatch) return;
+    let cancelled = false;
+    loadBatch().then(
+      (View) => {
+        if (!cancelled) setBatch({ View });
+      },
+      () => {
+        if (cancelled) return;
+        setTabState((prev) => prev.tabs.filter((tab) => tab.kind === "batch").reduce((state, tab) => closeTabIn(state, tab.id), prev));
+        setNotice({ tone: "error", text: "Batch mode did not load. Check your connection, then open it again." });
+      },
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [needsBatch]);
+
   const onSummary = useCallback((id: string, summary: TabSummary) => {
     setSummaries((prev) => (prev[id] === summary ? prev : { ...prev, [id]: summary }));
   }, []);
@@ -133,8 +157,13 @@ export default function DreadSheetApp() {
   // dropped anywhere (the grid, a dialog, the page margin) before any element sees it, so the
   // browser never navigates away to the file; the overlay shows while files are over the window.
   const dropRef = useRef<(files: readonly File[]) => void>(() => undefined);
+  /** Set while the batch tab is in front: a drop then adds to the batch. */
+  const batchDropRef = useRef<((files: readonly File[]) => void) | undefined>(undefined);
+  const onBatchDropTarget = useCallback((take: ((files: readonly File[]) => void) | undefined) => {
+    batchDropRef.current = take;
+  }, []);
   useEffect(() => {
-    dropRef.current = (files) => openFiles(files, blankTarget);
+    dropRef.current = (files) => (batchDropRef.current ?? ((dropped: readonly File[]) => openFiles(dropped, blankTarget)))(files);
   }, [openFiles, blankTarget]);
   useEffect(() => {
     // dragenter and dragleave fire for every element crossed; the window is left when they balance.
@@ -195,7 +224,7 @@ export default function DreadSheetApp() {
 
   const overlay = dragging ? (
     <div data-testid="drop-overlay" className="pointer-events-none fixed inset-3 z-[60] flex items-center justify-center border-4 border-dashed border-ink bg-lime/60">
-      <span className="nb ds-display bg-paper px-6 py-3 text-2xl">{tabs.length === 0 ? "Drop .xlsx to open" : "Drop .xlsx to open in a new tab"}</span>
+      <span className="nb ds-display bg-paper px-6 py-3 text-2xl">{tabs.length === 0 ? "Drop .xlsx to open" : activeTab?.kind === "batch" ? "Drop .xlsx to add to the batch" : "Drop .xlsx to open in a new tab"}</span>
     </div>
   ) : null;
 
@@ -217,7 +246,7 @@ export default function DreadSheetApp() {
     return (
       <div>
         {input}
-        <Landing error={notice?.tone === "error" ? notice.text : undefined} embedded={false} onUpload={pickFiles} onDemo={openDemo} />
+        <Landing error={notice?.tone === "error" ? notice.text : undefined} embedded={false} onUpload={pickFiles} onDemo={openDemo} onBatch={openBatch} />
         {overlay}
       </div>
     );
@@ -246,9 +275,17 @@ export default function DreadSheetApp() {
                 Opening {tab.fileName}
               </p>
             ) : null
+          ) : tab.kind === "batch" ? (
+            batch !== undefined ? (
+              <batch.View key={tab.id} id={tab.id} active={tab.id === activeId} onSummary={onSummary} onOpen={openFiles} onDropTarget={onBatchDropTarget} />
+            ) : tab.id === activeId ? (
+              <p key={tab.id} role="status" className="p-6 text-sm font-semibold">
+                Opening Batch mode
+              </p>
+            ) : null
           ) : tab.id === activeId ? (
             <div key={tab.id} className="min-h-0 flex-1 overflow-y-auto">
-              <Landing error={undefined} embedded onUpload={pickFiles} onDemo={openDemo} />
+              <Landing error={undefined} embedded onUpload={pickFiles} onDemo={openDemo} onBatch={openBatch} />
             </div>
           ) : null,
         )}

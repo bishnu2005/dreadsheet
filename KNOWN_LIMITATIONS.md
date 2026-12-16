@@ -35,6 +35,23 @@ How the app is built is in `docs/ARCHITECTURE.md`.
   it with a second file of the same size peaked at 478 MB. Several such tabs
   at once can exceed what the browser allows a page; close tabs you are done
   with (closing a tab ends its worker and frees its memory).
+- **Batch mode.** Up to 20 files in one run, two at a time. Each file is audited with its suggested
+  rules, the default test ID, and the usual time limits. A check the clock stops is named in the table,
+  the CSV, and the report; Keep checking needs the file opened in a tab. A batch writes reports and a summary, not
+  fixed workbooks. While it runs, two large workbooks are open at once, so a machine short of memory may
+  fail a file; the others go on.
+
+## Audit Sign-Off Report and licence keys
+
+- **The report is a record, not a certificate.** It states what DreadSheet tested and found, with the
+  file's SHA-256 so a reader can match it to the workbook. The sign-off block is filled in on screen or by
+  hand; DreadSheet adds no digital signature, and a PDF can be edited.
+- **Text in other scripts** (Hindi, Arabic, Chinese, emoji) is placed as a picture, so it prints
+  correctly but cannot be searched or copied from the PDF.
+- **First use needs the site.** The part that writes the PDF loads when the first report is made. After
+  that it works with the connection off.
+- **Licence keys cannot be revoked.** They are checked offline. A yearly key ends on its date by the
+  computer's clock.
 
 ## Excel parity
 

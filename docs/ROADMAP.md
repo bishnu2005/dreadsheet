@@ -260,6 +260,18 @@ hibernation, React tile-cache refactor, HyperFormula address-mapping experiments
 
 ## Phase 2: Paid hook and launch (days 41-60, about 9 focused days)
 
+Split by the owner: **Phase 2 Core** is items 1 to 4; the surgical export writer (item 5) waits for a
+decision after the Core gate. Status, with evidence in `.kiro/notes/state.md`:
+
+| ID | Item | Status |
+| --- | --- | --- |
+| 1 | PDF Audit Sign-Off Report | Done: hashes and receipts match on the demo and the 85k workbook |
+| 2 | Batch mode | Done: 20 files in one run in Chrome |
+| 3 | Offline licence keys and checkout links | Done in code; the three Paddle links wait for Paddle's approval |
+| 4 (P2-10) | README, Verify it yourself page, share images | Done; live once the branch is deployed |
+| 4 | Show HN, CDN counting, kill-criteria sheet | Open: launch steps for the owner |
+| 5 | Surgical `.xlsx` export writer | Not started, on purpose |
+
 1. **PDF Audit Sign-Off Report (Pro).** Lazy-loaded `pdf-lib`, fully offline: file SHA-256, engine and
    contracts versions, rules/seeds/runs, findings with before and after formulas, verification receipts,
    the omitted export parts list, and a reviewer sign-off block.

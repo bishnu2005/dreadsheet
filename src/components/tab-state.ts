@@ -63,6 +63,17 @@ export function newBlankTab(state: TabsState): TabsState {
   return { tabs: [...state.tabs, { id, kind: "blank" }], activeId: id, counter };
 }
 
+/** The batch tab made active: the one already open, else a new one in place of the blank tab `into`, or at the end. */
+export function openBatchTab(state: TabsState, into?: string): TabsState {
+  const batch = state.tabs.find((tab) => tab.kind === "batch");
+  if (batch !== undefined) return { ...state, activeId: batch.id };
+  const counter = state.counter + 1;
+  const opened: TabEntry = { id: `tab-${counter}`, kind: "batch" };
+  const index = into === undefined ? -1 : state.tabs.findIndex((tab) => tab.id === into && tab.kind === "blank");
+  const tabs = index < 0 ? [...state.tabs, opened] : state.tabs.map((tab, i) => (i === index ? opened : tab));
+  return { tabs, activeId: opened.id, counter };
+}
+
 /** `id` made active, when that tab is open. */
 export function selectTab(state: TabsState, id: string): TabsState {
   return state.tabs.some((tab) => tab.id === id) ? { ...state, activeId: id } : state;

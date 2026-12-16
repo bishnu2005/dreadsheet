@@ -61,6 +61,8 @@ interface Props {
   readonly confirmingExport: boolean;
   readonly onConfirmExport: () => void;
   readonly onDismissConfirm: () => void;
+  /** The audit sign-off report (Pro), under the download, or on its own when no rule broke. */
+  readonly report: ReactNode;
 }
 
 type Proof = "passed" | "failed" | "not reached";
@@ -505,6 +507,7 @@ export default function PatchPanel(props: Props) {
       <div className="space-y-2.5">
         <p className="text-sm font-semibold">No rule broke, so there is nothing to fix.</p>
         <UnfinishedRules {...props} />
+        {props.report}
       </div>
     );
   }
@@ -512,6 +515,7 @@ export default function PatchPanel(props: Props) {
   return (
     <div className="space-y-5">
       <Coverage {...props} coverage={coverage} />
+      {props.report}
       {candidate === undefined ? (
         <p className="text-sm font-semibold">{candidates.length > 0 ? "Pick a broken cell to see its fix." : ""}</p>
       ) : (

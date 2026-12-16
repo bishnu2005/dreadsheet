@@ -14,7 +14,7 @@ import { describe, expect, it } from "vitest";
 import Landing, { FEATURES } from "../../src/components/landing/Landing";
 
 function render(embedded: boolean, error?: string): string {
-  return renderToStaticMarkup(createElement(Landing, { error, embedded, onUpload: () => undefined, onDemo: () => undefined }));
+  return renderToStaticMarkup(createElement(Landing, { error, embedded, onUpload: () => undefined, onDemo: () => undefined, onBatch: () => undefined }));
 }
 
 /** Each feature section's opening tag and the order of its text and demo parts. */

@@ -1,30 +1,14 @@
 import { Check } from "lucide-react";
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
-import { ContactEmail, Fill, SitePage } from "@/components/site/SiteChrome";
+import { Checkout } from "@/components/site/Checkout";
+import { ContactEmail, SitePage } from "@/components/site/SiteChrome";
 import { PRICES, STOREFRONT } from "@/components/site/storefront";
 
 export const metadata: Metadata = {
   title: "Pricing · DreadSheet",
   description: "DreadSheet is free and open source. Pro adds the PDF Audit Sign-Off Report and batch runs, from $49 a year or $129 once.",
 };
-
-/** A Paddle hosted checkout link, or a disabled button until the link is set in storefront.ts. */
-function Checkout({ href, children }: { readonly href: string | undefined; readonly children: ReactNode }) {
-  const style = "nb-btn inline-flex h-11 w-full items-center justify-center px-4 text-sm";
-  if (href === undefined) {
-    return (
-      <button type="button" disabled className={`${style} bg-paper`}>
-        Checkout opens soon
-      </button>
-    );
-  }
-  return (
-    <a href={href} className={`${style} bg-lime`}>
-      {children}
-    </a>
-  );
-}
 
 function Plan({ name, price, per, blurb, items, children }: { readonly name: string; readonly price: string; readonly per: string; readonly blurb: ReactNode; readonly items: readonly string[]; readonly children: ReactNode }) {
   return (
@@ -55,8 +39,8 @@ export default function Pricing() {
       title="Pricing"
       intro={
         <p>
-          Every check DreadSheet runs today is free and open source (GPL-3.0), with no account. Pro is for people who sign off on models: a PDF report of
-          the audit, and batch runs.
+          Auditing, fixing, and downloading workbooks is free and open source (GPL-3.0), with no account. Pro is for people who sign off on models: a PDF
+          report of the audit, and batch runs.
         </p>
       }
     >
@@ -65,7 +49,7 @@ export default function Pricing() {
           name="Free"
           price="$0"
           per="for everyone"
-          blurb="Everything DreadSheet does today."
+          blurb="The whole audit, with no limit on how many workbooks you check."
           items={[
             "Open .xlsx files up to 500,000 cells and 50 MB",
             "Structural scan and Excel parity labels",
@@ -83,15 +67,11 @@ export default function Pricing() {
           name="Pro"
           price={`$${PRICES.proYearly}`}
           per={`a year, or $${PRICES.proLifetime} once for lifetime`}
-          blurb={
-            <p>
-              In development. The PDF report ships by <Fill value={STOREFRONT.pdfReportShipDate} label="PDF report ship date" />; batch mode follows.
-            </p>
-          }
+          blurb="A report you can sign, and many workbooks in one run."
           items={[
             "Everything in Free",
             "PDF Audit Sign-Off Report: file SHA-256, rules, seeds, findings, before and after formulas, verification receipts, and a sign-off block",
-            "Batch mode: up to 20 files, a summary table, and CSV export",
+            "Batch mode: up to 20 files in one run, with a summary table, a CSV, and a PDF report per file",
             "An offline licence key: no account, checked on your computer",
             "Email support",
           ]}
@@ -104,12 +84,7 @@ export default function Pricing() {
           name="Founding"
           price={`$${PRICES.foundingLifetime}`}
           per="once, lifetime"
-          blurb={
-            <p>
-              Pro for life at the founding price, for the first {STOREFRONT.foundingLimit} buyers. If the PDF report has not shipped by{" "}
-              <Fill value={STOREFRONT.pdfReportShipDate} label="PDF report ship date" />, you get a full refund whenever you ask.
-            </p>
-          }
+          blurb={`Pro for life at the founding price, for the first ${STOREFRONT.foundingLimit} buyers.`}
           items={["Everything in Pro, for as long as Pro is sold", `Limited to ${STOREFRONT.foundingLimit} licences`, `Full refund within ${STOREFRONT.refundDays} days, no questions asked`]}
         >
           <Checkout href={STOREFRONT.checkout.foundingLifetime}>Buy founding lifetime, ${PRICES.foundingLifetime}</Checkout>
@@ -134,6 +109,13 @@ export default function Pricing() {
           <dd className="mt-1">
             Paddle.com, our reseller and Merchant of Record. Paddle takes the payment, adds any sales tax or VAT, and sends your receipt. DreadSheet
             never sees your card details, and no Paddle script runs on DreadSheet pages: checkout opens on Paddle&apos;s own page.
+          </dd>
+        </div>
+        <div>
+          <dt className="font-bold">How do I get my licence key, and where does it go?</dt>
+          <dd className="mt-1">
+            We make each key by hand and email it to the address on your order. Paste it where DreadSheet asks for it: in the Patch &amp; Export panel after an
+            audit, or in Batch mode. The key is checked on your computer, so it works with no connection.
           </dd>
         </div>
         <div>

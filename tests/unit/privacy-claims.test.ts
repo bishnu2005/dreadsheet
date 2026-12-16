@@ -9,9 +9,10 @@
  *   (connect-src 'none') and every form submission (form-action 'none').
  * - Page links are plain `<a href>`: a Next `<Link>` fetches the next page's
  *   data, which connect-src 'none' would block.
- * - The one place an absolute address may appear is a Paddle hosted checkout
- *   link in src/components/site/storefront.ts: a link the buyer follows, never
- *   a request the page makes.
+ * - The one place an absolute address may appear is
+ *   src/components/site/storefront.ts: Paddle hosted checkout links, the
+ *   site's own address, and its source code. They are links a person follows
+ *   or text, never a request the page makes.
  * - "No analytics": no analytics or telemetry package is installed, and the
  *   CSP names no third-party host a tracker could load from.
  * - "No accounts": there is no sign-in code and no server (static export).
@@ -81,10 +82,10 @@ describe("the app source sends nothing", () => {
     expect(links).toEqual([]);
   });
 
-  it("names no absolute http(s) or protocol-relative URL in a string, except checkout links in the storefront settings", () => {
+  it("names no absolute http(s) or protocol-relative URL in a string, except in the storefront settings", () => {
     const urls = SOURCES.flatMap(({ file, text }) => [...text.matchAll(/["'`](?:https?:)?\/\/[^\s"'`)]+/g)].map((match) => ({ file, url: match[0] })));
     expect(urls.filter(({ file }) => file !== STOREFRONT_FILE).map(({ file, url }) => `${file}: ${url}`)).toEqual([]);
-    // A checkout link is a page the buyer goes to, over https only.
+    // Each is a page a person goes to, over https only.
     for (const { url } of urls.filter(({ file }) => file === STOREFRONT_FILE)) expect(url).toMatch(/^["'`]https:\/\//);
   });
 
