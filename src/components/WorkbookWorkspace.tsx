@@ -12,7 +12,8 @@ import { TriangleAlert, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { type CellKey, type CellScalar, DEMO_SEED } from "@/core/contracts";
 import { type StageProgress, DreadsheetWorkerClient, WorkerRequestError } from "@/worker/client";
-import type { CellInput, CompiledRule, PatchCandidate, RuleSpec } from "@/worker/protocol";
+import type { CellInput, CompiledRule, CutShort, PatchCandidate, RuleSpec } from "@/worker/protocol";
+import { reversedDiff, type WorkbookDiff } from "@/core/workbook-diff";
 import {
   type ActiveFailure,
   type AuditSnapshot,
@@ -20,6 +21,7 @@ import {
   auditSnapshot,
   auditVerdict,
   busyReason,
+  candidatesAfterRecheck,
   candidatesAfterVerify,
   type CellDisplayState,
   cellDisplayState,
@@ -32,10 +34,12 @@ import {
   provenRuleIds,
   replayStepMs,
   staleReason,
+  verificationsAfterRecheck,
   verificationsAfterVerify,
 } from "./audit-state";
 import CellCascade, { CASCADE_MS } from "./CellCascade";
 import { demoWorkbookBytes } from "./demo-workbook";
+import DiffView from "./DiffView";
 import { type DownloadKind, downloadStep, omittedSentence } from "./download-gate";
 import FormulaBar, { type ScenarioValue } from "./FormulaBar";
 import GridLegend from "./GridLegend";
@@ -53,6 +57,7 @@ import SheetTabs from "./SheetTabs";
 import StatusBar from "./StatusBar";
 import Toolbar from "./Toolbar";
 import type {
+  CheckingState,
   ExportState,
   Focus,
   FuzzResult,
@@ -139,6 +144,9 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   const [playing, setPlaying] = useState(false);
   const [intentional, setIntentional] = useState<ReadonlySet<string>>(() => new Set());
   const [verifications, setVerifications] = useState<ReadonlyMap<string, VerifyState>>(() => new Map());
+  /** Cells whose re-test stopped early, as the worker last listed them. */
+  const [cutShort, setCutShort] = useState<readonly CutShort[]>([]);
+  const [checking, setChecking] = useState<CheckingState>();
   const [exportState, setExportState] = useState<ExportState>();
   const [target, setTarget] = useState<CellKey>();
   const [scrollRequest, setScrollRequest] = useState<ScrollRequest>();
@@ -151,6 +159,10 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   /** Edits since the last rebase: the Trust Ledger, scan, and inputs describe the workbook before them. */
   const [needsRebase, setNeedsRebase] = useState(false);
   const [savingEdits, setSavingEdits] = useState(false);
+  /** The last comparison with another file (Diff MVP): the workbook in this tab is `before` unless swapped. */
+  const [comparison, setComparison] = useState<{ readonly diff: WorkbookDiff; readonly file: File; readonly editCount: number; readonly swapped: boolean }>();
+  const [comparing, setComparing] = useState<{ readonly fileName: string; readonly stage?: StageState }>();
+  const compareInputRef = useRef<HTMLInputElement>(null);
   /** A download waiting for "Download anyway" because the copy will not include parts of the workbook (P0-1). */
   const [confirming, setConfirming] = useState<DownloadKind | undefined>(undefined);
   const [downloaded, setDownloaded] = useState(false);
@@ -167,6 +179,11 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   // Verify all reads the latest candidates and verifications between its awaits, not the ones it started with.
   const resultRef = useRef<FuzzResult | undefined>(undefined);
   const verificationsRef = useRef<ReadonlyMap<string, VerifyState>>(new Map());
+  const cutShortRef = useRef<readonly CutShort[]>([]);
+  const noteCutShort = useCallback((next: readonly CutShort[]) => {
+    cutShortRef.current = next;
+    setCutShort(next);
+  }, []);
   useEffect(() => {
     resultRef.current = result;
   }, [result]);
@@ -200,7 +217,13 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
         if (cancelled) return;
         const next = new WorkbookView(response.snapshot);
         viewRef.current = next;
-        setWorkbook({ view: next, scan: response.scan, coverage: response.coverage, loadMs: response.elapsedMs });
+        setWorkbook({
+          view: next,
+          scan: response.scan,
+          coverage: response.coverage,
+          ...(response.links === undefined ? {} : { links: response.links }),
+          loadMs: response.elapsedMs,
+        });
         const first = next.sheets[0];
         setActiveSheet(first?.name ?? "");
         const firstKey: CellKey | undefined = first === undefined ? undefined : `${first.name}!A1`;
@@ -240,10 +263,10 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   }, [runId]);
 
   const seed = parseSeed(seedText);
-  const verifying = [...verifications.values()].some((state) => state.status === "running");
+  const verifying = checking !== undefined || [...verifications.values()].some((state) => state.status === "running");
   const exporting = exportState?.status === "running";
   const isLoading = !loaded && workerDown === undefined;
-  const busy = isLoading || run !== undefined || verifying || exporting || rebasing || savingEdits || workerDown !== undefined;
+  const busy = isLoading || run !== undefined || verifying || exporting || rebasing || savingEdits || comparing !== undefined || workerDown !== undefined;
   const enabledRules = rules.filter((row) => row.enabled && row.compiled.ok);
   const busyText =
     busyReason({
@@ -253,7 +276,14 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
       cancelling: run?.cancelling === true,
       verifying,
       exporting,
-    }) ?? (rebasing ? "Wait: DreadSheet is re-checking your edited workbook." : savingEdits ? "Wait for the edited copy to finish writing." : undefined);
+    }) ??
+    (rebasing
+      ? "Wait: DreadSheet is re-checking your edited workbook."
+      : savingEdits
+        ? "Wait for the edited copy to finish writing."
+        : comparing !== undefined
+          ? `Wait for the comparison with ${comparing.fileName} to finish.`
+          : undefined);
   const editBlocked = busyText;
   const auditBlocked = auditBlockedReason({
     hasWorkbook: view !== undefined,
@@ -496,7 +526,8 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
       // The version carries on, so results from before the edits stay marked out of date.
       const rebased = new WorkbookView(response.snapshot, new Map(), 0, (viewRef.current?.version ?? 0) + 1);
       viewRef.current = rebased;
-      setWorkbook({ view: rebased, scan: response.scan, coverage: response.coverage, loadMs: response.elapsedMs });
+      // The links come from the file as it was opened, so a re-check keeps them.
+      setWorkbook((prev) => ({ view: rebased, scan: response.scan, coverage: response.coverage, ...(prev?.links === undefined ? {} : { links: prev.links }), loadMs: response.elapsedMs }));
       const analyst = current.filter((row) => row.spec.origin === "analyst");
       const enabledByText = new Map(current.filter((row) => row.spec.origin === "inferred").map((row) => [row.spec.text, row.enabled]));
       const inferred = response.rules.map((compiled) => ({ spec: compiled.spec, compiled, enabled: enabledByText.get(compiled.spec.text) ?? true }));
@@ -509,6 +540,24 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
       return undefined;
     } finally {
       setRebasing(false);
+    }
+  }, []);
+
+  /** Diff MVP: compares the workbook in this tab, with its edits, with another file. Nothing in this tab changes. */
+  const compareWith = useCallback(async (file: File) => {
+    const client = clientRef.current;
+    if (client === null) return;
+    setComparing({ fileName: file.name });
+    try {
+      await editQueue.current;
+      const bytes = await file.arrayBuffer();
+      const { promise } = client.compare(file.name, bytes, (progress) => setComparing({ fileName: file.name, stage: stageOf(progress) }));
+      const compared = await promise;
+      setComparison((prev) => ({ diff: compared.diff, file, editCount: compared.editCount, swapped: prev?.file === file ? prev.swapped : false }));
+    } catch (error) {
+      setNotice({ tone: "error", text: `${file.name} could not be compared: ${describeError(error).message}` });
+    } finally {
+      setComparing(undefined);
     }
   }, []);
 
@@ -587,7 +636,7 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
     [jumpTo, result, rules],
   );
 
-  const startAudit = useCallback(async () => {
+  const startAudit = useCallback(async (options: { readonly patient?: boolean } = {}) => {
     const client = clientRef.current;
     if (client === null || seed === undefined) return;
     const current = needsRebase ? await rebase(rules) : rules;
@@ -596,13 +645,16 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
     if (specs.length === 0) return;
     const { requestId, promise } = client.fuzz(seed, NUM_RUNS, specs, (progress) => {
       setRun((prev) => (prev?.requestId === progress.requestId ? { ...prev, progress } : prev));
-    });
-    // Stay where the user is: no tab, sheet, or scroll change on start or on completion.
+    }, options);
+    // Stay where the user is: no tab, sheet, or scroll change on start or on completion. A comparison covers the
+    // whole workbook area, so it closes.
+    setComparison(undefined);
     setRun({ requestId, startedAt: performance.now(), elapsedMs: 0, cancelling: false });
     setResult(undefined);
     setFocus((prev) => (prev?.kind === "failure" ? undefined : prev));
     setPlaying(false);
     setVerifications(new Map());
+    noteCutShort([]);
     setExportState(undefined);
     setNotice(undefined);
     setDownloaded(false);
@@ -619,7 +671,7 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
     } finally {
       setRun(undefined);
     }
-  }, [focusFailure, rules, seed, needsRebase, rebase]);
+  }, [focusFailure, rules, seed, needsRebase, rebase, noteCutShort]);
 
   // After a rebase the view object changes; the audit snapshot must use the version the audit ran on.
   useEffect(() => {
@@ -639,15 +691,17 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   // Patch verification and export
   // ---------------------------------------------------------------------------
 
-  const verifyPatch = useCallback(async (patchId: string) => {
+  /** Resolves to whether the verification finished (with any result), not whether the fix holds. */
+  const verifyPatch = useCallback(async (patchId: string, options: { readonly patient?: boolean } = {}): Promise<boolean> => {
     const client = clientRef.current;
-    if (client === null) return;
-    const { requestId, promise } = client.verify(patchId, (progress) => {
+    if (client === null) return false;
+    const onStage = (progress: StageProgress): void => {
       setVerifications((prev) => {
         const state = prev.get(patchId);
         return state?.status === "running" ? new Map(prev).set(patchId, { ...state, stage: stageOf(progress) }) : prev;
       });
-    });
+    };
+    const { requestId, promise } = client.verify(patchId, onStage, options);
     setVerifications((prev) => new Map(prev).set(patchId, { status: "running", requestId }));
     // A new receipt changes what an export would hold, so an earlier export result no longer applies.
     setExportState(undefined);
@@ -664,10 +718,13 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
       }
       // Fixes verified earlier whose waiting cells this verification tested take their new receipts and lists.
       setVerifications((prev) => verificationsAfterVerify(prev, patchId, verified));
+      noteCutShort(verified.cutShort ?? []);
+      return true;
     } catch (error) {
       setVerifications((prev) => new Map(prev).set(patchId, { status: "error", ...describeError(error) }));
+      return false;
     }
-  }, []);
+  }, [noteCutShort]);
 
   /**
    * Verifies every proposal not verified yet, upstream first (the worker orders candidates so), then every
@@ -698,6 +755,45 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
     },
     [verifications],
   );
+
+  /**
+   * "Keep checking": fixes whose own verification the time limit stopped get the time to finish, then the re-tests
+   * it cut off go on where they stopped.
+   */
+  const keepChecking = useCallback(async () => {
+    const client = clientRef.current;
+    if (client === null) return;
+    const stopped = [...verificationsRef.current].flatMap(([patchId, state]) => (state.status === "error" && state.code === "INTERRUPTED" ? [patchId] : []));
+    for (const patchId of stopped) if (!(await verifyPatch(patchId, { patient: true }))) return;
+    if (cutShortRef.current.length === 0) return;
+    const { requestId, promise } = client.keepChecking((progress) => {
+      setChecking((prev) => (prev === undefined ? prev : { ...prev, stage: stageOf(progress) }));
+    });
+    setChecking({ requestId });
+    setExportState(undefined);
+    setDownloaded(false);
+    try {
+      const more = await promise;
+      if (more.followUps.length > 0) {
+        const update = (prev: FuzzResult | undefined): FuzzResult | undefined =>
+          prev === undefined ? prev : { ...prev, candidates: candidatesAfterRecheck(prev.candidates, more.followUps) };
+        resultRef.current = update(resultRef.current);
+        setResult(update);
+      }
+      setVerifications((prev) => verificationsAfterRecheck(prev, more.rechecked));
+      noteCutShort(more.cutShort);
+    } catch (error) {
+      setNotice({ tone: "error", text: `Keep checking did not finish: ${describeError(error).message}` });
+    } finally {
+      setChecking(undefined);
+    }
+  }, [noteCutShort, verifyPatch]);
+
+  const stopChecking = useCallback(() => {
+    if (checking === undefined) return;
+    clientRef.current?.cancel(checking.requestId);
+    setChecking({ ...checking, cancelling: true });
+  }, [checking]);
 
   const readiness = exportReadiness(coverage, stale);
 
@@ -830,8 +926,12 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
         ? { phase: "running", rulesDone: run.progress?.rulesDone ?? 0, ruleCount: run.progress?.ruleCount ?? enabledRules.length, cancelling: run.cancelling }
         : rebasing
           ? { phase: "busy", text: "Re-checking your edited workbook…" }
-          : verifying
-            ? { phase: "busy", text: "Verifying the fix…" }
+          : comparing !== undefined
+            ? { phase: "busy", text: comparing.stage === undefined ? `Comparing with ${comparing.fileName}…` : `${comparing.stage.stage}…` }
+          : checking !== undefined
+            ? { phase: "busy", text: "Checking more inputs…" }
+            : verifying
+              ? { phase: "busy", text: "Verifying the fix…" }
             : exporting
               ? { phase: "busy", text: exportState?.status === "running" && exportState.stage !== undefined ? `${exportState.stage.stage}…` : "Writing the patched workbook and re-checking it…" }
               : notice?.tone === "info"
@@ -895,6 +995,8 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
         needsRecheck={needsRebase}
         savingEdits={savingEdits}
         onOpenAnother={onOpenAnother}
+        onCompare={() => compareInputRef.current?.click()}
+        comparing={comparing !== undefined}
         onAudit={() => void startAudit()}
         onCancel={cancelAudit}
         onSaveEdits={() => (downloadStep(view.omittedParts) === "confirm" ? setConfirming("edits") : void saveEdits())}
@@ -933,6 +1035,33 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
           {text}
         </div>
       ))}
+      <input
+        ref={compareInputRef}
+        type="file"
+        accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        className="hidden"
+        data-testid="compare-input"
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = "";
+          if (file !== undefined) void compareWith(file);
+        }}
+      />
+      {comparison !== undefined ? (
+        <DiffView
+          diff={comparison.swapped ? reversedDiff(comparison.diff) : comparison.diff}
+          openSide={comparison.swapped ? "after" : "before"}
+          editCount={comparison.editCount}
+          busy={busy}
+          onSwap={() => setComparison((prev) => (prev === undefined ? prev : { ...prev, swapped: !prev.swapped }))}
+          onCompareAgain={() => void compareWith(comparison.file)}
+          onClose={() => setComparison(undefined)}
+          onShowCell={(key) => {
+            setComparison(undefined);
+            jumpTo(key);
+          }}
+        />
+      ) : (
       <div className="flex min-h-0 flex-1">
         <main className="relative flex min-w-0 flex-[65_1_0%] flex-col">
           <FormulaBar
@@ -984,6 +1113,7 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
             <ScanPanel
               view={view}
               scan={workbook.scan}
+              links={workbook.links}
               focus={focus}
               intentional={intentional}
               needsRecheck={needsRebase}
@@ -1071,6 +1201,11 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
               onVerify={(patchId) => void verifyPatch(patchId)}
               onCancelVerify={cancelVerify}
               onVerifyAll={() => void verifyAll()}
+              cutShort={cutShort}
+              checking={checking}
+              onKeepChecking={() => void keepChecking()}
+              onStopChecking={stopChecking}
+              onKeepAuditing={() => void startAudit({ patient: true })}
               onExport={() => (downloadStep(view.omittedParts) === "confirm" ? setConfirming("export") : void exportVerified())}
               onCancelExport={cancelExport}
               confirmingExport={confirming === "export"}
@@ -1083,6 +1218,7 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
           )}
         </Inspector>
       </div>
+      )}
       <StatusBar
         seedText={seedText}
         seedValid={seed !== undefined}

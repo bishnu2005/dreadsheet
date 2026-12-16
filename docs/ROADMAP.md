@@ -199,6 +199,15 @@ The demo workbook is generated (`npm run demo-workbook`) with HyperFormula-compu
 rather than saved by desktop Excel or LibreOffice; every formula opens as `Verified`. A copy re-saved
 by Excel can replace it, and `tests/unit/demo-workbook.test.ts` checks whichever file is there.
 
+Phase 1B status, with evidence in `.kiro/notes/state.md`:
+
+| ID | Item | Status |
+| --- | --- | --- |
+| Item 3 | RAM diet on the 350k workbook | Done. Peak worker heap 439-637 MB over six runs (gate: 700 MB); the Phase 1A build peaked at 798-807 MB in the paired runs. 12/12 fixes in every run, after one press of Keep checking: on the test machine Verify all alone proves 8/12 before its time limit, as the Phase 1A build does |
+| Item 4 | Diff MVP (`src/core/workbook-diff.ts`, Compare in the toolbar) | Done. Exact on 5 pairs, inserted rows included |
+| Item 5 | Phantom Links Finder (`src/core/link-finder.ts`, in Structural Scan) | Done. Every planted reference found on 3 fixtures, none extra |
+| P1-2 | Time-limit message and Keep checking | Done. At a measured 4.45x slowdown the message appears (36 of 10,000) and Keep checking reaches 12/12 |
+
 1. **Payments groundwork (start on day 1; Paddle approval takes calendar time).** Pricing (`Free`,
    `Pro $49/yr` or `$129 lifetime`, `$79 founding lifetime` for the first 50 buyers, `Team` waitlist),
    Terms, Privacy, and Refund pages; custom domain and the Paddle application (not invite-only Stripe
@@ -227,7 +236,9 @@ by Excel can replace it, and `tests/unit/demo-workbook.test.ts` checks whichever
    - P2-9: the census accepts single-quoted XML attributes in worksheet XML
      (`src/core/workbook-census.ts`, the merge and cell-address patterns).
 3. **Trimmed Stage 1 RAM diet.** Heap snapshots at load, audit, and Verify all on the 350k workbook
-   (measured baseline peak about 1.09 GB, not 180-260 MB). Fix the top 2 retainers: look at the duplicate
+   (measured baseline peak about 1.09 GB, not 180-260 MB). Fix the top 2 retainers (found in Phase 1B:
+   string-keyed per-cell indexes kept in several modules, and HyperFormula's over-reserved dependent lists;
+   `pristine` is the loaded model itself, not a copy). First suspects were the duplicate
    `WorkbookModel` copies (`pristine` in `src/worker/session.ts` and the loaded model), the verification
    parity instances, and the proposal/verified maps. Gate: peak worker heap at most 700 MB at 350k cells
    while still proving 12/12 fixes on a quiet machine. (HyperFormula 3.5 and `undoLimit: 0` in

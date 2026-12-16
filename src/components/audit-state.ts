@@ -6,7 +6,7 @@
  * Only type imports from `@/`: Vitest runs these files without the alias.
  */
 import type { CellKey, FuzzFailureReport, TrustLabel, VerificationReceipt, WorkbookWarning } from "@/core/contracts";
-import type { FamilySpan, ParityWarning, PatchCandidate, ResponseOf, RuleOutcome, UncoveredFamily } from "@/worker/protocol";
+import type { CutShort, FamilySpan, ParityWarning, PatchCandidate, RecheckedFix, ResponseOf, RuleOutcome, UncoveredFamily } from "@/worker/protocol";
 import { formatCount, formatMonotonicDrop } from "./format";
 import type { InspectorTab, RuleRow, VerifyState } from "./types";
 
@@ -70,7 +70,15 @@ export function verificationsAfterVerify(states: ReadonlyMap<string, VerifyState
     const id = first.candidate.patch?.patchId;
     if (id !== undefined) next.set(id, doneState(first));
   }
-  for (const fix of verified.rechecked ?? []) {
+  const rechecked = verificationsAfterRecheck(next, verified.rechecked ?? []);
+  rechecked.set(verified.patchId, doneState(verified));
+  return rechecked;
+}
+
+/** The verification states after the worker tested cells of fixes verified earlier again ("Keep checking"). */
+export function verificationsAfterRecheck(states: ReadonlyMap<string, VerifyState>, rechecked: readonly RecheckedFix[]): Map<string, VerifyState> {
+  const next = new Map(states);
+  for (const fix of rechecked) {
     const state = next.get(fix.patchId);
     if (state?.status !== "done") continue;
     next.set(
@@ -86,8 +94,37 @@ export function verificationsAfterVerify(states: ReadonlyMap<string, VerifyState
       }),
     );
   }
-  next.set(verified.patchId, doneState(verified));
   return next;
+}
+
+/** The candidate list after "Keep checking": follow-up fixes for cells that broke after all join at the end, each once. */
+export function candidatesAfterRecheck(candidates: readonly PatchCandidate[], followUps: readonly PatchCandidate[]): PatchCandidate[] {
+  const known = new Set(candidates.map((candidate) => candidate.patch?.patchId));
+  return [...candidates, ...followUps.filter((candidate) => !known.has(candidate.patch?.patchId))];
+}
+
+/**
+ * One line per group of cells whose re-test stopped after the same number
+ * of tests: "Checked 92 of 10,000 inputs before the time limit: …".
+ */
+export function cutShortText(cutShort: readonly CutShort[], nameOf: (key: CellKey) => string): string[] {
+  const groups = new Map<string, { readonly first: CutShort; readonly names: string[] }>();
+  for (const cut of cutShort) {
+    const id = `${cut.runsCompleted}:${cut.planned}:${cut.needed}:${cut.stopped}`;
+    const group = groups.get(id);
+    if (group === undefined) groups.set(id, { first: cut, names: [nameOf(cut.subject)] });
+    else group.names.push(nameOf(cut.subject));
+  }
+  return [...groups.values()].map(
+    ({ first, names }) =>
+      `Checked ${formatCount(first.runsCompleted)} of ${formatCount(first.planned)} inputs before ${first.stopped ? "you stopped it" : "the time limit"}: ` +
+      `${joinWords(names)}. None broke, but a fix counts only after ${formatCount(first.needed)}.`,
+  );
+}
+
+/** A rule the audit's time limit stopped: "Checked 40 of 10,000 inputs before the time limit". */
+export function interruptedRuleText(runsCompleted: number, planned: number): string {
+  return `Checked ${formatCount(runsCompleted)} of ${formatCount(planned)} inputs before the time limit`;
 }
 
 function plural(count: number, one: string, many = `${one}s`): string {

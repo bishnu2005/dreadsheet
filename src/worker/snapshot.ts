@@ -88,7 +88,7 @@ export function changesTransfer(changes: CellChanges): ArrayBuffer[] {
 export function buildSnapshot(
   model: WorkbookModel,
   ledger: readonly CellTrustEntry[],
-  inputs: ReadonlySet<CellKey>,
+  inputs: Pick<ReadonlySet<CellKey>, "has" | "size">,
   widths: ReadonlyMap<string, readonly number[]> = new Map(),
 ): WorkbookSnapshot {
   const table = new StringTable();

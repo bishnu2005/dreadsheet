@@ -204,7 +204,25 @@ export function buildParityInstance(
     throw error;
   }
 
+  trimDependentLists(hf);
   return hf;
+}
+
+/**
+ * HyperFormula keeps, per cell, a list of the cells that read it, filled
+ * with `push`. The JavaScript engine reserves room for 17 entries in a list
+ * grown that way, and most hold one, so a 350,000-cell workbook spent 22 MB
+ * on empty room. Each list is replaced by a copy of its own length, with the
+ * same entries; later edits append to the copy as before. The lists are not
+ * part of HyperFormula's declared API, so any other shape is left alone.
+ */
+function trimDependentLists(hf: HfInstance): void {
+  const graph: { readonly edgesSparseArray?: unknown } = hf.graph as unknown as { readonly edgesSparseArray?: unknown };
+  const lists = graph.edgesSparseArray;
+  if (!Array.isArray(lists)) return;
+  lists.forEach((list: unknown, i) => {
+    if (Array.isArray(list)) lists[i] = list.slice();
+  });
 }
 
 // ---------------------------------------------------------------------------

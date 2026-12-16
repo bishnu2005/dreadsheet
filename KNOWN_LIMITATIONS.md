@@ -28,11 +28,13 @@ How the app is built is in `docs/ARCHITECTURE.md`.
   very quick tap) takes about 1.0 to 1.1 s; most of it is the worker reading
   the workbook (about 0.75 s). Measured in headless Chrome 158 on a Windows
   desktop; slower machines take longer.
-- **Memory.** Each open workbook tab has its own worker. A 350,000-cell
-  workbook holds a few hundred MB in its worker after load and can reach
-  about 2.5 GB during Verify all. Several such tabs at once can exceed what
-  the browser allows a page; close tabs you are done with (closing a tab
-  ends its worker and frees its memory).
+- **Memory.** Each open workbook tab has its own worker. In Chrome, a
+  350,000-cell workbook peaks at about 440 to 640 MB of worker heap across
+  load, audit, Verify all, and Keep checking; the peak depends on when
+  Chrome collects garbage, and it holds about 125 MB after that. Comparing
+  it with a second file of the same size peaked at 478 MB. Several such tabs
+  at once can exceed what the browser allows a page; close tabs you are done
+  with (closing a tab ends its worker and frees its memory).
 
 ## Excel parity
 
@@ -132,6 +134,32 @@ How the app is built is in `docs/ARCHITECTURE.md`.
   when the rows below have the same layout. A longer gap, or rows of another
   layout, start a new table, so a finding there is reported against that table.
 
+## Links to other workbooks
+
+- The list is read from the file as it was opened; edits made in DreadSheet
+  do not change it. DreadSheet never opens or checks the other workbook.
+- It covers formulas, defined names (hidden ones too), chart series, titles,
+  and whole linked charts, data validation, conditional formatting,
+  sparklines, shape text, form controls, tables, and pivot caches. It does
+  not cover addresses built as text (`INDIRECT("[Rates.xlsx]...")`),
+  `HYPERLINK` targets, or Power Query sources.
+
+## Comparing two workbooks
+
+- Sheets, rows, columns, values, formulas, and defined names are compared.
+  Formats, charts, column widths, notes, and other objects are not.
+- A sheet that was renamed and also rewritten so that less than about 40%
+  of it matches is reported as one sheet removed and one added.
+- Where more than 250,000 row pairs are left after matching the rows that are
+  the same, the rest are paired in order from the top, so a large rewritten
+  block can show more changed cells than a person would mark.
+- Columns are matched on sheets of up to 160 columns; wider sheets are
+  compared column by column in place.
+- At most 5,000 entries are listed per sheet. The rest are counted.
+- Saved results are compared as each file saved them. A formula that depends
+  on a cell you edited has no saved result until Excel recalculates it, so
+  its result is left out of the comparison.
+
 ## Suggested rules
 
 - At most 16 suggested rules per workbook. They go first to one cell of each
@@ -170,6 +198,11 @@ How the app is built is in `docs/ARCHITECTURE.md`.
   (`src/core/run-budget.ts`): plans are sized from a fixed nominal cost per
   test, and no rule is cut short by time, so results do not depend on the
   machine. The browser keeps the time budget above.
+- **Keep checking.** When the clock stops a check early, Patch & Export says
+  how far it got ("Checked 43 of 10,000 inputs before the time limit") and
+  offers Keep checking. That runs on until 200 tests held, the same bar as any
+  slow rule, not all 10,000, for at most 10 minutes per check. A fix counts
+  only once it reaches that bar. Stop keeps what was already proven.
 - **Stop is coarse.** Stop takes effect between rules, and between stages of
   a verification or download: the step that is running finishes first (up to
   about 15 s on a slow rule).

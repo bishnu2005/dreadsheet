@@ -12,6 +12,7 @@
  * docs/ARCHITECTURE.md). No worker or DOM globals here, so Vitest can drive
  * a session in Node. `dreadsheet.worker.ts` adapts it to `postMessage`.
  */
+import JSZip from "jszip";
 import { systemClock } from "../core/clock";
 import {
   type CellKey,
@@ -39,6 +40,9 @@ import { type AssignmentChecker, assignmentChecker, type FuzzPreError, isFuzzPre
 import type { SimpleCellAddress, SimpleCellRange } from "hyperformula";
 import { buildEvaluatedInstance, buildParityInstance, cannotEvaluate, engineFormula, type HfInstance, toScalar } from "../core/hf-parity";
 import { runInstantScan } from "../core/instant-scan";
+import { findExternalLinks, type LinkReport } from "../core/link-finder";
+import { definedNamesOf } from "../core/package-xml";
+import { diffWorkbooks } from "../core/workbook-diff";
 import { FamilyIndex, familyPatch, relativeFormula } from "../core/patch-family";
 import {
   checkFamilyPreservation,
@@ -52,13 +56,14 @@ import {
 import { runBudget } from "../core/run-budget";
 import { normalizeScalar, scalarEqual, withinTolerance } from "../core/scalar";
 import { buildLedger } from "../core/trust-ledger";
-import { isLoadError, LOAD_STAGES, type LoadResult, loadWorkbook } from "../core/workbook-adapter";
+import { isLoadError, LOAD_STAGES, type LoadResult, loadWorkbook, readWorkbookContent } from "../core/workbook-adapter";
 import { type CellEdit, exportEdited, exportPatched, isExportError } from "../core/xlsx-exporter";
-import { columnLetters, ruleOperands, WorkbookGraph } from "./graph";
-import { detectInputs } from "./inputs";
+import { columnLetters, type Reach, ruleOperands, WorkbookGraph } from "./graph";
+import { detectInputs, InputSet } from "./inputs";
 import type {
   CellInput,
   CompiledRule,
+  CutShort,
   DetectedInput,
   EditedCell,
   ExportCoverage,
@@ -105,6 +110,15 @@ export const MIN_HELD_RUNS = VERIFY_NUM_RUNS;
 
 /** Time budget of each stage of a verification (fresh runs per rule, preservation). */
 export const VERIFY_TIME_LIMIT_MS = 15_000;
+
+/**
+ * Time budget of a stage once the analyst pressed "Keep checking". The run
+ * count ends it long before: MIN_HELD_RUNS tests, at up to 3 s each.
+ */
+export const KEEP_CHECKING_TIME_LIMIT_MS = 600_000;
+
+/** How often a long re-test reports its progress and lets a Stop through. */
+const RETEST_SLICE_MS = 400;
 
 /** Copies of a family fix, besides the failing cells, tested with the fix's rules restated for them. */
 export const SIBLING_SAMPLES = 4;
@@ -162,12 +176,22 @@ interface RetestEntry {
  * Every rule held, or some broke: then `held` lists the cell's rules that
  * completed their runs without a failure (a "never shows an error" rule the
  * fix proves while a cliff rule on the same cell still breaks), and `fix` is
- * the follow-up guard for the rest when one fits.
+ * the follow-up guard for the rest when one fits. `cut`: every test so far
+ * held, but the time limit or the analyst stopped them before enough ran.
  */
 type RetestOutcome =
   | { readonly kind: "held" }
+  | ({ readonly kind: "cut" } & CutRun)
   | { readonly kind: "fix"; readonly fix: FoundFix; readonly held: readonly string[] }
   | { readonly kind: "broken"; readonly held: readonly string[] };
+
+interface CutRun {
+  readonly runsCompleted: number;
+  readonly needed: number;
+  readonly stopped: boolean;
+  /** Names the sequence of tests it was in (the cells tested together, the fixes in place): only that one can go on. */
+  readonly stream: string;
+}
 
 /** A "never decreases" rule compares two assignments, so it cannot be checked on one shared assignment. */
 function isMonotonic(job: FuzzJobConfig): boolean {
@@ -199,8 +223,10 @@ export type FuzzDonePayload = Payload<ResponseOf<"FUZZ_DONE">>;
 export type FuzzProgressPayload = Payload<ResponseOf<"FUZZ_PROGRESS">>;
 export type VerifiedPayload = Payload<ResponseOf<"PATCH_VERIFIED">>;
 export type ExportedPayload = Payload<ResponseOf<"XLSX_EXPORTED">>;
+export type CheckedMorePayload = Payload<ResponseOf<"CHECKED_MORE">>;
 export type CellsSetPayload = Payload<ResponseOf<"CELLS_SET">>;
 export type EditedExportPayload = Payload<ResponseOf<"EDITED_EXPORTED">>;
+export type ComparedPayload = Payload<ResponseOf<"COMPARED">>;
 
 /** `load` result: the posted payload plus the full model, for tests and Node tools. The worker posts only the payload. */
 export interface SessionLoad extends LoadedPayload {
@@ -215,6 +241,8 @@ export interface RunHooks {
   readonly isCancelled?: () => boolean;
   /** Lets queued messages (CANCEL_RUN) through between rules. */
   readonly yieldControl?: () => Promise<void>;
+  /** "Keep checking": a rule the time limit would stop runs until enough tests held (MIN_HELD_RUNS). */
+  readonly patient?: boolean;
 }
 
 /** Progress and cancellation for load, verification, and export. */
@@ -222,6 +250,8 @@ export interface StageHooks {
   readonly onStage?: (stage: string, done: number, total: number) => void;
   readonly isCancelled?: () => boolean;
   readonly yieldControl?: () => Promise<void>;
+  /** "Keep checking": stages the time limit would stop run until enough tests held (MIN_HELD_RUNS). */
+  readonly patient?: boolean;
 }
 
 interface Loaded {
@@ -230,7 +260,7 @@ interface Loaded {
   readonly bytes: ArrayBuffer;
   readonly result: LoadResult;
   readonly graph: WorkbookGraph;
-  readonly inputs: readonly DetectedInput[];
+  readonly inputs: InputSet;
   /** Rules may run on scoped copies of the workbook (see scope.ts). */
   readonly scopable: boolean;
   readonly trust: ReadonlyMap<CellKey, CellTrustEntry>;
@@ -344,6 +374,16 @@ export function sizedRuns(planned: number, costMs: number | undefined): number {
   return Math.min(planned, Math.max(VERIFY_NUM_RUNS, Math.floor(AUDIT_RULE_TIME_LIMIT_MS / costMs)));
 }
 
+/** The time budget of one verification stage: VERIFY_TIME_LIMIT_MS, or much more after "Keep checking". */
+function stageLimitMs(hooks: StageHooks): number {
+  return hooks.patient === true ? KEEP_CHECKING_TIME_LIMIT_MS : VERIFY_TIME_LIMIT_MS;
+}
+
+/** After "Keep checking" the run count bounds a job instead of the clock: the fewest runs that count as proof. */
+function patientJob(job: FuzzJobConfig, hooks: StageHooks): FuzzJobConfig {
+  return hooks.patient === true ? { ...job, numRuns: Math.min(job.numRuns, MIN_HELD_RUNS) } : job;
+}
+
 /** What one edited cell holds now. */
 interface EditRecord {
   readonly ref: CellRef;
@@ -419,6 +459,7 @@ function applyPatches(model: WorkbookModel, patches: readonly PatchProposal[]): 
     sheets: model.sheets.map((sheet) => ({
       ...sheet,
       cells: sheet.cells.map((cell): WorkbookCell => {
+        if (cell.formula === undefined) return cell; // a patch writes formula cells only
         const formula = after.get(keyOfRef(cell.ref));
         if (formula === undefined) return cell;
         return { ref: cell.ref, cached: cell.cached, formula, formulaKind: "single", ...(cell.numFmt === undefined ? {} : { numFmt: cell.numFmt }) };
@@ -596,6 +637,15 @@ function parseAddress(address: string): { row: number; col: number } | undefined
   return { row: Number(match[2]), col };
 }
 
+/** The file's links to other workbooks. A part this cannot read never stops a load: the report is left out. */
+async function linksOf(bytes: ArrayBuffer): Promise<LinkReport | undefined> {
+  try {
+    return await findExternalLinks(new Uint8Array(bytes));
+  } catch {
+    return undefined;
+  }
+}
+
 export class Session {
   private loaded: Loaded | undefined;
   /** The workbook as the file holds it; edits are applied on top of it. */
@@ -605,6 +655,8 @@ export class Session {
   private readonly proposals = new Map<string, Proposal>();
   /** Proposals whose verification failed: no other cell waits on them any more (`pendingCells`). */
   private readonly failedPatchIds = new Set<string>();
+  /** Failing cells whose re-test stopped early, with the verified fix it ran for (`keepChecking` goes on). */
+  private readonly cut = new Map<CellKey, CutRun & { readonly patchId: string }>();
   private audit: Audit | undefined;
   private jobCounter = 0;
   private readonly edits = new Map<CellKey, EditRecord>();
@@ -621,6 +673,7 @@ export class Session {
     this.verified.clear();
     this.proposals.clear();
     this.failedPatchIds.clear();
+    this.cut.clear();
     this.audit = undefined;
     this.edits.clear();
     this.staleOracle.clear();
@@ -649,14 +702,25 @@ export class Session {
     this.loaded = loaded;
     this.pristine = result.model;
     hooks.onStage?.("Preparing the grid", LOAD_STAGES.length + 1, LOAD_TOTAL);
-    return { ...this.describe(loaded), elapsedMs: Math.round(now() - started), model: result.model, ledger: result.ledger, inputs: loaded.inputs };
+    const links = await linksOf(bytes);
+    return {
+      ...this.describe(loaded),
+      ...(links === undefined ? {} : { links }),
+      elapsedMs: Math.round(now() - started),
+      model: result.model,
+      ledger: result.ledger,
+      // Only tests and Node tools read the full list, so it is built when asked for.
+      get inputs() {
+        return detectInputs(loaded.result.model, loaded.graph);
+      },
+    };
   }
 
   /** Scan, graph, inputs, suggested rules, and families of a loaded workbook. */
   private derive(fileName: string, bytes: ArrayBuffer, result: LoadResult): Loaded {
     const scan = runInstantScan(result.model, result.hf);
     const graph = new WorkbookGraph(result.model, result.hf);
-    const inputs = detectInputs(result.model, graph);
+    const inputs = new InputSet(graph);
     const loopCells = new Set<CellKey>(scan.loops.flatMap((loop) => loop.cells.map((ref) => keyOfRef(ref))));
     const { rules, coverage } = inferRules(result.model, result.ledger, graph, inputs, loopCells, this.prober(result.hf, graph));
     return {
@@ -689,9 +753,11 @@ export class Session {
    */
   private runRule(
     scoped: Workbook,
-    config: FuzzJobConfig,
+    job: FuzzJobConfig,
     nominalWork: () => number,
+    patient = false,
   ): { readonly summary: FuzzJobSummary | FuzzPreError; readonly plan: number; readonly costMs?: number } {
+    const config = patient ? { ...job, timeLimitMs: KEEP_CHECKING_TIME_LIMIT_MS } : job;
     const numRuns = config.numRuns;
     const pilotRuns = Math.min(PILOT_RUNS, numRuns);
     // Preparing a job walks the subject's precedents; it is timed on its own so it does not count as test cost.
@@ -712,7 +778,7 @@ export class Session {
     // The pilot's early tests draw small values (fast-check's bias), which can be cheaper than later ones, so the
     // sized plan gets the verifier's stage budget to finish in; the plan itself bounds the work.
     const plan = Math.min(numRuns, Math.max(MIN_HELD_RUNS, Math.floor(AUDIT_RULE_TIME_LIMIT_MS / costMs)));
-    return { summary: runFuzzJob(scoped.model, scoped.hf, scoped.ledger, { ...config, numRuns: plan, timeLimitMs: VERIFY_TIME_LIMIT_MS }, systemClock), plan, costMs };
+    return { summary: runFuzzJob(scoped.model, scoped.hf, scoped.ledger, { ...config, numRuns: plan, timeLimitMs: patient ? KEEP_CHECKING_TIME_LIMIT_MS : VERIFY_TIME_LIMIT_MS }, systemClock), plan, costMs };
   }
 
   /**
@@ -753,7 +819,7 @@ export class Session {
    * `scope`: every formula cell their dependents reach, weighted by the cells
    * it reads (plus 20 for evaluating it). Read from the session's instance.
    */
-  private dirtyWork(inputs: readonly FuzzInput[], scope: ReadonlySet<CellKey>): { inside: number; outside: number } {
+  private dirtyWork(inputs: readonly FuzzInput[], scope: Pick<ReadonlySet<CellKey>, "has">): { inside: number; outside: number } {
     const loaded = this.require();
     const { hf } = loaded.result;
     const seen = new Set<string>();
@@ -783,7 +849,7 @@ export class Session {
         const sheet = hf.getSheetName(dependent.sheet);
         if (sheet === undefined) continue;
         const key: CellKey = `${sheet}!${columnLetters(dependent.col)}${dependent.row + 1}`;
-        const weight = 20 + loaded.graph.direct(key).length;
+        const weight = 20 + loaded.graph.directCount(key);
         if (scope.has(key)) inside += weight;
         else outside += weight;
       }
@@ -823,10 +889,10 @@ export class Session {
     };
   }
 
-  private describe(loaded: Loaded): Omit<LoadedPayload, "elapsedMs"> {
+  private describe(loaded: Loaded): Omit<LoadedPayload, "elapsedMs" | "links"> {
     const { model, ledger } = loaded.result;
     const widths = new Map(model.sheets.map((sheet) => [sheet.name, sheet.columnWidths ?? []]));
-    const snapshot = buildSnapshot(model, ledger, new Set(loaded.inputs.map((input) => input.key)), widths);
+    const snapshot = buildSnapshot(model, ledger, loaded.inputs, widths);
     return { snapshot, scan: loaded.scan, rules: loaded.rules, coverage: loaded.coverage };
   }
 
@@ -867,6 +933,7 @@ export class Session {
     this.verified.clear();
     this.proposals.clear();
     this.failedPatchIds.clear();
+    this.cut.clear();
 
     const outcomes = new Map<string, RuleOutcome>();
     const runnable: AuditedRule[] = [];
@@ -928,7 +995,7 @@ export class Session {
           open.set(rule.subjectKey, scoped);
         }
         const config: FuzzJobConfig = { ...base, inputs: subjectInputs, rules: [rule.ast] };
-        const run = this.runRule(scoped, config, () => this.scopeWork(subjectInputs, ruleKeys.get(rule.subjectKey) ?? [], scoped));
+        const run = this.runRule(scoped, config, () => this.scopeWork(subjectInputs, ruleKeys.get(rule.subjectKey) ?? [], scoped), hooks.patient);
         const summary = run.summary;
         if (run.costMs !== undefined) costs.set(rule.subjectKey, Math.max(costs.get(rule.subjectKey) ?? 0, run.costMs));
         if (!isFuzzPreError(summary) && run.plan < numRuns && summary.passedRuleIds.includes(rule.ast.id)) {
@@ -1369,9 +1436,8 @@ export class Session {
     };
     try {
       checker.write(assignment);
-      const depth = loaded.graph.distances([subjectKey]);
-      const order = [...depth.entries()].sort((a, b) => a[1] - b[1]).map(([key]) => key);
-      for (const key of order) {
+      // Breadth-first order is nearest first.
+      for (const key of loaded.graph.closure([subjectKey])) {
         const cell = loaded.graph.cells.get(key);
         if (cell?.formula === undefined || !isError(key)) continue;
         if (loaded.graph.direct(key).some((precedent) => isError(precedent))) continue;
@@ -1461,7 +1527,7 @@ export class Session {
     const stacked = [...this.verified.values()].filter((entry) => !overlapping.includes(entry)).map((entry) => entry.patch);
     const stackedModel = applyPatches(loaded.result.model, stacked);
     const options = {
-      timeLimitMs: VERIFY_TIME_LIMIT_MS,
+      timeLimitMs: stageLimitMs(hooks),
       minFreshRuns: VERIFY_NUM_RUNS,
       ...(hooks.isCancelled === undefined ? {} : { isCancelled: hooks.isCancelled }),
       ...(hooks.yieldControl === undefined ? {} : { yieldControl: hooks.yieldControl }),
@@ -1477,9 +1543,9 @@ export class Session {
       // Fixes verified earlier are already written into `stackedModel`; the scope keeps the ones its cells read.
       const keys: CellKey[] = [...cells, ...this.jobKeys(known.primary)];
       const model = scopeModel({ model: stackedModel, ledger: loaded.result.ledger }, loaded.graph, keys, loaded.scopable).model;
-      receipt = await verifyPatch(model, patch, known.primary, systemClock, options);
+      receipt = await verifyPatch(model, patch, patientJob(known.primary, hooks), systemClock, options);
     } else {
-      receipt = await verifyPatch(stackedModel, patch, config, systemClock, options);
+      receipt = await verifyPatch(stackedModel, patch, patientJob(config, hooks), systemClock, options);
     }
     if (isPatchVerifyError(receipt)) {
       throw new SessionError(receipt.code === "ENGINE_FAILED" ? "ENGINE_FAILED" : "PATCH_NOT_VERIFIED", receipt.message, receipt.code);
@@ -1525,6 +1591,7 @@ export class Session {
     let followUps: PatchCandidate[] = [];
     let stillBroken: CellKey[] = [];
     let tested: CellKey[] = [];
+    let cutShort: CellKey[] = [];
     let rechecked: RecheckedFix[] = [];
     if (receipt.passed) {
       replaced = overlapping.map((entry) => entry.patch.patchId);
@@ -1538,6 +1605,7 @@ export class Session {
       // A cell with a follow-up fix still breaks with this fix alone.
       stillBroken = [...retest.stillBroken, ...followUps.flatMap((candidate) => candidate.subjects)];
       tested = retest.tested;
+      cutShort = retest.cutShort;
     } else if (known !== undefined) {
       // Cells that verified fixes left waiting on this proposal are tested now, without it.
       const outcome = await this.recheckWaiting(hooks);
@@ -1546,7 +1614,8 @@ export class Session {
     }
     const brokenOrWaiting = new Set([...stillBroken, ...waiting]);
     const proven = new Set(receipt.ruleIdsChecked);
-    const subjects = (known?.subjects ?? [keyOfRef(patch.target)]).filter((subject) => !brokenOrWaiting.has(subject) || this.ruleIdsOf(subject).every((id) => proven.has(id)));
+    const notFixed = new Set([...brokenOrWaiting, ...cutShort]);
+    const subjects = (known?.subjects ?? [keyOfRef(patch.target)]).filter((subject) => !notFixed.has(subject) || this.ruleIdsOf(subject).every((id) => proven.has(id)));
     const fixedValues = receipt.passed ? this.fixedValues(patch, stacked, subjects, known?.examples) : {};
     const fixedValue = fixedValues[subjects[0]];
     const ownSubjects = new Set(known?.subjects ?? []);
@@ -1569,8 +1638,61 @@ export class Session {
       ...(receipt.passed && waiting.length > 0 ? { waitingSubjects: [...waiting] } : {}),
       ...mergedLists(carried, { followUps, rechecked }),
       ...(prerequisites.length > 0 ? { prerequisites } : {}),
+      ...(this.cut.size === 0 ? {} : { cutShort: this.cutShort() }),
       elapsedMs: Math.round(now() - started),
     };
+  }
+
+  /** Every failing cell whose re-test stopped early and no verified fix proves meanwhile, as the UI lists them. */
+  private cutShort(): CutShort[] {
+    const planned = this.audit?.base.numRuns ?? MAX_NUM_RUNS;
+    const proven = new Set([...this.verified.values()].flatMap((entry) => entry.receipt.ruleIdsChecked));
+    return [...this.cut]
+      .filter(([subject]) => !this.ruleIdsOf(subject).every((id) => proven.has(id)))
+      .map(([subject, { runsCompleted, needed, stopped }]) => ({ subject, runsCompleted, planned, needed, stopped }));
+  }
+
+  /**
+   * "Keep checking": every re-test that stopped early goes on where it
+   * stopped, without the time limit, until MIN_HELD_RUNS tests held or one
+   * fails. The fix it ran for takes the rules that hold now into its
+   * receipt, as in `verify`; a cell that breaks after all gets its follow-up
+   * proposal. Stop keeps the tests made so far.
+   */
+  async keepChecking(hooks: StageHooks = {}): Promise<CheckedMorePayload> {
+    this.require();
+    const started = now();
+    const patient: StageHooks = { ...hooks, patient: true };
+    const rechecked = new Map<string, RecheckedFix>();
+    const followUps: PatchCandidate[] = [];
+    const subjectsOf = new Map<string, Set<CellKey>>();
+    for (const [subject, { patchId }] of this.cut) subjectsOf.set(patchId, (subjectsOf.get(patchId) ?? new Set()).add(subject));
+    for (const [patchId, subjects] of subjectsOf) {
+      const entry = this.verified.get(patchId);
+      // Its fix was replaced: verifying the new one tested these cells again.
+      if (entry === undefined) {
+        for (const subject of subjects) this.cut.delete(subject);
+        continue;
+      }
+      const retest = await this.retestOpen(entry.patch, patient, subjects);
+      if (hooks.isCancelled?.() === true) break;
+      // A cell that waits on another open fix now is tested again once that one verifies.
+      const tested = new Set(retest.tested);
+      for (const subject of subjects) if (!tested.has(subject)) this.cut.delete(subject);
+      const receipt = { ...entry.receipt, ruleIdsChecked: [...new Set([...entry.receipt.ruleIdsChecked, ...retest.coveredRuleIds])] };
+      const open = new Set([...retest.stillBroken, ...retest.followUps.flatMap((candidate) => candidate.subjects)]);
+      const own = new Set(this.proposals.get(patchId)?.subjects ?? []);
+      const proven = new Set(receipt.ruleIdsChecked);
+      const uncovered = [...new Set([...(entry.uncovered ?? []), ...[...open].filter((subject) => own.has(subject))])].filter(
+        (subject) => !this.ruleIdsOf(subject).every((id) => proven.has(id)),
+      );
+      const waiting = entry.waiting ?? [];
+      this.verified.set(patchId, { patch: entry.patch, receipt, ...(waiting.length > 0 ? { waiting } : {}), ...(uncovered.length > 0 ? { uncovered } : {}) });
+      rechecked.set(patchId, { patchId, receipt, uncoveredSubjects: [...uncovered, ...waiting], waitingSubjects: waiting });
+      for (const fix of this.settleWaiting(tested, open, patchId)) rechecked.set(fix.patchId, fix);
+      followUps.push(...retest.followUps);
+    }
+    return { rechecked: [...rechecked.values()], followUps, cutShort: this.cutShort(), elapsedMs: Math.round(now() - started) };
   }
 
   /**
@@ -1779,10 +1901,10 @@ export class Session {
     fix: PatchProposal,
     hooks: StageHooks,
     only?: ReadonlySet<CellKey>,
-  ): Promise<{ coveredRuleIds: string[]; followUps: PatchCandidate[]; stillBroken: CellKey[]; tested: CellKey[] }> {
+  ): Promise<{ coveredRuleIds: string[]; followUps: PatchCandidate[]; stillBroken: CellKey[]; tested: CellKey[]; cutShort: CellKey[] }> {
     const loaded = this.require();
     const audit = this.audit;
-    const none = { coveredRuleIds: [], followUps: [], stillBroken: [], tested: [] };
+    const none = { coveredRuleIds: [], followUps: [], stillBroken: [], tested: [], cutShort: [] };
     if (audit === undefined) return none;
     const fixCells = new Set(patchCells(fix));
     const proven = new Set([...this.verified.values()].flatMap((entry) => entry.receipt.ruleIdsChecked));
@@ -1805,9 +1927,17 @@ export class Session {
     const coveredRuleIds: string[] = [];
     const stillBroken: CellKey[] = [];
     const tested: CellKey[] = [];
+    const cutShort: CellKey[] = [];
     const found: FoundFix[] = [];
     const settle = (entry: RetestEntry, outcome: RetestOutcome): void => {
       tested.push(entry.subject);
+      if (outcome.kind === "cut") {
+        const { runsCompleted, needed, stopped, stream } = outcome;
+        this.cut.set(entry.subject, { runsCompleted, needed, stopped, stream, patchId: fix.patchId });
+        cutShort.push(entry.subject);
+        return;
+      }
+      this.cut.delete(entry.subject);
       if (outcome.kind === "held") {
         coveredRuleIds.push(...entry.failed);
         return;
@@ -1825,29 +1955,27 @@ export class Session {
     const small = due.filter((entry) => !large.includes(entry));
     for (const [index, entry] of small.entries()) {
       await hooks.yieldControl?.();
-      if (hooks.isCancelled?.() === true) return { coveredRuleIds, followUps: [], stillBroken, tested };
+      if (hooks.isCancelled?.() === true) return { coveredRuleIds, followUps: [], stillBroken, tested, cutShort };
       hooks.onStage?.(`Testing ${entry.subject} again with the verified fixes in place`, index, due.length);
       const scoped = this.instanceFor(stackedModel, this.jobKeys(entry.job));
       try {
-        settle(entry, this.retestOne(scoped, entry, written, fixCells.size));
+        settle(entry, this.retestOne(scoped, entry, written, fixCells.size, hooks.patient));
       } finally {
         scoped.release();
       }
     }
     if (large.length > 0) {
       await hooks.yieldControl?.();
-      if (hooks.isCancelled?.() === true) return { coveredRuleIds, followUps: [], stillBroken, tested };
-      hooks.onStage?.(
-        `Testing ${large.length === 1 ? large[0].subject : `${large.length} cells that read most of the workbook`} again with the verified fixes in place`,
-        small.length,
-        due.length,
-      );
-      const outcomes = this.withFixesWritten(stacked, () => this.retestTogether(loaded.result, large, written, fixCells.size));
+      if (hooks.isCancelled?.() === true) return { coveredRuleIds, followUps: [], stillBroken, tested, cutShort };
+      const what = `Testing ${large.length === 1 ? large[0].subject : `${large.length} cells that read most of the workbook`} again with the verified fixes in place`;
+      hooks.onStage?.(what, small.length, due.length);
+      const onTests = (tests: number, needed: number): void => hooks.onStage?.(`${what}: ${tests} of ${needed} inputs`, small.length, due.length);
+      const outcomes = await this.withFixesWritten(stacked, () => this.retestTogether(loaded.result, large, written, fixCells.size, hooks, onTests));
       large.forEach((entry, i) => settle(entry, outcomes[i]));
     }
     const proposed = this.propose(found, written, { followUpOf: fix.patchId });
     stillBroken.push(...proposed.unfixed.flatMap((candidate) => candidate.subjects));
-    return { coveredRuleIds, followUps: proposed.candidates, stillBroken, tested };
+    return { coveredRuleIds, followUps: proposed.candidates, stillBroken, tested, cutShort };
   }
 
   /**
@@ -1855,13 +1983,14 @@ export class Session {
    * rules hold, or the guard for the failure that remains, or neither. Runs
    * the cell's own job with a plan sized to what one test costs there.
    */
-  private retestOne(workbook: Workbook, entry: RetestEntry, written: ReadonlySet<CellKey>, salt: number): RetestOutcome {
-    const { job } = entry;
-    const run = this.runRule(workbook, { ...job, jobId: `${job.jobId}~recheck` }, () => this.fullWork(job.inputs));
+  private retestOne(workbook: Workbook, entry: RetestEntry, written: ReadonlySet<CellKey>, salt: number, patient = false): RetestOutcome {
+    const job = patient ? { ...entry.job, numRuns: Math.min(entry.job.numRuns, MIN_HELD_RUNS) } : entry.job;
+    const run = this.runRule(workbook, { ...job, jobId: `${job.jobId}~recheck` }, () => this.fullWork(job.inputs), patient);
     const summary = run.summary;
     if (isFuzzPreError(summary)) return { kind: "broken", held: [] };
     if (summary.failures.length === 0) {
-      return summary.runsCompleted >= Math.min(run.plan, MIN_HELD_RUNS) ? { kind: "held" } : { kind: "broken", held: [] };
+      const needed = Math.min(run.plan, MIN_HELD_RUNS);
+      return summary.runsCompleted >= needed ? { kind: "held" } : { kind: "cut", runsCompleted: summary.runsCompleted, needed, stopped: false, stream: "" };
     }
     return this.followUpFix(workbook, entry, summary, written, salt);
   }
@@ -1892,8 +2021,18 @@ export class Session {
    * plan is sized to the measured cost of a test, as in `runRule`. A cell
    * that breaks is then fuzzed alone over the same inputs, for a shrunk
    * failure to synthesize its follow-up guard from.
+   *
+   * Cells the time limit or a Stop cut off go on from their next test when
+   * the same cells are tested again with the same fixes in place.
    */
-  private retestTogether(workbook: Workbook, entries: readonly RetestEntry[], written: ReadonlySet<CellKey>, salt: number): RetestOutcome[] {
+  private async retestTogether(
+    workbook: Workbook,
+    entries: readonly RetestEntry[],
+    written: ReadonlySet<CellKey>,
+    salt: number,
+    hooks: StageHooks,
+    onTests: (tests: number, needed: number) => void,
+  ): Promise<RetestOutcome[]> {
     const { model, hf, ledger } = workbook;
     const inputs: FuzzInput[] = [];
     const seen = new Set<CellKey>();
@@ -1911,9 +2050,13 @@ export class Session {
     const writer = checkers.find((checker): checker is AssignmentChecker => !isFuzzPreError(checker));
     if (writer === undefined) return outcomes.map((outcome) => outcome ?? { kind: "broken", held: [] });
     const planned = Math.max(...jobs.map((job) => job.numRuns));
+    const stream = [...entries.map((entry) => entry.subject), "", ...this.verified.keys()].join("\n");
+    const earlier = entries.map((entry) => this.cut.get(entry.subject));
+    const done = Math.min(...earlier.map((cut) => (cut?.stream === stream ? cut.runsCompleted : 0)));
     const failed = new Set<number>();
-    let tests = 0;
-    let enough = false;
+    let tests = done;
+    let needed = MIN_HELD_RUNS;
+    let stopped = false;
     try {
       const check = (assignment: FuzzAssignment): void => {
         writer.write(assignment);
@@ -1925,27 +2068,38 @@ export class Session {
       };
       const open = (): number => entries.filter((_, i) => outcomes[i] === undefined && !failed.has(i)).length;
       // A pilot measures one test; the plan is what fits the audit budget, never fewer than MIN_HELD_RUNS.
-      const pilot = fc.sample(writer.assignments, { seed: writer.seed, numRuns: Math.min(PILOT_RUNS, planned) });
+      const samples = (to: number): FuzzAssignment[] => fc.sample(writer.assignments, { seed: writer.seed, numRuns: to }).slice(tests);
+      const pilot = samples(Math.max(tests, Math.min(tests + PILOT_RUNS, planned)));
       const started = now();
       pilot.forEach(check);
       // Under the run-count budget (tests) the plan and the deadline come from the nominal cost of the shared work.
       const counted = runBudget() === "runCount";
       const costMs = counted ? nominalCostMs(this.fullWork(inputs)) : Math.max(1e-3, now() - started) / Math.max(1, pilot.length);
-      const plan = planned * costMs <= AUDIT_RULE_TIME_LIMIT_MS ? planned : Math.min(planned, Math.max(MIN_HELD_RUNS, Math.floor(AUDIT_RULE_TIME_LIMIT_MS / costMs)));
-      const deadline = counted ? Number.POSITIVE_INFINITY : now() + VERIFY_TIME_LIMIT_MS;
-      const rest = plan > pilot.length && open() > 0 ? fc.sample(writer.assignments, { seed: writer.seed, numRuns: plan }).slice(pilot.length) : [];
+      const sized = planned * costMs <= AUDIT_RULE_TIME_LIMIT_MS ? planned : Math.min(planned, Math.max(MIN_HELD_RUNS, Math.floor(AUDIT_RULE_TIME_LIMIT_MS / costMs)));
+      const plan = hooks.patient === true ? Math.min(planned, MIN_HELD_RUNS) : sized;
+      needed = Math.min(plan, MIN_HELD_RUNS);
+      const deadline = counted ? Number.POSITIVE_INFINITY : now() + stageLimitMs(hooks);
+      const rest = plan > tests && open() > 0 ? samples(plan) : [];
+      let slice = now();
       for (const assignment of rest) {
         if (now() > deadline || open() === 0) break;
+        if (now() - slice > RETEST_SLICE_MS) {
+          // The workbook holds a test's values meanwhile; other requests wait in the worker's queue, so none reads them.
+          onTests(tests, plan);
+          await hooks.yieldControl?.();
+          stopped = hooks.isCancelled?.() === true;
+          if (stopped) break;
+          slice = now();
+        }
         check(assignment);
       }
-      enough = tests >= Math.min(plan, MIN_HELD_RUNS) || open() === 0;
     } finally {
       writer.restore();
     }
     return entries.map((entry, i): RetestOutcome => {
       const settled = outcomes[i];
       if (settled !== undefined) return settled;
-      if (!failed.has(i)) return enough ? { kind: "held" } : { kind: "broken", held: [] };
+      if (!failed.has(i)) return tests >= needed ? { kind: "held" } : { kind: "cut", runsCompleted: tests, needed, stopped, stream };
       // Broken on a shared test: fuzz it alone over the same inputs for a shrunk failure. A rule that holds there
       // may be the one that broke on the shared test, so nothing counts as held without a failure to show for the rest.
       const summary = runFuzzJob(model, hf, ledger, { ...jobs[i], timeLimitMs: VERIFY_TIME_LIMIT_MS }, systemClock);
@@ -1961,7 +2115,7 @@ export class Session {
    * nothing else reads the instance meanwhile. Guards read only cells their
    * formulas already read, so cached precedents stay valid.
    */
-  private withFixesWritten<T>(patches: readonly PatchProposal[], body: () => T): T {
+  private async withFixesWritten<T>(patches: readonly PatchProposal[], body: () => Promise<T>): Promise<T> {
     const loaded = this.require();
     const { hf } = loaded.result;
     const writes: { address: SimpleCellAddress; formula: string }[] = [];
@@ -1979,7 +2133,7 @@ export class Session {
       hf.resumeEvaluation();
     }
     try {
-      return body();
+      return await body();
     } finally {
       hf.suspendEvaluation();
       try {
@@ -2062,8 +2216,8 @@ export class Session {
       const rest = inScope.filter((part) => part !== own);
       const sub: PatchProposal = { ...fix, target: own.target, beforeFormula: own.beforeFormula, afterFormula: own.afterFormula, siblings: rest.length === 0 ? undefined : rest };
       const model = scopeModel({ model: stackedModel, ledger: loaded.result.ledger }, loaded.graph, [...keys, ...inScope.map((part) => keyOfRef(part.target))], loaded.scopable).model;
-      const receipt = await verifyPatch(model, sub, job.config, systemClock, {
-        timeLimitMs: VERIFY_TIME_LIMIT_MS,
+      const receipt = await verifyPatch(model, sub, patientJob(job.config, hooks), systemClock, {
+        timeLimitMs: stageLimitMs(hooks),
         minFreshRuns: Math.min(VERIFY_NUM_RUNS, job.config.numRuns),
       });
       if (isPatchVerifyError(receipt)) return done({ ...receipt, patchId: fix.patchId });
@@ -2079,7 +2233,7 @@ export class Session {
       hooks.onStage?.(`Checking that all ${parts.length.toLocaleString("en-US")} copies keep your current results`, jobs.length, total);
       const keys = [...parts.map((part) => keyOfRef(part.target)), ...this.jobKeys(known.primary)];
       const model = scopeModel({ model: stackedModel, ledger: loaded.result.ledger }, loaded.graph, keys, loaded.scopable).model;
-      const preservation = checkFamilyPreservation(model, fix, { ...known.primary, timeLimitMs: VERIFY_TIME_LIMIT_MS }, FAMILY_PRESERVATION_RUNS);
+      const preservation = checkFamilyPreservation(model, fix, { ...known.primary, timeLimitMs: stageLimitMs(hooks) }, FAMILY_PRESERVATION_RUNS);
       if (isPatchVerifyError(preservation)) return done({ ...preservation, patchId: fix.patchId });
       if (preservation.holds) loadedFixed = preservation.loadedFixed;
       else remaining = preservation.failure;
@@ -2476,10 +2630,11 @@ export class Session {
 
   private pick(keys: ReadonlySet<CellKey>): { chosen: FuzzInput[]; reached: number } {
     const loaded = this.require();
-    const depth = loaded.graph.distances(keys);
-    const reached = loaded.inputs.filter((input) => depth.has(input.key));
-    const chosen = reached.length <= MAX_INPUTS_PER_SUBJECT ? reached : this.prioritize(reached, keys, depth);
-    return { chosen: chosen.map((input) => input.input), reached: reached.length };
+    const reach = loaded.graph.closure(keys);
+    const reached: number[] = [];
+    for (const id of loaded.inputs.ids) if (reach.hasId(id)) reached.push(id);
+    const chosen = reached.length <= MAX_INPUTS_PER_SUBJECT ? reached : this.prioritize(reached, keys, reach);
+    return { chosen: chosen.map((id) => loaded.inputs.inputOf(id)), reached: reached.length };
   }
 
   /**
@@ -2489,30 +2644,37 @@ export class Session {
    * `=SUM(D2:D701)/Units`), then fewer precedent steps from the rule's
    * cells, then inputs some formula names as a cell (a driver) before ones
    * reached only through a range (a row of a data table), then defined
-   * names, then workbook order. Returned in workbook order.
+   * names, then workbook order. Cell ids (which are in workbook order) in and
+   * out, in workbook order; only the best ones so far are held, since a
+   * consolidation total reaches 260,000 of them.
    */
-  private prioritize(reached: readonly DetectedInput[], ruleKeys: ReadonlySet<CellKey>, depth: ReadonlyMap<CellKey, number>): DetectedInput[] {
+  private prioritize(reached: readonly number[], ruleKeys: ReadonlySet<CellKey>, reach: Reach): number[] {
     const { graph } = this.require();
-    const single = new Set<CellKey>();
-    for (const key of depth.keys()) for (const precedent of graph.directSingles(key)) single.add(precedent);
-    const own = new Set<CellKey>();
-    for (const key of ruleKeys) for (const precedent of graph.directSingles(key)) own.add(precedent);
-    const rank = (input: DetectedInput): readonly number[] => [
-      ruleKeys.has(input.key) ? 0 : 1,
-      own.has(input.key) ? 0 : 1,
-      depth.get(input.key) ?? Number.MAX_SAFE_INTEGER,
-      single.has(input.key) ? 0 : 1,
-      graph.nameOf(input.key) === undefined ? 1 : 0,
-    ];
-    const order = new Map(reached.map((input, i) => [input.key, i]));
-    const ranked = reached
-      .map((input) => ({ input, rank: rank(input), order: order.get(input.key) ?? 0 }))
-      .sort((a, b) => {
-        for (let i = 0; i < a.rank.length; i++) if (a.rank[i] !== b.rank[i]) return a.rank[i] - b.rank[i];
-        return a.order - b.order;
-      })
-      .slice(0, MAX_INPUTS_PER_SUBJECT);
-    return ranked.sort((a, b) => a.order - b.order).map((entry) => entry.input);
+    const single = new Uint8Array(graph.cells.size);
+    for (const id of reach.ids()) for (const precedent of graph.singleIds(id)) single[precedent] = 1;
+    const named = new Set<number>();
+    const own = new Set<number>();
+    for (const key of ruleKeys) {
+      const id = graph.cells.idOf(key);
+      named.add(id);
+      for (const precedent of graph.singleIds(id)) own.add(precedent);
+    }
+    const best: { readonly id: number; readonly rank: readonly number[] }[] = [];
+    const before = (rank: readonly number[], other: readonly number[]): boolean => {
+      for (let i = 0; i < rank.length; i++) if (rank[i] !== other[i]) return rank[i] < other[i];
+      return false; // a tie keeps workbook order: `other` came first
+    };
+    for (const id of reached) {
+      const rank = [named.has(id) ? 0 : 1, own.has(id) ? 0 : 1, reach.depthOf(id), single[id] === 1 ? 0 : 1, graph.isNamed(id) ? 0 : 1];
+      if (best.length === MAX_INPUTS_PER_SUBJECT) {
+        if (!before(rank, best[best.length - 1].rank)) continue;
+        best.pop();
+      }
+      let at = best.length;
+      while (at > 0 && before(rank, best[at - 1].rank)) at--;
+      best.splice(at, 0, { id, rank });
+    }
+    return best.map((entry) => entry.id).sort((a, b) => a - b);
   }
 
   // ---------------------------------------------------------------------------
@@ -2613,6 +2775,7 @@ export class Session {
     this.verified.clear();
     this.proposals.clear();
     this.failedPatchIds.clear();
+    this.cut.clear();
     return { edited, changes: buildChanges(changes, sheetIndex), editCount: this.edits.size };
   }
 
@@ -2652,6 +2815,7 @@ export class Session {
     this.verified.clear();
     this.proposals.clear();
     this.failedPatchIds.clear();
+    this.cut.clear();
     return { ...this.describe(next), elapsedMs: Math.round(now() - started) };
   }
 
@@ -2698,6 +2862,24 @@ export class Session {
   }
 
   /** The file with the analyst's edits and no fix: "Download edited copy". */
+  /**
+   * Diff MVP: the workbook in this tab, with the analyst's edits, against another file read with every load check
+   * but no formula engine. Nothing in this tab changes; the other file's bytes are dropped once it is read.
+   */
+  async compare(fileName: string, bytes: ArrayBuffer, hooks: StageHooks = {}): Promise<ComparedPayload> {
+    const started = now();
+    const loaded = this.require();
+    const pristine = this.pristine;
+    if (pristine === undefined) throw new SessionError("NO_WORKBOOK", "Load a workbook first.");
+    hooks.onStage?.(`Reading ${fileName}`, 0, 2);
+    const other = await readWorkbookContent(bytes, fileName);
+    if ("code" in other) throw new SessionError(other.code, other.message);
+    hooks.onStage?.("Comparing the two workbooks", 1, 2);
+    const names = await definedNamesOf(await JSZip.loadAsync(new Uint8Array(loaded.bytes)));
+    const diff = diffWorkbooks({ fileName: loaded.fileName, sheets: this.editedModel(pristine).sheets, names }, other);
+    return { diff, editCount: this.edits.size, elapsedMs: Math.round(now() - started) };
+  }
+
   async exportEdits(): Promise<EditedExportPayload> {
     if (this.dirty) this.rebase();
     const loaded = this.require();

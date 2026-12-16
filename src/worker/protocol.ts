@@ -32,6 +32,8 @@ import type {
   WorkerErrorCode,
 } from "../core/contracts";
 import type { FuzzPreErrorCode } from "../core/fuzz-engine";
+import type { LinkReport } from "../core/link-finder";
+import type { WorkbookDiff } from "../core/workbook-diff";
 import type { PatchVerifyErrorCode } from "../core/patch-verifier";
 
 // ---------------------------------------------------------------------------
@@ -386,6 +388,22 @@ export interface RecheckedFix {
   readonly waitingSubjects: readonly CellKey[];
 }
 
+/**
+ * A failing cell that verified fixes may also fix, whose re-test stopped before enough tests held to count: the time
+ * limit cut it off, or the analyst pressed Stop. KEEP_CHECKING goes on from there.
+ */
+export interface CutShort {
+  readonly subject: CellKey;
+  /** Tests that held so far, none failed. */
+  readonly runsCompleted: number;
+  /** Tests per rule the audit asked for. */
+  readonly planned: number;
+  /** Tests without a failure that count as proof. */
+  readonly needed: number;
+  /** The analyst stopped it, not the time limit. */
+  readonly stopped: boolean;
+}
+
 // ---------------------------------------------------------------------------
 // Requests (main thread -> worker)
 // ---------------------------------------------------------------------------
@@ -409,12 +427,21 @@ export type WorkerRequestMessage =
       readonly seed: number;
       readonly numRuns: number;
       readonly rules: readonly RuleSpec[];
+      /** "Keep checking": rules the time limit stopped get the time to finish. */
+      readonly patient?: boolean;
     }
   | {
       readonly type: "VERIFY_PATCH";
       readonly requestId: string;
       /** A proposal of the last audit (`PatchCandidate.patch` or `singlePatch`), found by id in the worker. */
       readonly patchId: string;
+      /** "Keep checking": a verification the time limit stopped gets the time to finish. */
+      readonly patient?: boolean;
+    }
+  | {
+      /** "Keep checking": goes on with every re-test in `CutShort`, without the time limit, until enough tests held or one fails. */
+      readonly type: "KEEP_CHECKING";
+      readonly requestId: string;
     }
   | {
       readonly type: "EXPORT_XLSX";
@@ -437,9 +464,17 @@ export type WorkerRequestMessage =
       readonly requestId: string;
     }
   | {
+      /** Compares the workbook in this tab, with the analyst's edits, with another file. Reads only. */
+      readonly type: "COMPARE";
+      readonly requestId: string;
+      readonly fileName: string;
+      /** Transferred, so the main thread keeps no copy. */
+      readonly bytes: ArrayBuffer;
+    }
+  | {
       readonly type: "CANCEL_RUN";
       readonly requestId: string;
-      /** The RUN_FUZZ, VERIFY_PATCH, or EXPORT_XLSX request to stop at its next checkpoint. */
+      /** The RUN_FUZZ, VERIFY_PATCH, KEEP_CHECKING, or EXPORT_XLSX request to stop at its next checkpoint. */
       readonly targetRequestId: string;
     };
 
@@ -464,6 +499,8 @@ export type WorkerResponseMessage =
       /** Rules the worker inferred from the workbook, already compiled. */
       readonly rules: readonly CompiledRule[];
       readonly coverage: RuleCoverage;
+      /** Links to other workbooks and where the file uses them; absent when they could not be read. */
+      readonly links?: LinkReport;
       readonly elapsedMs: number;
     }
   | {
@@ -485,6 +522,15 @@ export type WorkerResponseMessage =
       readonly changes: CellChanges;
       /** Cells the analyst changed since the file was loaded (0 after undoing every edit). */
       readonly editCount: number;
+    }
+  | {
+      readonly type: "COMPARED";
+      readonly requestId: string;
+      /** The workbook in this tab is `before`, the other file `after`. */
+      readonly diff: WorkbookDiff;
+      /** Cells the analyst had edited in this tab when it was compared. */
+      readonly editCount: number;
+      readonly elapsedMs: number;
     }
   | {
       readonly type: "EDITED_EXPORTED";
@@ -569,6 +615,20 @@ export type WorkerResponseMessage =
        * in a cell its formula reads; `receipt` is this fix verified again with them in place.
        */
       readonly prerequisites?: readonly VerifiedPrerequisite[];
+      /** Every failing cell whose re-test stopped early, so far in this audit. Absent when none did. */
+      readonly cutShort?: readonly CutShort[];
+      readonly elapsedMs: number;
+    }
+  | {
+      /** Answers KEEP_CHECKING. */
+      readonly type: "CHECKED_MORE";
+      readonly requestId: string;
+      /** Fixes whose receipts or cell lists changed. */
+      readonly rechecked: readonly RecheckedFix[];
+      /** New proposals for cells that broke after all. */
+      readonly followUps: readonly PatchCandidate[];
+      /** Re-tests still cut short; empty when none is. */
+      readonly cutShort: readonly CutShort[];
       readonly elapsedMs: number;
     }
   | {

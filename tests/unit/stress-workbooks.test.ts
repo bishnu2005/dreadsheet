@@ -109,6 +109,7 @@ function scanProps(view: WorkbookView, loaded: SessionLoad) {
   return {
     view,
     scan: loaded.scan,
+    links: loaded.links,
     focus: undefined,
     intentional: new Set<string>(),
     needsRecheck: false,

@@ -1,6 +1,6 @@
 "use client";
 
-import { Download, FilePlus2, Play, Redo2, Square, Undo2 } from "lucide-react";
+import { Download, FileDiff, FilePlus2, Play, Redo2, Square, Undo2 } from "lucide-react";
 import { formatCount } from "./format";
 import TrustBadge from "./TrustBadge";
 import type { FuzzProgress } from "./types";
@@ -23,6 +23,9 @@ interface Props {
   readonly canUndo: boolean;
   readonly canRedo: boolean;
   readonly onOpenAnother: () => void;
+  /** Picks another file to compare this workbook with. */
+  readonly onCompare: () => void;
+  readonly comparing: boolean;
   readonly onAudit: () => void;
   readonly onCancel: () => void;
   readonly onSaveEdits: () => void;
@@ -66,6 +69,16 @@ export default function Toolbar(props: Props) {
         >
           <FilePlus2 size={14} aria-hidden />
           Open another
+        </button>
+        <button
+          type="button"
+          onClick={props.onCompare}
+          disabled={props.busy}
+          title={props.busy ? props.busyReason : "Compare this workbook with another version of it: sheets, rows, values, formulas, and names"}
+          className="nb-btn inline-flex h-9 shrink-0 items-center gap-1.5 bg-paper px-3 text-xs hover:bg-lime"
+        >
+          <FileDiff size={14} aria-hidden />
+          {props.comparing ? "Comparing…" : "Compare"}
         </button>
         {edits > 0 ? (
           <button

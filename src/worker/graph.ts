@@ -7,18 +7,23 @@
  * reports those as `sheet: -1` vertices. Cells loaded as values (including
  * Unsupported cells, which load their cached value) have no precedents.
  *
- * Range precedents are expanded through a per-sheet range index, so a range
+ * Range precedents are expanded through the model's cell index, so a range
  * costs the rows it covers plus the cells it holds. Reader counts never
  * expand ranges: each range adds +1/-1 row events per covered column, so a
  * column of running totals (`SUM($B$2:B2)`, `SUM($B$2:B3)`, ...) is counted
  * in O(n log n) instead of O(n^2).
  *
+ * Cells are small integers here (`core/cell-index.ts`), and a key string is
+ * built only for a caller that asks for one: a consolidation total over
+ * 260,000 cells used to leave a 260,000-entry `Map` of strings behind every
+ * time something asked what it reads. Only formula cells are remembered.
+ *
  * The graph never writes to the HF_Instance.
  */
 import type { SimpleCellAddress, SimpleCellRange } from "hyperformula";
+import { type CellIndex, cellIndexOf } from "../core/cell-index";
 import type { CellKey, EarsOperand, EarsPredicate, EarsRuleAst, WorkbookCell, WorkbookModel } from "../core/contracts";
 import type { HfInstance } from "../core/hf-parity";
-import { SheetGrid } from "../core/workbook-grid";
 
 /** `Runway!$B$5` or `'Side Sheet'!$A$1`: a defined name that refers to one cell. */
 const SINGLE_CELL_RANGE = /^(?:'((?:[^']|'')*)'|([^'!]+))!\$?([A-Za-z]{1,3})\$?(\d+)$/;
@@ -71,47 +76,127 @@ export function ruleOperands(ast: EarsRuleAst): EarsOperand[] {
   return found.filter((operand) => operand.kind === "cell" || operand.kind === "name");
 }
 
-interface SheetInfo {
-  readonly name: string;
-  readonly grid: SheetGrid<CellKey>;
-  /** Largest stored 0-based row and column, -1 for an empty sheet. */
-  readonly maxRow: number;
-  readonly maxCol: number;
+/** One range a formula reads, shared by every formula that reads the same one; its cells are listed on first use. */
+interface RangeTarget {
+  readonly sheet: number;
+  readonly r1: number;
+  readonly c1: number;
+  readonly r2: number;
+  readonly c2: number;
+  ids: readonly number[] | undefined;
+}
+
+/** What a formula reads, in the engine's order: a cell id, or a range. Empty cells read one by one are left out. */
+type Target = number | RangeTarget;
+
+const NONE: readonly number[] = Object.freeze([]);
+const NO_TARGETS: readonly Target[] = Object.freeze([]);
+
+/**
+ * The cells some start cells read, through any number of formulas, with the
+ * breadth-first distance of each (start cells are at 0). Keys come out in
+ * breadth-first order. A start key the workbook stores no cell for counts.
+ */
+export class Reach {
+  /** Distance plus one of every cell id; 0 for a cell that is not reached. */
+  private readonly depth: Int32Array;
+  /** Reached cells in order: a cell id, or `-1 - i` for `unknown[i]`. */
+  private readonly order: number[] = [];
+  private readonly unknown: CellKey[] = [];
+
+  constructor(
+    private readonly cells: CellIndex,
+    starts: Iterable<CellKey>,
+    direct: (id: number) => readonly number[],
+  ) {
+    const depth = new Int32Array(cells.size);
+    for (const key of starts) {
+      const id = cells.idOf(key);
+      if (id >= 0) {
+        if (depth[id] !== 0) continue;
+        depth[id] = 1;
+        this.order.push(id);
+      } else if (!this.unknown.includes(key)) {
+        this.unknown.push(key);
+        this.order.push(-this.unknown.length);
+      }
+    }
+    for (let head = 0; head < this.order.length; head++) {
+      const id = this.order[head];
+      if (id < 0) continue;
+      const level = depth[id] + 1;
+      for (const precedent of direct(id)) {
+        if (depth[precedent] !== 0) continue;
+        depth[precedent] = level;
+        this.order.push(precedent);
+      }
+    }
+    this.depth = depth;
+  }
+
+  get size(): number {
+    return this.order.length;
+  }
+
+  hasId(id: number): boolean {
+    return id >= 0 && this.depth[id] !== 0;
+  }
+
+  /** Whether a cell of the workbook (or of a patched copy of it) is reached. */
+  hasCell(cell: WorkbookCell): boolean {
+    return this.hasId(this.cells.idOfCell(cell));
+  }
+
+  has(key: CellKey): boolean {
+    return this.get(key) !== undefined;
+  }
+
+  /** The distance of `key` from the nearest start cell; `undefined` when it is not reached. */
+  get(key: CellKey): number | undefined {
+    const id = this.cells.idOf(key);
+    if (id < 0) return this.unknown.includes(key) ? 0 : undefined;
+    return this.depth[id] === 0 ? undefined : this.depth[id] - 1;
+  }
+
+  /** The distance of a reached cell by id; -1 for a cell that is not reached. */
+  depthOf(id: number): number {
+    return this.depth[id] - 1;
+  }
+
+  /** Ids of the reached cells the workbook stores, in order. */
+  *ids(): IterableIterator<number> {
+    for (const id of this.order) if (id >= 0) yield id;
+  }
+
+  *[Symbol.iterator](): IterableIterator<CellKey> {
+    for (const id of this.order) yield id < 0 ? this.unknown[-1 - id] : this.cells.keyOf(id);
+  }
 }
 
 export class WorkbookGraph {
   /** Every model cell by key, in workbook order. */
-  readonly cells = new Map<CellKey, WorkbookCell>();
+  readonly cells: CellIndex;
   private readonly sheetIdByName = new Map<string, number>();
-  private readonly sheets = new Map<number, SheetInfo>();
+  /** HF sheet id -> position of the sheet in the workbook. */
+  private readonly positionById = new Map<number, number>();
   private readonly rangeByLowerName = new Map<string, string>();
   private readonly nameByKey = new Map<CellKey, string>();
-  private readonly directCache = new Map<CellKey, readonly CellKey[]>();
-  private readonly singleCache = new Map<CellKey, readonly CellKey[]>();
-  private readonly rangeCache = new Map<string, readonly CellKey[]>();
-  private readonly targetCache = new Map<CellKey, readonly (SimpleCellAddress | SimpleCellRange)[]>();
-  private readerCounts: Map<CellKey, number> | undefined;
+  private readonly targetCache = new Map<number, readonly Target[]>();
+  private readonly directCache = new Map<number, readonly number[]>();
+  private readonly ranges = new Map<string, RangeTarget>();
+  private readerCounts: Uint32Array | undefined;
 
   constructor(
     private readonly model: WorkbookModel,
     private readonly hf: HfInstance,
   ) {
-    for (const sheet of model.sheets) {
+    this.cells = cellIndexOf(model);
+    model.sheets.forEach((sheet, position) => {
       const id = hf.getSheetId(sheet.name);
-      if (id === undefined) continue;
+      if (id === undefined) return;
       this.sheetIdByName.set(sheet.name, id);
-      const grid = new SheetGrid<CellKey>();
-      let maxRow = -1;
-      let maxCol = -1;
-      for (const cell of sheet.cells) {
-        const key = keyOf(cell.ref.sheet, cell.ref.address);
-        this.cells.set(key, cell);
-        grid.set(cell.ref.row - 1, cell.ref.col - 1, key);
-        maxRow = Math.max(maxRow, cell.ref.row - 1);
-        maxCol = Math.max(maxCol, cell.ref.col - 1);
-      }
-      this.sheets.set(id, { name: sheet.name, grid, maxRow, maxCol });
-    }
+      this.positionById.set(id, position);
+    });
     for (const named of model.namedRanges) {
       const lower = named.name.toLowerCase();
       if (!this.rangeByLowerName.has(lower)) this.rangeByLowerName.set(lower, named.range);
@@ -123,6 +208,11 @@ export class WorkbookGraph {
   /** The defined name that refers to exactly this cell, if any. */
   nameOf(key: CellKey): string | undefined {
     return this.nameByKey.get(key);
+  }
+
+  /** Whether a defined name refers to exactly the cell `id`. */
+  isNamed(id: number): boolean {
+    return this.nameByKey.size > 0 && this.nameByKey.has(this.cells.keyOf(id));
   }
 
   /** Cell key of a defined name that refers to one cell of the model. */
@@ -141,53 +231,29 @@ export class WorkbookGraph {
 
   /** Model cells the formula in `key` reads directly, through cells, ranges, and names. Empty for value cells. */
   direct(key: CellKey): readonly CellKey[] {
-    const cached = this.directCache.get(key);
-    if (cached !== undefined) return cached;
-    const found = new Set<CellKey>();
-    for (const target of this.targets(key)) for (const cell of this.cellsIn(target)) if (cell !== key) found.add(cell);
-    const result = [...found];
-    this.directCache.set(key, result);
-    return result;
+    return this.directIds(this.cells.idOf(key)).map((id) => this.cells.keyOf(id));
+  }
+
+  /** How many cells `direct` lists. */
+  directCount(key: CellKey): number {
+    return this.directIds(this.cells.idOf(key)).length;
   }
 
   /** Model cells the formula in `key` names one by one (`B4`, `Cash`), not through a range. */
   directSingles(key: CellKey): readonly CellKey[] {
-    const cached = this.singleCache.get(key);
-    if (cached !== undefined) return cached;
-    const found = new Set<CellKey>();
-    for (const target of this.targets(key)) {
-      if (isRange(target)) continue;
-      for (const cell of this.cellsIn(target)) if (cell !== key) found.add(cell);
-    }
-    const result = [...found];
-    this.singleCache.set(key, result);
-    return result;
+    return this.singleIds(this.cells.idOf(key)).map((id) => this.cells.keyOf(id));
   }
 
-  /** Transitive precedents of `keys`, each start key included. */
-  closure(keys: Iterable<CellKey>): Set<CellKey> {
-    return new Set(this.distances(keys).keys());
+  /** `directSingles` by cell id. */
+  singleIds(id: number): readonly number[] {
+    const targets = this.targets(id);
+    if (targets.length === 0) return NONE;
+    return [...new Set(targets.filter((target): target is number => typeof target === "number" && target !== id))];
   }
 
-  /** Transitive precedents of `keys` with their breadth-first distance; start keys are at 0. */
-  distances(keys: Iterable<CellKey>): Map<CellKey, number> {
-    const depth = new Map<CellKey, number>();
-    const queue: CellKey[] = [];
-    for (const key of keys) {
-      if (depth.has(key)) continue;
-      depth.set(key, 0);
-      queue.push(key);
-    }
-    for (let head = 0; head < queue.length; head++) {
-      const next = queue[head];
-      const level = (depth.get(next) ?? 0) + 1;
-      for (const precedent of this.direct(next)) {
-        if (depth.has(precedent)) continue;
-        depth.set(precedent, level);
-        queue.push(precedent);
-      }
-    }
-    return depth;
+  /** Transitive precedents of `keys`, each start key included, with their breadth-first distance. */
+  closure(keys: Iterable<CellKey>): Reach {
+    return new Reach(this.cells, keys, (id) => this.directIds(id));
   }
 
   /**
@@ -196,70 +262,126 @@ export class WorkbookGraph {
    * counts twice; the input detection only asks whether the count is 0.
    */
   readers(key: CellKey): number {
+    return this.readersOfId(this.cells.idOf(key));
+  }
+
+  /** `readers` by cell id. */
+  readersOfId(id: number): number {
     this.readerCounts ??= this.countReaders();
-    return this.readerCounts.get(key) ?? 0;
+    return id < 0 ? 0 : this.readerCounts[id];
   }
 
   hfAddress(key: CellKey): SimpleCellAddress | undefined {
     const cell = this.cells.get(key);
-    if (cell === undefined) return undefined;
+    return cell === undefined ? undefined : this.addressOf(cell);
+  }
+
+  private addressOf(cell: WorkbookCell): SimpleCellAddress | undefined {
     const sheet = this.sheetIdByName.get(cell.ref.sheet);
     return sheet === undefined ? undefined : { sheet, row: cell.ref.row - 1, col: cell.ref.col - 1 };
   }
 
-  /** HF precedents of the formula in `key`, names resolved to their ranges. Empty for value cells. */
-  private targets(key: CellKey): readonly (SimpleCellAddress | SimpleCellRange)[] {
-    const cached = this.targetCache.get(key);
+  /** `direct` by cell id. */
+  private directIds(id: number): readonly number[] {
+    const targets = this.targets(id);
+    if (targets.length === 0) return NONE;
+    const cached = this.directCache.get(id);
     if (cached !== undefined) return cached;
-    const address = this.hfAddress(key);
-    let targets: (SimpleCellAddress | SimpleCellRange)[] = [];
-    if (address !== undefined && this.hf.doesCellHaveFormula(address)) {
-      targets = this.hf.getCellPrecedents(address).filter((t) => (isRange(t) ? t.start : t).sheet >= 0);
-      targets.push(...this.namedTargets(address));
+    const found = new Set<number>();
+    for (const target of targets) {
+      if (typeof target === "number") {
+        if (target !== id) found.add(target);
+      } else {
+        for (const cell of this.idsIn(target)) if (cell !== id) found.add(cell);
+      }
     }
-    this.targetCache.set(key, targets);
+    const result = [...found];
+    this.directCache.set(id, result);
+    return result;
+  }
+
+  /** HF precedents of the formula cell `id`, names resolved to their ranges. Empty for value cells. */
+  private targets(id: number): readonly Target[] {
+    if (id < 0) return NO_TARGETS;
+    const cached = this.targetCache.get(id);
+    if (cached !== undefined) return cached;
+    const cell = this.cells.cellOf(id);
+    const address = cell.formula === undefined ? undefined : this.addressOf(cell);
+    if (address === undefined || !this.hf.doesCellHaveFormula(address)) return NO_TARGETS;
+    const targets: Target[] = [];
+    const add = (target: SimpleCellAddress | SimpleCellRange): void => {
+      const one = this.target(target);
+      if (one !== undefined) targets.push(one);
+    };
+    for (const target of this.hf.getCellPrecedents(address)) if ((isRange(target) ? target.start : target).sheet >= 0) add(target);
+    this.namedTargets(address).forEach(add);
+    this.targetCache.set(id, targets);
     return targets;
   }
 
-  private countReaders(): Map<CellKey, number> {
-    const counts = new Map<CellKey, number>();
+  /** A precedent as the graph keeps it; `undefined` for a single cell the workbook stores nothing in. */
+  private target(target: SimpleCellAddress | SimpleCellRange): Target | undefined {
+    if (!isRange(target)) {
+      const position = this.positionById.get(target.sheet);
+      const id = position === undefined ? -1 : this.cells.idAt(position, target.row, target.col);
+      return id < 0 ? undefined : id;
+    }
+    const { start, end } = target;
+    const text = `${start.sheet}:${start.row}:${start.col}:${end.row}:${end.col}`;
+    let range = this.ranges.get(text);
+    if (range === undefined) {
+      range = { sheet: start.sheet, r1: start.row, c1: start.col, r2: end.row, c2: end.col, ids: undefined };
+      this.ranges.set(text, range);
+    }
+    return range;
+  }
+
+  private idsIn(range: RangeTarget): readonly number[] {
+    if (range.ids === undefined) {
+      const position = this.positionById.get(range.sheet);
+      range.ids = position === undefined ? NONE : this.cells.inRange(position, range.r1, range.c1, range.r2, range.c2);
+    }
+    return range.ids;
+  }
+
+  private countReaders(): Uint32Array {
+    const counts = new Uint32Array(this.cells.size);
     /** `${sheet}:${col}` -> row -> net change in covering ranges at that row. */
     const events = new Map<string, Map<number, number>>();
-    for (const [formulaKey, cell] of this.cells) {
-      if (cell.formula === undefined) continue;
-      for (const target of this.targets(formulaKey)) {
-        if (!isRange(target)) {
-          for (const key of this.cellsIn(target)) if (key !== formulaKey) counts.set(key, (counts.get(key) ?? 0) + 1);
+    for (let formula = 0; formula < this.cells.size; formula++) {
+      if (this.cells.cellOf(formula).formula === undefined) continue;
+      for (const target of this.targets(formula)) {
+        if (typeof target === "number") {
+          if (target !== formula) counts[target]++;
           continue;
         }
-        const sheet = this.sheets.get(target.start.sheet);
-        if (sheet === undefined) continue;
-        const r1 = Math.max(0, Math.min(target.start.row, target.end.row));
-        const r2 = Math.min(sheet.maxRow, Math.max(target.start.row, target.end.row));
-        const c1 = Math.max(0, Math.min(target.start.col, target.end.col));
-        const c2 = Math.min(sheet.maxCol, Math.max(target.start.col, target.end.col));
+        const position = this.positionById.get(target.sheet);
+        if (position === undefined) continue;
+        const { maxRow, maxCol } = this.cells.extent(position);
+        const r1 = Math.max(0, Math.min(target.r1, target.r2));
+        const r2 = Math.min(maxRow, Math.max(target.r1, target.r2));
+        const c1 = Math.max(0, Math.min(target.c1, target.c2));
+        const c2 = Math.min(maxCol, Math.max(target.c1, target.c2));
         for (let col = c1; col <= c2 && r1 <= r2; col++) {
-          const id = `${target.start.sheet}:${col}`;
-          let column = events.get(id);
+          const at = `${position}:${col}`;
+          let column = events.get(at);
           if (column === undefined) {
             column = new Map();
-            events.set(id, column);
+            events.set(at, column);
           }
           column.set(r1, (column.get(r1) ?? 0) + 1);
           column.set(r2 + 1, (column.get(r2 + 1) ?? 0) - 1);
         }
       }
     }
-    for (const [id, column] of events) {
-      const [sheetId, col] = id.split(":").map(Number);
-      const sheet = this.sheets.get(sheetId);
-      if (sheet === undefined) continue;
+    for (const [at, column] of events) {
+      const [position, col] = at.split(":").map(Number);
       const rows = [...column.keys()].sort((a, b) => a - b);
       let open = 0;
       for (let i = 0; i < rows.length - 1; i++) {
         open += column.get(rows[i]) ?? 0;
         if (open <= 0) continue;
-        for (const key of sheet.grid.inRange(rows[i], col, rows[i + 1] - 1, col)) counts.set(key, (counts.get(key) ?? 0) + open);
+        for (const id of this.cells.inRange(position, rows[i], col, rows[i + 1] - 1, col)) counts[id] += open;
       }
     }
     return counts;
@@ -292,21 +414,6 @@ export class WorkbookGraph {
       if (parsed !== undefined) targets.push(parsed);
     }
     return targets;
-  }
-
-  private cellsIn(target: SimpleCellAddress | SimpleCellRange): readonly CellKey[] {
-    if (!isRange(target)) {
-      const sheet = this.sheets.get(target.sheet);
-      const key = sheet?.grid.get(target.row, target.col);
-      return key === undefined ? [] : [key];
-    }
-    const { start, end } = target;
-    const cacheKey = `${start.sheet}:${start.row}:${start.col}:${end.row}:${end.col}`;
-    const cached = this.rangeCache.get(cacheKey);
-    if (cached !== undefined) return cached;
-    const result = this.sheets.get(start.sheet)?.grid.inRange(start.row, start.col, end.row, end.col) ?? [];
-    this.rangeCache.set(cacheKey, result);
-    return result;
   }
 
   private parseAddress(text: string, contextSheet: number): SimpleCellAddress | undefined {

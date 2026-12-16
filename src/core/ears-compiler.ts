@@ -29,9 +29,9 @@
  * Pure: no I/O, no randomness outside fast-check arbitraries, no clock.
  */
 import * as fc from "fast-check";
+import { type CellIndex, cellIndexOf } from "./cell-index";
 import type {
   CellKey,
-  CellRef,
   CellTrustEntry,
   ComparisonOp,
   EarsOperand,
@@ -117,8 +117,8 @@ function formatNumber(value: number): string {
 interface ModelIndex {
   /** Lowercase sheet name -> model spelling. */
   readonly sheets: ReadonlyMap<string, string>;
-  /** `${modelSheet}!${ADDRESS}` -> the model's CellRef. */
-  readonly cells: ReadonlyMap<string, CellRef>;
+  /** The model's cells, shared with every other module that looks cells up. */
+  readonly cells: CellIndex;
   /** Lowercase defined name -> model NamedRange. */
   readonly names: ReadonlyMap<string, NamedRange>;
   readonly ledger: ReadonlyMap<CellKey, CellTrustEntry>;
@@ -147,11 +147,9 @@ function indexOf(model: WorkbookModel, ledger: readonly CellTrustEntry[]): Model
 
 function buildIndex(model: WorkbookModel, ledger: readonly CellTrustEntry[]): ModelIndex {
   const sheets = new Map<string, string>();
-  const cells = new Map<string, CellRef>();
   for (const sheet of model.sheets) {
     const lower = sheet.name.toLowerCase();
     if (!sheets.has(lower)) sheets.set(lower, sheet.name);
-    for (const cell of sheet.cells) cells.set(`${cell.ref.sheet}!${cell.ref.address}`, cell.ref);
   }
   const names = new Map<string, NamedRange>();
   for (const named of model.namedRanges) {
@@ -160,7 +158,7 @@ function buildIndex(model: WorkbookModel, ledger: readonly CellTrustEntry[]): Mo
   }
   const byKey = new Map<CellKey, CellTrustEntry>();
   for (const entry of ledger) byKey.set(`${entry.ref.sheet}!${entry.ref.address}`, entry);
-  return { sheets, cells, names, ledger: byKey };
+  return { sheets, cells: cellIndexOf(model), names, ledger: byKey };
 }
 
 // ---------------------------------------------------------------------------
@@ -336,7 +334,7 @@ class RuleParser {
     if (sheet === undefined) {
       throw new EarsSyntaxError(start, `Unknown sheet "${sheetText}": the workbook has no sheet with that name.`);
     }
-    const ref = this.index.cells.get(`${sheet}!${address}`);
+    const ref = this.index.cells.get(`${sheet}!${address}`)?.ref;
     if (ref === undefined) {
       throw new EarsSyntaxError(
         start,

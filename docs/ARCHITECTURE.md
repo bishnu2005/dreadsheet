@@ -45,8 +45,8 @@ does not load or run it: it loads on hover, focus, or a drag, or when a workbook
 to load is reported on the start page.
 
 - **Requests run one at a time.** The worker chains requests (`LOAD_WORKBOOK`, `COMPILE_RULES`,
-  `RUN_FUZZ`, `VERIFY_PATCH`, `EXPORT_XLSX`, `EXPORT_EDITED`, `SET_CELLS`, `REBASE`) on a promise
-  queue, so a load or an edit never changes engine state under a running audit.
+  `RUN_FUZZ`, `VERIFY_PATCH`, `KEEP_CHECKING`, `EXPORT_XLSX`, `EXPORT_EDITED`, `SET_CELLS`, `REBASE`,
+  `COMPARE`) on a promise queue, so a load or an edit never changes engine state under a running audit.
 - **Cancel skips the queue.** `CANCEL_RUN` marks the target request. Audits check it between rules,
   verifications and exports between stages (`isCancelled`), and they yield to the event loop there
   (`yieldControl`) so the cancel message can arrive.
@@ -158,6 +158,10 @@ HyperFormula instance then).
   a combined guard in the same formula (`refine`), or a guard where it starts when that is a cell the
   formula reads (`prerequisiteFor`, verified first). After a fix verifies, every failing cell it can
   change is tested again with all verified fixes in place; a cell that still breaks gets a follow-up fix.
+- **Keep checking (P1-2):** a check the clock stops is reported as a `CutShort` (cell, tests done, tests
+  planned), not as a failure. `KEEP_CHECKING` continues the same re-tests from where they stopped, without
+  the 15 s stage limit, until `MIN_HELD_RUNS` tests held or one fails; `VERIFY_PATCH` and `RUN_FUZZ` take
+  `patient: true` for the same reason. It works in 400 ms slices, so Stop takes effect within a test.
 - **Export:** the verified fixes and any edits are written with ExcelJS; the written bytes are loaded
   again and every audited rule is fuzzed again with the audit's seed and runs. The file is named
   `.verified.xlsx`, `.patched.xlsx` (parity warning only), or `.partially-patched.xlsx` from what that
@@ -213,6 +217,29 @@ source package before the ExcelJS load, and the exporter puts them back into the
 same parts, part relationships, content types, and list order, with the relationship type and
 namespace copied from the source (`tests/unit/external-links.test.ts`).
 
+## Finding links to other workbooks
+
+`src/core/link-finder.ts` (`findExternalLinks`) reads the package XML, not the ExcelJS model, because
+ExcelJS drops most of the places a link can hide. It resolves `[N]` through `<externalReferences>` and
+reports, per linked file, every formula (shared formulas expanded, equal neighbours merged into a range),
+defined name (hidden included), chart, data validation and conditional formatting rule (classic and
+`x14`), and the rarer places listed in `KNOWN_LIMITATIONS.md`. Links Excel no longer lists under Edit
+Links, such as a leftover part, are reported too. The load sends the report with the workbook; a failure
+to read links never fails a load. Read-only: nothing is rewritten, and the other file is never opened.
+
+## Comparing two workbooks
+
+`COMPARE` takes a second file, reads it with the same reader (`readWorkbookContent`, no HyperFormula
+instance), and compares it with the open workbook, edits included (`src/core/workbook-diff.ts`):
+
+1. Sheets pair by name, then by how much of their content matches, so a rename is followed.
+2. Columns pair by content, then `row-align.ts` aligns rows by row hashes: equal ends, hashes that occur
+   once in both, the same with values ignored, and a best-match pass over what is left.
+3. Each formula of the first version is rewritten to where its references went (`placedFormula`,
+   `renameSheets` in `patch-family.ts`), as Excel does when rows, columns, or sheet names move, and only
+   then compared. A shifted copy is not a change; a reference to a deleted row is.
+4. The same change down a column is one entry. Defined names are compared the same way.
+
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every push and pull request. A guard job
@@ -239,6 +266,21 @@ in Node 26 on an Apple-silicon laptop with the same `Session` code the worker ru
 | Download | 9.1 s | `06-mega-scale-350k.verified.xlsx`, 12 of 12 rules, 20,000 of 20,000 copies |
 | Re-audit of the download (new session) | 37.6 s | 12 of 12 hold; the consolidation rules ran 200 to 421 of 10,000 planned tests |
 
-The JS heap held about 350 MB after load (after GC) and rose to about 2.5 GB of allocated heap during
-verification; peak resident memory was 2.5 GB. Browser numbers for the same file, including the heap
-before and after closing its tab, are in the end-to-end report.
+In that 2026-12-05 run the JS heap held about 350 MB after load (after GC) and rose to about 2.5 GB during
+verification. The worker heap in Chrome, production build on a Windows desktop, before and after the
+Phase 1B memory work (2026-12-16; peaks over five runs each, taken in turn; held figures from the two of
+them with a forced collection after each stage):
+
+| | Before (Phase 1A build) | After |
+| --- | --- | --- |
+| Peak over load, audit, and Verify all | 798 to 807 MB | 439 to 631 MB |
+| Held after load, after a forced collection | 170 MB | 84 MB |
+| Held after Verify all, after a forced collection | 251 MB | 125 MB |
+
+The peak follows Chrome's garbage collector, so it moves from run to run on the same build (the old build
+also gave one run at 686 MB and, on 2026-12-11, runs at 1,118 to 1,195 MB). The held figures were the same in both runs.
+
+What keeps it down: `src/core/cell-index.ts` is the one per-cell index of a model (typed arrays, about
+3 bytes a cell), shared by the fuzz engine, the patch verifier, the rule compiler, and the worker's
+precedent graph, which work on cell ids and build key strings only when asked for one; and
+`trimDependentLists` (`hf-parity.ts`) cuts HyperFormula's per-cell dependent lists to their length.

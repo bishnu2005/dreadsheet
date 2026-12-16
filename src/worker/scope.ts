@@ -97,12 +97,12 @@ export function scopeModel(
   if (needed.size >= total * FULL_WORKBOOK_SHARE) {
     const formulas = full.model.formulaCount;
     let neededFormulas = 0;
-    for (const key of needed) if (graph.cells.get(key)?.formula !== undefined) neededFormulas++;
+    for (const id of needed.ids()) if (graph.cells.cellOf(id).formula !== undefined) neededFormulas++;
     if (neededFormulas >= formulas * FULL_WORKBOOK_SHARE) return { model: full.model, ledger: full.ledger, cells: total, partial: false };
   }
   const sheets = full.model.sheets.map((sheet) => ({
     ...sheet,
-    cells: sheet.cells.filter((cell) => needed.has(keyOf(cell.ref.sheet, cell.ref.address))),
+    cells: sheet.cells.filter((cell) => needed.hasCell(cell)),
   }));
   const ledger = full.ledger.filter((entry) => needed.has(keyOf(entry.ref.sheet, entry.ref.address)));
   return { model: { ...full.model, sheets }, ledger, cells: needed.size, partial: true };

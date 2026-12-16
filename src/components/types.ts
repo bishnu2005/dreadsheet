@@ -1,5 +1,6 @@
 /** UI-side view models. Everything in them comes from worker responses. */
 import type { CellKey, CellScalar, InstantScanReport, OmittedPart, VerificationReceipt } from "@/core/contracts";
+import type { LinkReport } from "@/core/link-finder";
 import type { CompiledRule, ExportCoverage, ResponseOf, RuleCoverage, RuleSpec } from "@/worker/protocol";
 import type { CellDisplayState } from "./audit-state";
 import type { WorkbookView } from "./workbook-view";
@@ -16,6 +17,8 @@ export interface WorkbookState {
   readonly view: WorkbookView;
   readonly scan: InstantScanReport;
   readonly coverage: RuleCoverage;
+  /** Links to other workbooks, as the file holds them; absent when they could not be read. */
+  readonly links?: LinkReport;
   readonly loadMs: number;
 }
 
@@ -71,6 +74,13 @@ export type VerifyState =
       readonly elapsedMs: number;
     }
   | { readonly status: "error"; readonly code: string; readonly message: string };
+
+/** "Keep checking" while it runs: the re-tests the time limit cut off. */
+export interface CheckingState {
+  readonly requestId: string;
+  readonly stage?: StageState;
+  readonly cancelling?: boolean;
+}
 
 /** One export of the workbook with every verified patch, checked by re-loading the file. */
 export type ExportState =

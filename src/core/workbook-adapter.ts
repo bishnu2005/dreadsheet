@@ -58,6 +58,7 @@ import {
   type WorkerErrorCode,
 } from "./contracts";
 import { omittedPartsWarning } from "./export-loss";
+import { definedNamesOf } from "./package-xml";
 import { buildEvaluatedInstance, type HfInstance } from "./hf-parity";
 import {
   DAMAGED_DATA,
@@ -73,6 +74,7 @@ import {
 import { describeFinding } from "./preflight-scanner";
 import { normalizeScalar } from "./scalar";
 import { sha256Hex } from "./sha256";
+import type { DiffSource } from "./workbook-diff";
 import { buildLedger } from "./trust-ledger";
 import { countNonEmptyCells, excelJsBytes, openPackage, type PackageIndex } from "./workbook-census";
 import { byteSignature, LOAD_MESSAGES, looksLikeText, ole2Message, zipMessage } from "./workbook-signature";
@@ -294,6 +296,47 @@ export async function loadWorkbook(
   fileName: string,
   options: LoadOptions = {},
 ): Promise<LoadResult | LoadError> {
+  const parsed = await parseWorkbook(bytes, fileName, options);
+  if ("code" in parsed) return parsed;
+  const { workbook, pkg, view } = parsed;
+  const byteLength = bytes.byteLength;
+  try {
+    return await modelFromWorkbook(workbook, pkg, bytes, fileName, byteLength, options);
+  } catch (error) {
+    // Input errors are returned, never thrown. Only a failure while reading what ExcelJS parsed
+    // (a part it accepted but left half-built) is the file's fault. A failure in DreadSheet's own
+    // steps after that is reported as DreadSheet's, never as "not a valid .xlsx workbook".
+    if (error instanceof WorkbookReadError) return parseFailed(LOAD_MESSAGES.unreadableWorkbook);
+    if (error instanceof EngineBuildError) return { code: "ENGINE_FAILED", message: error.message };
+    if (isOutOfMemory(error)) return tooLargeToUnpack(fileName, byteLength, readCentralDirectory(view)?.expandedBytes);
+    return internalFailure(fileName, "check", error);
+  }
+}
+
+/**
+ * The sheets and defined names of a workbook as the file stores them, read with every check of `loadWorkbook` but
+ * without the formula engine: the second file of a diff (`workbook-diff.ts`). Never mutates `bytes`.
+ */
+export async function readWorkbookContent(bytes: ArrayBuffer | Uint8Array, fileName: string): Promise<DiffSource | LoadError> {
+  const parsed = await parseWorkbook(bytes, fileName, {});
+  if ("code" in parsed) return parsed;
+  try {
+    const read = readSheets(parsed.workbook, fileName, []);
+    if ("code" in read) return read;
+    return { fileName, sheets: read.sheets, names: await definedNamesOf(parsed.pkg.zip) };
+  } catch (error) {
+    if (error instanceof WorkbookReadError) return parseFailed(LOAD_MESSAGES.unreadableWorkbook);
+    if (isOutOfMemory(error)) return tooLargeToUnpack(fileName, bytes.byteLength, readCentralDirectory(parsed.view)?.expandedBytes);
+    return internalFailure(fileName, "read", error);
+  }
+}
+
+/** Steps 1 to 5: what the bytes are, the zip-bomb and upload limits, then ExcelJS's parse. */
+async function parseWorkbook(
+  bytes: ArrayBuffer | Uint8Array,
+  fileName: string,
+  options: LoadOptions,
+): Promise<{ readonly workbook: ExcelJS.Workbook; readonly pkg: PackageIndex; readonly view: Uint8Array } | LoadError> {
   options.onStage?.(LOAD_STAGES[0], 0);
   if (/\.xlsm$/i.test(fileName.trim())) return parseFailed(LOAD_MESSAGES.xlsm);
   const byteLength = bytes.byteLength;
@@ -330,18 +373,7 @@ export async function loadWorkbook(
   } catch (error) {
     return readFailure(error, fileName, view, pkg);
   }
-
-  try {
-    return await modelFromWorkbook(workbook, pkg, bytes, fileName, byteLength, options);
-  } catch (error) {
-    // Input errors are returned, never thrown. Only a failure while reading what ExcelJS parsed
-    // (a part it accepted but left half-built) is the file's fault. A failure in DreadSheet's own
-    // steps after that is reported as DreadSheet's, never as "not a valid .xlsx workbook".
-    if (error instanceof WorkbookReadError) return parseFailed(LOAD_MESSAGES.unreadableWorkbook);
-    if (error instanceof EngineBuildError) return { code: "ENGINE_FAILED", message: error.message };
-    if (isOutOfMemory(error)) return tooLargeToUnpack(fileName, byteLength, readCentralDirectory(view)?.expandedBytes);
-    return internalFailure(fileName, "check", error);
-  }
+  return { workbook, pkg, view };
 }
 
 /**
@@ -401,14 +433,36 @@ async function modelFromWorkbook(
   options: LoadOptions,
 ): Promise<LoadResult | LoadError> {
   const warnings: WorkbookWarning[] = [];
+  const read = readSheets(workbook, fileName, warnings);
+  if ("code" in read) return read;
+  const { sheets, nonEmptyCellCount, formulaCount } = read;
+  let date1904 = false;
+  let namedRanges: NamedRange[];
+  try {
+    // A zip without a usable workbook part can load in ExcelJS with no properties at all.
+    date1904 = workbook.properties?.date1904 === true;
+    namedRanges = readNamedRanges(workbook);
+  } catch (error) {
+    throw new WorkbookReadError(errorMessage(error));
+  }
+  return modelFromSheets(sheets, namedRanges, nonEmptyCellCount, formulaCount, date1904, warnings, pkg, bytes, fileName, byteLength, options);
+}
+
+interface ReadSheets {
+  readonly sheets: WorkbookSheet[];
+  readonly nonEmptyCellCount: number;
+  readonly formulaCount: number;
+}
+
+/**
+ * Every worksheet ExcelJS parsed, with the sheet and cell limits checked again while reading. A throw means the
+ * file's content is at fault (WorkbookReadError); a cell that cannot be read is a warning instead.
+ */
+function readSheets(workbook: ExcelJS.Workbook, fileName: string, warnings: WorkbookWarning[]): ReadSheets | LoadError {
   const sheets: WorkbookSheet[] = [];
   let nonEmptyCellCount = 0;
   let formulaCount = 0;
   let overLimit = false;
-  let date1904 = false;
-  let namedRanges: NamedRange[];
-
-  // Reading what ExcelJS parsed: a throw here means the file's content is at fault.
   try {
     const worksheets = workbook.worksheets;
     if (worksheets.length > MAX_SHEETS) return tooManySheets(fileName, worksheets.length);
@@ -441,12 +495,25 @@ async function modelFromWorkbook(
         ...(columnWidths.length > 0 ? { columnWidths } : {}),
       });
     }
-    // A zip without a usable workbook part can load in ExcelJS with no properties at all.
-    date1904 = workbook.properties?.date1904 === true;
-    namedRanges = readNamedRanges(workbook);
   } catch (error) {
     throw new WorkbookReadError(errorMessage(error));
   }
+  return { sheets, nonEmptyCellCount, formulaCount };
+}
+
+async function modelFromSheets(
+  sheets: WorkbookSheet[],
+  namedRanges: NamedRange[],
+  nonEmptyCellCount: number,
+  formulaCount: number,
+  date1904: boolean,
+  warnings: WorkbookWarning[],
+  pkg: PackageIndex,
+  bytes: ArrayBuffer | Uint8Array,
+  fileName: string,
+  byteLength: number,
+  options: LoadOptions,
+): Promise<LoadResult | LoadError> {
   // Before the HF_Instance exists, so a failed digest (INTERNAL) leaves nothing to destroy.
   const sha256 = await sha256Hex(bytes);
 

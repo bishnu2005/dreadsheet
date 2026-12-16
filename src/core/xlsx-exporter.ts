@@ -20,6 +20,7 @@
  */
 import * as ExcelJS from "exceljs";
 import JSZip from "jszip";
+import { cellIndexOf } from "./cell-index";
 import type {
   CellKey,
   CellRef,
@@ -137,8 +138,7 @@ function checkPatches(
       `The supplied bytes (SHA-256 ${sourceSha256}) are not ${model.fileName} as loaded (SHA-256 ${model.sha256}).`,
     );
   }
-  const cells = new Map<CellKey, WorkbookCell>();
-  for (const sheet of model.sheets) for (const cell of sheet.cells) cells.set(cellKey(cell), cell);
+  const cells = cellIndexOf(model);
 
   const checked: CheckedPatch[] = [];
   /** Cell -> the patch (id and position in `patches`) that writes it. */

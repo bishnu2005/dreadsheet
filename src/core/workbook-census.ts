@@ -143,7 +143,7 @@ const CELL_ADDRESS = /(?:^|\s)r\s*=\s*(["'])\$?([A-Za-z]{1,3})\$?(\d+)\1/;
 const RANGE_TEXT = /^\$?([A-Za-z]{1,3})\$?(\d+)(?::\$?([A-Za-z]{1,3})\$?(\d+))?$/;
 
 /** An attribute's value, in double or single quotes (XML allows both). */
-function attribute(attributes: string, name: string): string | undefined {
+export function attribute(attributes: string, name: string): string | undefined {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const match = new RegExp(`(?:^|\\s)${escaped}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`).exec(attributes);
   return match === null ? undefined : (match[1] ?? match[2]);
@@ -164,7 +164,7 @@ function stripSlash(name: string): string {
  * and ExcelJS strips a leading "/", so a name matches exactly first and then
  * case-insensitively. Names are returned as stored, without a leading "/".
  */
-class PartIndex {
+export class PartIndex {
   private readonly exact = new Map<string, string>();
   private readonly folded = new Map<string, string>();
 
@@ -201,14 +201,14 @@ class PartIndex {
   }
 }
 
-interface Relationship {
+export interface Relationship {
   readonly id: string;
   readonly type: string;
   readonly target: string;
   readonly external: boolean;
 }
 
-function relationships(xml: string): Relationship[] {
+export function relationships(xml: string): Relationship[] {
   const found: Relationship[] = [];
   for (const [, attributes] of xml.matchAll(RELATIONSHIP_ELEMENT)) {
     const id = attribute(attributes, "Id");
@@ -221,7 +221,7 @@ function relationships(xml: string): Relationship[] {
 }
 
 /** Relationship types end the same way in the transitional and strict namespaces. */
-function isType(relationship: Relationship, suffix: string): boolean {
+export function isType(relationship: Relationship, suffix: string): boolean {
   return !relationship.external && relationship.type.endsWith(suffix);
 }
 
@@ -230,7 +230,7 @@ function isType(relationship: Relationship, suffix: string): boolean {
  * source part, or to the package root when it starts with "/". `source` is
  * "" for the package's own relationships (`_rels/.rels`).
  */
-function resolveTarget(source: string, target: string): string {
+export function resolveTarget(source: string, target: string): string {
   const trimmed = target.trim();
   const segments = trimmed.startsWith("/") ? [] : source.split("/").slice(0, -1);
   for (const segment of trimmed.split("/")) {
@@ -242,7 +242,7 @@ function resolveTarget(source: string, target: string): string {
 }
 
 /** `xl/workbook.xml` -> `xl/_rels/workbook.xml.rels`; "" (the package) -> `_rels/.rels`. */
-function relsPartOf(part: string): string {
+export function relsPartOf(part: string): string {
   const slash = part.lastIndexOf("/");
   return `${part.slice(0, slash + 1)}_rels/${part.slice(slash + 1)}.rels`;
 }
@@ -288,7 +288,7 @@ function rootElement(xml: string): string | undefined {
  * The workbook part: the officeDocument target of `_rels/.rels` when that
  * part is a SpreadsheetML workbook, else `xl/workbook.xml` in any case.
  */
-async function findWorkbook(parts: PartIndex, rootRels: readonly Relationship[]): Promise<{ part: string; xml: string } | undefined> {
+export async function findWorkbook(parts: PartIndex, rootRels: readonly Relationship[]): Promise<{ part: string; xml: string } | undefined> {
   for (const relationship of rootRels) {
     if (!isType(relationship, "/officeDocument")) continue;
     const part = parts.find(resolveTarget("", relationship.target));

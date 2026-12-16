@@ -117,8 +117,14 @@ export class DreadsheetWorkerClient {
     return this.send({ type: "COMPILE_RULES", rules }, "RULES_COMPILED").promise;
   }
 
-  fuzz(seed: number, numRuns: number, rules: readonly RuleSpec[], onProgress: (progress: Progress) => void): Running<ResponseOf<"FUZZ_DONE">> {
-    return this.send({ type: "RUN_FUZZ", seed, numRuns, rules }, "FUZZ_DONE", [], onProgress);
+  fuzz(
+    seed: number,
+    numRuns: number,
+    rules: readonly RuleSpec[],
+    onProgress: (progress: Progress) => void,
+    options: { readonly patient?: boolean } = {},
+  ): Running<ResponseOf<"FUZZ_DONE">> {
+    return this.send({ type: "RUN_FUZZ", seed, numRuns, rules, ...options }, "FUZZ_DONE", [], onProgress);
   }
 
   /** Asks the worker to stop a running audit, verification, or export at its next checkpoint. */
@@ -128,8 +134,17 @@ export class DreadsheetWorkerClient {
     this.worker.postMessage({ type: "CANCEL_RUN", requestId, targetRequestId } satisfies WorkerRequestMessage);
   }
 
-  verify(patchId: string, onStage?: (progress: StageProgress) => void): Running<ResponseOf<"PATCH_VERIFIED">> {
-    return this.send({ type: "VERIFY_PATCH", patchId }, "PATCH_VERIFIED", [], undefined, onStage);
+  verify(
+    patchId: string,
+    onStage?: (progress: StageProgress) => void,
+    options: { readonly patient?: boolean } = {},
+  ): Running<ResponseOf<"PATCH_VERIFIED">> {
+    return this.send({ type: "VERIFY_PATCH", patchId, ...options }, "PATCH_VERIFIED", [], undefined, onStage);
+  }
+
+  /** Goes on with every re-test the time limit cut short. */
+  keepChecking(onStage?: (progress: StageProgress) => void): Running<ResponseOf<"CHECKED_MORE">> {
+    return this.send({ type: "KEEP_CHECKING" }, "CHECKED_MORE", [], undefined, onStage);
   }
 
   exportXlsx(patchIds: readonly string[], onStage?: (progress: StageProgress) => void): Running<ResponseOf<"XLSX_EXPORTED">> {
@@ -142,6 +157,11 @@ export class DreadsheetWorkerClient {
 
   setCells(inputs: readonly CellInput[]): Promise<ResponseOf<"CELLS_SET">> {
     return this.send({ type: "SET_CELLS", inputs }, "CELLS_SET").promise;
+  }
+
+  /** Compares this tab's workbook with another file; `bytes` is transferred. */
+  compare(fileName: string, bytes: ArrayBuffer, onStage?: (progress: StageProgress) => void): Running<ResponseOf<"COMPARED">> {
+    return this.send({ type: "COMPARE", fileName, bytes }, "COMPARED", [bytes], undefined, onStage);
   }
 
   rebase(): Promise<ResponseOf<"WORKBOOK_REBASED">> {

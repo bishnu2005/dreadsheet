@@ -1,15 +1,25 @@
 "use client";
 
-import { Check, Download, ListChecks, Minus, ShieldCheck, Square, TriangleAlert, X } from "lucide-react";
+import { Check, Download, ListChecks, Minus, ShieldCheck, Square, Timer, TriangleAlert, X } from "lucide-react";
 import type { ReactNode } from "react";
 import type { CellKey, PatchProposal, VerificationReceipt } from "@/core/contracts";
-import type { PatchCandidate } from "@/worker/protocol";
-import { type ExportReadiness, familyCoverageText, isVerified, nameRules, ruleIdsText, verifyFailureText, withOriginRules } from "../audit-state";
+import type { CutShort, PatchCandidate } from "@/worker/protocol";
+import {
+  cutShortText,
+  type ExportReadiness,
+  familyCoverageText,
+  interruptedRuleText,
+  isVerified,
+  nameRules,
+  ruleIdsText,
+  verifyFailureText,
+  withOriginRules,
+} from "../audit-state";
 import { omittedSentence } from "../download-gate";
 import { formatCount, formatMs, formatScalar } from "../format";
 import { DownloadAnyway, OmittedPartsList } from "../OmittedParts";
 import { cellTitle } from "../labels";
-import type { ExportState, FuzzResult, PatchCoverage, VerifyState } from "../types";
+import type { CheckingState, ExportState, FuzzResult, PatchCoverage, VerifyState } from "../types";
 import type { WorkbookView } from "../workbook-view";
 import { BUTTON_PRIMARY, BUTTON_SECONDARY, BUTTON_SMALL, HEADING } from "./ui";
 
@@ -36,6 +46,14 @@ interface Props {
   readonly onVerify: (patchId: string) => void;
   readonly onCancelVerify: (patchId: string) => void;
   readonly onVerifyAll: () => void;
+  /** Cells whose re-test the time limit (or Stop) cut off, in every verification so far (P1-2). */
+  readonly cutShort: readonly CutShort[];
+  /** "Keep checking" is running. */
+  readonly checking: CheckingState | undefined;
+  readonly onKeepChecking: () => void;
+  readonly onStopChecking: () => void;
+  /** Runs the audit again, with time for the rules its time limit stopped. */
+  readonly onKeepAuditing: () => void;
   /** Download pressed: downloads at once, or asks "Download anyway" first when the copy omits parts (P0-1). */
   readonly onExport: () => void;
   readonly onCancelExport: () => void;
@@ -155,6 +173,68 @@ function familyPhrase(candidate: PatchCandidate): string {
   return `${formatCount(family.cells)} copies of this formula in ${family.range}${blocks}`;
 }
 
+/**
+ * What the time limit left unfinished, and the button that goes on with it
+ * (P1-2): re-tests of cells other fixes may already cover, and fixes whose
+ * own verification stopped. Nothing here counts as fixed or as broken.
+ */
+function TimeLimitNotice(props: Props) {
+  const { view, checking, verifications } = props;
+  const nameOf = (key: CellKey): string => `${cellTitle(view, key)} (${key})`;
+  const lines = cutShortText(
+    props.cutShort.filter((cut) => !props.fixedSubjects.has(cut.subject)),
+    nameOf,
+  );
+  const stopped = (props.result?.candidates ?? []).flatMap((entry) => {
+    const states = [entry.patch, entry.singlePatch].map((patch) => (patch === undefined ? undefined : verifications.get(patch.patchId)));
+    if (verifiedOf(entry, verifications) !== undefined) return [];
+    const state = states.find((candidate) => candidate?.status === "error" && candidate.code === "INTERRUPTED");
+    return state?.status === "error" ? [`${nameOf(entry.subjectKey)}: ${state.message}`] : [];
+  });
+  if (lines.length + stopped.length === 0 && checking === undefined) return null;
+  return (
+    <div className="ds-warning space-y-1.5 px-2 py-1.5 text-xs font-semibold" data-testid="time-limit">
+      {[...lines, ...stopped].map((line) => (
+        <p key={line}>{line}</p>
+      ))}
+      {checking === undefined ? (
+        <button type="button" onClick={props.onKeepChecking} disabled={props.busy} aria-describedby={props.busy ? "patch-busy" : undefined} className={BUTTON_SECONDARY}>
+          <Timer size={14} aria-hidden />
+          Keep checking
+        </button>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2">
+          <span role="status">{checking.stage?.stage ?? "Checking more inputs"}</span>
+          <button type="button" onClick={props.onStopChecking} disabled={checking.cancelling === true} className={BUTTON_SMALL}>
+            <Square size={10} aria-hidden /> {checking.cancelling === true ? "Stopping" : "Stop"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Rules the audit's own time limit stopped before enough tests ran: not a pass, and not a problem found. */
+function UnfinishedRules(props: Props) {
+  const { result } = props;
+  const rows = (result?.outcomes ?? []).flatMap((outcome) => (outcome.kind === "interrupted" ? [outcome] : []));
+  if (result === undefined || rows.length === 0) return null;
+  return (
+    <div className="ds-warning space-y-1.5 px-2 py-1.5 text-xs font-semibold" data-testid="unfinished-rules">
+      {rows.map((outcome) => (
+        <p key={outcome.ruleId}>
+          {interruptedRuleText(outcome.runsCompleted, result.numRuns)}: “{props.sentenceOf(outcome.ruleId) ?? outcome.ruleId}”. This is not a pass.
+        </p>
+      ))}
+      <button type="button" onClick={props.onKeepAuditing} disabled={props.busy} className={BUTTON_SECONDARY}>
+        <Timer size={14} aria-hidden />
+        Keep checking {rows.length === 1 ? "this rule" : "these rules"}
+      </button>
+      <p className="text-pencil">This runs the stress test again without that time limit and clears the fixes verified so far.</p>
+    </div>
+  );
+}
+
 /** Fixed X of Y, the verdict badge, the broken cells, Verify all, and the one export button for the workbook. */
 function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
   const { view, result, coverage, exportState, verifications, readiness, candidate: active } = props;
@@ -213,6 +293,9 @@ function Coverage(props: Props & { readonly coverage: PatchCoverage }) {
           <p>The download is named {fileName}, not .verified.xlsx.</p>
         </div>
       ) : null}
+
+      <TimeLimitNotice {...props} />
+      <UnfinishedRules {...props} />
 
       {candidates.length > 0 ? (
         <ul className="divide-y divide-grid border-y-2 border-ink">
@@ -418,7 +501,12 @@ export default function PatchPanel(props: Props) {
     return <p className="text-sm font-semibold">Run a stress test first to generate verified fixes.</p>;
   }
   if (coverage === undefined || coverage.failures === 0) {
-    return <p className="text-sm font-semibold">No rule broke, so there is nothing to fix.</p>;
+    return (
+      <div className="space-y-2.5">
+        <p className="text-sm font-semibold">No rule broke, so there is nothing to fix.</p>
+        <UnfinishedRules {...props} />
+      </div>
+    );
   }
 
   return (

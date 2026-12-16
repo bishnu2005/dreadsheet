@@ -24,8 +24,8 @@ export const CAPABILITIES: readonly Capability[] = [
     title: "Structural Scan",
     summary: "Loops, merged cells, and lost leading zeros, on open.",
     tabLabel: "Structural Scan",
-    tip: "Finds circular references, merged cells that break sorting and lookups, and ID columns that lost their leading zeros. It runs the moment the file opens.",
-    tabTip: "Circular loops, merged cells inside tables, and IDs that lost leading zeros, found when the file opens.",
+    tip: "Finds circular references, merged cells that break sorting and lookups, ID columns that lost their leading zeros, and links to other workbooks. It runs the moment the file opens.",
+    tabTip: "Circular loops, merged cells inside tables, IDs that lost leading zeros, and links to other workbooks, found when the file opens.",
     fx: "=SCAN(loops, merged cells, leading zeros)",
   },
   {

@@ -2,10 +2,77 @@
 
 Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 
+## Phase 1B: RAM diet, Diff, Phantom Links, Keep checking (2026-12-16, `docs/ROADMAP.md`)
+
+Branch `feat/phase-1b`, cut from `feat/phase-0-1a`. `main` is untouched and nothing is pushed. Deferred
+items stay deferred (Bloat X-ray, link breaker, worker hibernation, all of Phase 2).
+
+- **RAM diet (item 3):** `pristine` was not a duplicate: it is the same object as the loaded model. The
+  two real retainers were (1) per-cell indexes keyed by strings, built separately by the fuzz engine,
+  the patch verifier, the rule compiler, and the precedent graph, plus one object per detected input,
+  and (2) HyperFormula's dependent lists, which reserve room for 17 entries and mostly hold one. Now
+  `src/core/cell-index.ts` keeps one typed-array index per model (about 3 bytes a cell),
+  `src/worker/graph.ts` and `src/worker/inputs.ts` work on cell ids, and `trimDependentLists` in
+  `hf-parity.ts` cuts the lists to length.
+- **Heap on the 350k workbook** (Chrome, production build, `wallClock` budget, worker heap sampled over the
+  DevTools protocol, old and new builds run in turn on the same machine):
+  | Run | Phase 1A build: peak | Phase 1B build: peak |
+  | --- | --- | --- |
+  | Natural collection, 3 runs each | 807, 804, 805 MB | 631, 504, 494 MB |
+  | Forced collection between stages, 2 runs each | 798, 799 MB | 442, 439 MB |
+  | Held after load / audit / Verify all (forced) | 170 / 248 / 251 MB | 84 / 105 / 125 MB |
+
+  Outside the pairs: the 1B build also peaked at 637 MB, the 1A build at 686 MB, and the 1A build at
+  1,118-1,195 MB on 2026-12-11. The peak follows Chrome's collector, so judge by repeated runs or by
+  the held figures, never by one run. Every 1B run ended at 12/12 after one press of Keep checking
+  (about 15 s); Verify all alone proves 8/12 on this machine, and the 1A build stops there. At a measured
+  4.45x slowdown (a CPU cap on Chrome's renderer processes, since DevTools throttling does not slow
+  workers): "Checked 36 of 10,000 inputs before the time limit", then 12/12 after 138 s, peak 365 MB.
+  Comparing the 350k workbook with a second copy of itself: 2.7 s, peak 478 MB. 0 CSP violations and 0
+  console errors in all runs.
+- **Keep checking (P1-2, item 6):** a re-test the clock stops is a `CutShort` (cell, tests done, tests
+  planned), shown in Patch & Export as "Checked N of 10,000 inputs before the time limit: …" with a Keep
+  checking button. `KEEP_CHECKING` goes on from the test it stopped at until 200 tests held
+  (`MIN_HELD_RUNS`, the same bar as before; it does not run all 10,000), at most 10 minutes a check, and
+  Stop keeps the tests made. Rules the audit could not finish get the same button.
+  `tests/unit/keep-checking.test.ts` (7).
+- **Phantom Links Finder (item 5):** pure `src/core/link-finder.ts` and `package-xml.ts` read the package
+  XML (ExcelJS drops most places a link hides). Formulas, defined names with hidden ones, charts, data
+  validation, conditional formatting, also sparklines, shapes, form controls, tables, and pivot
+  sources. Shown in Structural Scan (`LinksSection.tsx`). `tests/unit/link-finder.test.ts` (17): three
+  planted fixtures, each compared with the exact list, so a missed or an extra place fails.
+- **Diff (item 4):** pure `src/core/workbook-diff.ts` and `row-align.ts`; `placedFormula` and
+  `renameSheets` in `patch-family.ts` move each old formula to where its references went before
+  comparing. Worker request `COMPARE`; toolbar button Compare; `DiffView.tsx` takes the workbook area
+  until it is closed or an audit starts. Edits in the open workbook are part of the comparison.
+  `tests/unit/workbook-diff.test.ts` (5 pairs, exact output, plus the reverse direction and external
+  references) and `tests/unit/diff-text.test.ts` (7).
+- **Found by the browser check and fixed:** a re-saved `[1]Rates!$B$2` came back as `'[1]Rates'!$B$2` and
+  was listed as a changed name; Re-check dropped the links list; Start audit ran hidden behind an open
+  comparison.
+- **Browser check** (headless Chrome 158 against `out/` with the `vercel.json` headers): the demo's one
+  planted link is listed, also after an edit and Re-check; a changed copy of the demo gives exactly the
+  planted changes ("1 sheet added and 2 rows added. 1 value and 24 formulas changed."), Swap sides,
+  click-to-cell, and a refused file work; 0 CSP violations, 0 console errors, 0 exceptions, 0 fetch/XHR,
+  0 off-origin requests.
+- **Done Gate (final code):**
+  all exit 0: `npm run typecheck` 5 s; `npm run lint` 20 s; `npm test` 44 files, 883 tests, 130.70 s;
+  `npm run test:props` 5 files, 12 tests, 19.09 s; `npm run test:hooks` 34/34, with the core boundary
+  scan; `npm run test:scale` 1 test, 280.70 s; `npm run build` 6 static routes. The browser check was run
+  again on that build and passed.
+- **Locked files:** `tests/properties/`, `fixtures/`, `tests/stress-workbooks/`, and
+  `tests/regression-workbooks/` are unchanged.
+- **Known limits** (`KNOWN_LIMITATIONS.md`): links built as text (`INDIRECT`) and `HYPERLINK` targets are
+  not found; Compare ignores formats, charts, and column widths; rewritten blocks over 250,000 row
+  pairs are paired in order.
+- **Still open for the owner (from 1A):** the placeholders in `src/components/site/storefront.ts`, the
+  refund window, and a lawyer's review of the legal pages.
+- **Next:** stop for the owner's review. Pushing `feat/phase-1b` and starting Phase 2 each need a go-ahead.
+
 ## Phase 1A: storefront, landing redesign, Try Demo (2026-12-10, `docs/ROADMAP.md`)
 
-Approved by the owner after Phase 0, with Phase 1 split into 1A and 1B. Only Phase 1A is done; RAM
-diet, Diff MVP, Phantom Links Finder, and P1-2 (Phase 1B) are not started.
+Approved by the owner after Phase 0, with Phase 1 split into 1A and 1B. Phase 1B
+(RAM diet, Diff MVP, Phantom Links Finder, P1-2) is the section above.
 
 - **Option (b):** `vitest.config.mts` has a `scale` project holding only
   `tests/unit/stress-06-mega-scale.test.ts`. `npm test` runs `--project=!scale`; `npm run test:scale`
@@ -104,7 +171,7 @@ diet, Diff MVP, Phantom Links Finder, and P1-2 (Phase 1B) are not started.
 - **Locked files:** against the original ZIP, `tests/properties/`, `tests/regression-workbooks/`,
   `fixtures/`, `tests/stress-workbooks/` 0 differ; 48 modified, 38 added, 3 deleted
   (`.kiro/hook-audit.log`, `scripts/copy-fixtures.mjs`, `SampleMenu.tsx`).
-- **Next:** the owner reviews Phase 1A. Phase 1B starts only on the owner's go-ahead.
+- **Next (done):** the owner reviewed Phase 1A and approved Phase 1B.
 
 ## Phase 0: fix and stabilize (2026-12-10, `docs/ROADMAP.md`)
 
