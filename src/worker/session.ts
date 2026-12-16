@@ -2819,7 +2819,7 @@ export class Session {
     this.proposals.clear();
     this.failedPatchIds.clear();
     this.cut.clear();
-    return { ...this.describe(next), elapsedMs: Math.round(now() - started) };
+    return { ...this.describe(next), editCount: this.edits.size, elapsedMs: Math.round(now() - started) };
   }
 
   /** `pristine` with every edit applied; formula cells an edit recalculated lose Excel's cached value. */

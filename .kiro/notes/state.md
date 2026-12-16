@@ -5,8 +5,9 @@ Updated after every task (tech.md rule 4). Read by the PreCompact hook.
 ## Phase 2 Core: PDF report, Batch, licence keys, launch prep (2026-12-16, `docs/ROADMAP.md`)
 
 Branch `feat/phase-2`, cut from `feat/phase-1b` at `9ca0295`. That commit was pushed on 2026-12-16 with the
-owner's go-ahead and passed CI (guard, checks, scale). `main` is untouched. Phase 2 Core is one local
-commit, not pushed: pushing it needs a go-ahead. The surgical export writer, Team tier, Office.js, Tauri,
+owner's go-ahead and passed CI (guard, checks, scale). `main` is untouched. Phase 2 Core (`b127e21`) was
+pushed on 2026-12-16 with the owner's go-ahead and passed CI: the scale job first failed in `npm ci`
+(exit 152, the test never started) and passed on a re-run of the same commit. The surgical export writer, Team tier, Office.js, Tauri,
 licence webhooks, and PPP pricing stay deferred.
 
 - **PDF Audit Sign-Off Report (item 1):** `src/report/` (model, text, writer, canvas painter), shown in
@@ -44,20 +45,25 @@ licence webhooks, and PPP pricing stay deferred.
   unproven (350k workbook; now in the PDF, the Batch table, and the CSV); the key form pushed the fixes
   down the panel (now behind "Enter licence key"); `/verify` and the start page's feature sections were
   wider than a 375 px screen.
-- **Found, not fixed (older than this phase):** after Re-check or an audit on an edited workbook,
-  `WorkbookView.editCount` is 0, so "Download edited copy" and the unsaved-edits warning go away although
-  the edits are still in the workbook (seen in Chrome).
+- **Edits after a re-check (older than this phase), fixed in a commit of its own:** after Re-check or an
+  audit on an edited workbook the page counted 0 edits, so "Download edited copy" and the unsaved warning
+  went away, and Undo left the edited value on screen while the worker had the file's. `WORKBOOK_REBASED`
+  carries `editCount`; `WorkbookView.rebased` keeps it and knows that its snapshot holds edits. The
+  unsaved warning (`hasUnsavedWork`) now ends when a downloaded file holds the edits: an edited copy, or a
+  fixed copy. `tests/unit/edit-history.test.ts` (4 new). Seen before and after in Chrome. Checks, all exit 0:
+  typecheck, lint, `test:hooks`, build, `npm test` 49 files, 947 tests, 177 s; `test:props` 12, 23 s.
 - **The live site** (`siteUrl`) still serves the build of 2026-12-10 from `main`, without a
   Content-Security-Policy header. `README.md` and `/verify` tell readers to look for that header, so they are
   true only once this branch is deployed.
 - **Done Gate (final code), all exit 0:** `npm run typecheck` 5 s; `npm run lint` 19 s; `npm test` 49 files,
   943 tests, 172 s; `npm run test:props` 5 files, 12 tests, 21 s; `npm run test:hooks` 4 s; `npm run build`.
-  `npm run test:scale` was not run here; it has its own CI job.
+  `npm run test:scale` 1 test, 286 s, run after the push.
 - **Locked files:** `tests/properties/`, `fixtures/`, `tests/stress-workbooks/`, and
   `tests/regression-workbooks/` are unchanged.
 - **Open for the owner:** seller name, contact email, governing law, and the three Paddle links in
   `storefront.ts`; the Paddle application; a lawyer's review; a backup of the signing key.
-- **Next:** wait for the owner: push `feat/phase-2`, and decide on the surgical export writer.
+- **Next:** wait for the owner: push the edit-count fix, decide when to merge into `main`, and decide on the
+  surgical export writer.
 
 ## Phase 1B: RAM diet, Diff, Phantom Links, Keep checking (2026-12-16, `docs/ROADMAP.md`)
 

@@ -26,6 +26,7 @@ import {
   type CellDisplayState,
   cellDisplayState,
   exportReadiness,
+  hasUnsavedWork,
   isVerified,
   type NarratorState,
   narrateState,
@@ -155,6 +156,9 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   /** A download waiting for "Download anyway" because the copy will not include parts of the workbook (P0-1). */
   const [confirming, setConfirming] = useState<DownloadKind | undefined>(undefined);
   const [downloaded, setDownloaded] = useState(false);
+  /** A file downloaded since the last edit holds every edit. `editSerial` counts edits, so one made during a download stays unsaved. */
+  const [editsSaved, setEditsSaved] = useState(false);
+  const editSerial = useRef(0);
   const historyRef = useRef<EditHistory>(EMPTY_HISTORY);
   const [canUndoRedo, setCanUndoRedo] = useState({ undo: false, redo: false });
   /** The view after every edit already applied; queued edits read `previous` from it, not from a stale render. */
@@ -490,6 +494,8 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
         setNeedsRebase(true);
         setExportState(undefined);
         setDownloaded(false);
+        editSerial.current += 1;
+        setEditsSaved(false);
       } catch (error) {
         setNotice({ tone: "error", text: `The edit was not applied: ${describeError(error).message}` });
       }
@@ -513,7 +519,7 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
       await editQueue.current;
       const response = await client.rebase();
       // The version carries on, so results from before the edits stay marked out of date.
-      const rebased = new WorkbookView(response.snapshot, new Map(), 0, (viewRef.current?.version ?? 0) + 1);
+      const rebased = (viewRef.current ?? new WorkbookView(response.snapshot)).rebased(response.snapshot, response.editCount);
       viewRef.current = rebased;
       // The links come from the file as it was opened, so a re-check keeps them.
       setWorkbook((prev) => ({ view: rebased, scan: response.scan, coverage: response.coverage, ...(prev?.links === undefined ? {} : { links: prev.links }), loadMs: response.elapsedMs }));
@@ -556,8 +562,10 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
     setSavingEdits(true);
     try {
       await editQueue.current;
+      const serial = editSerial.current;
       const exported = await client.exportEdited();
       downloadBytes(exported.bytes, exported.fileName, XLSX_MIME);
+      if (editSerial.current === serial) setEditsSaved(true);
       // The badges, scan, and rules on screen still describe the workbook before the edits: the re-check stays due.
       const omitted = omittedSentence(exported.omittedParts, "after");
       setNotice({
@@ -795,10 +803,13 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
       setExportState((prev) => (prev?.status === "running" ? { ...prev, stage: stageOf(progress) } : prev));
     });
     setExportState({ status: "running", requestId });
+    const serial = editSerial.current;
     try {
       const exported = await promise;
       downloadBytes(exported.bytes, exported.fileName, XLSX_MIME);
       setDownloaded(true);
+      // A fixed copy is written from the edited workbook, so it holds the edits too.
+      if (editSerial.current === serial) setEditsSaved(true);
       setExportState({
         status: "done",
         fileName: exported.fileName,
@@ -848,7 +859,7 @@ export default function WorkbookWorkspace({ entry, active, onSummary, onFailed, 
   // ---------------------------------------------------------------------------
 
   const open = coverage === undefined ? undefined : coverage.failures - coverage.patched;
-  const unsaved = (view?.editCount ?? 0) > 0 || ((coverage?.verifiedPatchIds.length ?? 0) > 0 && !downloaded);
+  const unsaved = hasUnsavedWork({ editCount: view?.editCount ?? 0, editsSaved, verifiedFixes: coverage?.verifiedPatchIds.length ?? 0, fixesSaved: downloaded });
   const summary: TabSummary = useMemo(() => {
     const phase: TabSummary["phase"] = workerDown !== undefined ? "error" : isLoading ? "loading" : busy ? "busy" : "ready";
     const detail = isLoading

@@ -18,6 +18,7 @@ import {
   type SetCells,
   type ShortcutKeys,
 } from "../../src/components/edit-history";
+import { hasUnsavedWork } from "../../src/components/audit-state";
 import Toolbar from "../../src/components/Toolbar";
 import { contentText, WorkbookView } from "../../src/components/workbook-view";
 import type { CellKey } from "../../src/core/contracts";
@@ -73,6 +74,12 @@ class Editor {
     return this.apply({ kind: "redo" });
   }
 
+  /** "Re-check", and what Start audit does first on an edited workbook. */
+  recheck(session: Session): void {
+    const { snapshot, editCount } = session.rebase();
+    this.view = this.view.rebased(snapshot, editCount);
+  }
+
   value(key: CellKey): unknown {
     return this.view.cell(key)?.value;
   }
@@ -82,6 +89,77 @@ async function editor(): Promise<{ session: Session; editor: Editor }> {
   const { session, view } = await runway();
   return { session, editor: new Editor(view, (inputs) => session.setCells(inputs)) };
 }
+
+describe("edits after a re-check", () => {
+  it("still count, until each one is undone", async () => {
+    const { session, editor: e } = await editor();
+    await e.edit({ "Runway!B3": "385,000" });
+    await e.edit({ "Runway!B2": "100,000" });
+    const { version } = e.view;
+    e.recheck(session);
+    // The regression: the count went back to 0, and with it "Download edited copy" and the unsaved warning.
+    expect(e.view.editCount).toBe(2);
+    expect(e.view.version).toBeGreaterThan(version);
+    e.recheck(session);
+    expect(e.view.editCount).toBe(2);
+    expect((await session.exportEdits()).editCount).toBe(2);
+
+    await e.undo();
+    expect(e.view.editCount).toBe(1);
+    await e.undo();
+    expect(e.view.editCount).toBe(0);
+    e.recheck(session);
+    expect(e.view.editCount).toBe(0);
+  });
+
+  it("Undo shows what the file holds again, not the edit the re-check took in", async () => {
+    const { session, editor: e } = await editor();
+    await e.edit({ "Runway!B3": "385,000" });
+    e.recheck(session);
+    expect(e.value("Runway!B5")).toBe(4);
+
+    await e.undo();
+    // The regression: the grid kept 385,000 and 4, while the worker had the file's numbers.
+    expect(e.value("Runway!B3")).toBe(235_000);
+    expect(e.value("Runway!B5")).toBe(8);
+    expect(e.view.editedKeys()).toEqual([]);
+
+    await e.redo();
+    expect(e.value("Runway!B3")).toBe(385_000);
+    expect(e.value("Runway!B5")).toBe(4);
+    expect(e.view.editCount).toBe(1);
+  });
+
+  it("Undo brings back a formula typed over, and empties a cell that was blank", async () => {
+    const { session, editor: e } = await editor();
+    const formula = e.view.cell("Runway!B4")?.formula;
+    expect(formula).toBeDefined();
+    await e.edit({ "Runway!B4": "1000", "Runway!D9": "7" });
+    e.recheck(session);
+    expect(e.view.cell("Runway!B4")?.formula).toBeUndefined();
+    expect(e.value("Runway!D9")).toBe(7);
+
+    await e.undo();
+    expect(e.view.cell("Runway!B4")).toMatchObject({ formula, value: 150_000, edited: false });
+    expect(e.view.cell("Runway!D9")).toBeUndefined();
+    expect(e.value("Runway!B5")).toBe(8);
+    expect([...e.view.formulaKeys()]).toContain("Runway!B4");
+  });
+});
+
+describe("unsaved work", () => {
+  const none = { editCount: 0, editsSaved: false, verifiedFixes: 0, fixesSaved: false };
+
+  it("is edits or verified fixes that no downloaded file holds", () => {
+    expect(hasUnsavedWork(none)).toBe(false);
+    expect(hasUnsavedWork({ ...none, editCount: 1 })).toBe(true);
+    expect(hasUnsavedWork({ ...none, editCount: 1, editsSaved: true })).toBe(false);
+    expect(hasUnsavedWork({ ...none, verifiedFixes: 1 })).toBe(true);
+    expect(hasUnsavedWork({ ...none, verifiedFixes: 1, fixesSaved: true })).toBe(false);
+    // An edited copy holds no fix, so the fixes are still unsaved after it.
+    expect(hasUnsavedWork({ editCount: 1, editsSaved: true, verifiedFixes: 1, fixesSaved: false })).toBe(true);
+  });
+});
 
 describe("Undo and Redo of one cell", () => {
   it("Edit, Undo, Redo restores the edited value and its recalculated dependents", async () => {

@@ -103,6 +103,17 @@ export function candidatesAfterRecheck(candidates: readonly PatchCandidate[], fo
   return [...candidates, ...followUps.filter((candidate) => !known.has(candidate.patch?.patchId))];
 }
 
+/** Work that is in no downloaded file yet: edits, or verified fixes. Closing the tab or the page asks first. */
+export function hasUnsavedWork(work: {
+  readonly editCount: number;
+  /** A download since the last edit holds the edits. */
+  readonly editsSaved: boolean;
+  readonly verifiedFixes: number;
+  readonly fixesSaved: boolean;
+}): boolean {
+  return (work.editCount > 0 && !work.editsSaved) || (work.verifiedFixes > 0 && !work.fixesSaved);
+}
+
 /**
  * One line per group of cells whose re-test stopped after the same number
  * of tests: "Checked 92 of 10,000 inputs before the time limit: …".

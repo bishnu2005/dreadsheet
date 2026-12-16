@@ -509,6 +509,8 @@ export type WorkerResponseMessage =
       readonly type: "WORKBOOK_REBASED";
       readonly requestId: string;
       readonly snapshot: WorkbookSnapshot;
+      /** Cells the analyst changed since the file was loaded; the snapshot holds them already. */
+      readonly editCount: number;
       readonly scan: InstantScanReport;
       readonly rules: readonly CompiledRule[];
       readonly coverage: RuleCoverage;
